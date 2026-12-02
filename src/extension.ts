@@ -130,7 +130,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<vscode
 
 
     contextManager.toolManager = toolManager; // Inject into contextManager for Librarian/Builder use
-    vscode.window.registerTreeDataProvider('lollmsRLMView', rlmProvider);
+    vscode.window.registerTreeDataProvider('lollmsRLMView', rlmProvider);   
 
     // Initialize Project Memory
     const { ProjectMemoryManager } = require('./projectMemoryManager');

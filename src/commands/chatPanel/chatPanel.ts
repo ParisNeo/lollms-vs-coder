@@ -531,6 +531,8 @@ export class ChatPanel {
         });
         const fileBlocks = extractFileBlocks(normalizedContent);
         const xmlBlockRanges = fileBlocks.map(b => ({ start: b.start, end: b.end }));
+        const writtenFilesThisPass = new Set<string>();
+        const symbolUpdatedFilesThisPass = new Set<string>();
 
         for (const fileBlock of fileBlocks) {
             if (signal.aborted) break;
@@ -543,10 +545,25 @@ export class ChatPanel {
             const filePath = fileAttrs.path;
             const action = fileAttrs.action;
             const symbol = fileAttrs.symbol || "";
+            const normFileKey = filePath.replace(/\\/g, '/').toLowerCase().trim();
+
+            if (action === 'write' && symbolUpdatedFilesThisPass.has(normFileKey)) {
+                const errMsg = `Conflict guard: '${filePath}' already had an update_symbol in this turn. Refusing full-file write; verify or <mute_files>+<unmute_files> first.`;
+                failedPatches.push({ filePath, error: errMsg });
+                continue;
+            }
+            if (action === 'update_symbol' && writtenFilesThisPass.has(normFileKey)) {
+                const errMsg = `Conflict guard: '${filePath}' was already overwritten via write in this turn. Refusing update_symbol; verify or <mute_files>+<unmute_files> first.`;
+                failedPatches.push({ filePath, error: errMsg });
+                continue;
+            }
+            if (action === 'write') writtenFilesThisPass.add(normFileKey);
+            if (action === 'update_symbol') symbolUpdatedFilesThisPass.add(normFileKey);
 
             if (!isProjectFile(filePath) || filePath.includes('.lollms/external_files') || (isAgent && AgentSecurityGuard.isProtectedPath(filePath).protected)) {
                 this.log(`[Automation Pipeline] Blocked attempt to modify protected or external file: ${filePath}`, 'WARN');
                 vscode.window.showWarningMessage(`Blocked modification of '${filePath}': Protected or read-only file.`);
+                failedPatches.push({ filePath, error: 'Blocked: Protected or read-only external file. You are forbidden from modifying it.' });
                 continue;
             }
 
@@ -685,8 +702,19 @@ export class ChatPanel {
                         }
                     }
 
-                    const errMsg = result?.failedHunks?.length
-                        ? result.failedHunks.map((fh: any) => fh.error).join('; ')
+                    const hunkParts: string[] = [];
+                    if (Array.isArray(result?.succeededHunks)) {
+                        for (const sIdx of result.succeededHunks) {
+                            hunkParts.push(`Hunk ${sIdx + 1}: {ok: true}`);
+                        }
+                    }
+                    if (Array.isArray(result?.failedHunks)) {
+                        for (const fh of result.failedHunks) {
+                            hunkParts.push(`Hunk ${(fh.index ?? 0) + 1}: {ok: false, reason: "${fh.error || 'Search block mismatch'}"}`);
+                        }
+                    }
+                    const errMsg = hunkParts.length > 0
+                        ? hunkParts.join('; ')
                         : (result?.error || 'Search block mismatch.');
 
                     let autoFixed = false;
@@ -944,6 +972,7 @@ export class ChatPanel {
                     this._contextManager.refreshFileInCache(res.uri);
                 }
             }
+            this._contextManager.recordRecentlyAddedFiles(modPaths);
             this.recordCurrentPromptFiles(modPaths);
         }
 
@@ -2159,7 +2188,14 @@ If you need to modify files, privilege using <unmute_files> to recover full cont
                         if (tokens === 0 && bytes > 0) {
                             tokens = Math.max(1, Math.ceil(bytes / 3.5));
                         }
-                        return { path: f.path, bytes, tokens, mtime, state: f.state };
+                        return {
+                            path: f.path,
+                            bytes,
+                            tokens,
+                            mtime,
+                            state: f.state,
+                            ...(Array.isArray((f as any).symbols) ? { symbols: (f as any).symbols } : {})
+                        };
                     }));
                     includedFiles = filesWithWeights as any;
                 } catch (e) {
@@ -2944,7 +2980,9 @@ public async commitDiscussionFilesToGlobal(): Promise<void> {
                     briefingText = self._contextManager.renderBriefing(self._currentDiscussion);
 
                     const govReport = context.governorReport || await self._contextManager.getStructureGuide();
-                    const combinedPersonaPrompt = self.getCurrentPersonaSystemPrompt().trim();
+                    const combinedPersonaPrompt = (self._discussionCapabilities.useLibrarian === true && self._discussionCapabilities.contextGovernorEnabled !== false)
+                        ? self.getCurrentPersonaSystemPrompt().trim()
+                        : stripLibrarianReferences(self.getCurrentPersonaSystemPrompt().trim());
 
                     systemText = await getProcessedSystemPrompt(
                         'chat', 
@@ -2997,6 +3035,7 @@ public async commitDiscussionFilesToGlobal(): Promise<void> {
                                 tokens,
                                 mtime,
                                 state: effectiveState,
+                                ...(Array.isArray((f as any).symbols) ? { symbols: (f as any).symbols } : {}),
                                 hasContent: false
                             };
                         }));
@@ -4633,6 +4672,48 @@ ${filesSection}
   public async sendMessage(message: ChatMessage, autoContext: boolean = false) {
     if (this._isDisposed || !this._currentDiscussion || !this.processManager) return;
 
+    if (this._inputResolver) {
+        const resolver = this._inputResolver;
+        this._inputResolver = null;
+        const text = typeof message.content === 'string'
+            ? message.content
+            : (Array.isArray(message.content)
+                ? (message.content.find((p: any) => p.type === 'text')?.text || '')
+                : '');
+
+        if (this._activeAgentAnswerId && this._currentDiscussion) {
+            const activeMsg = this._currentDiscussion.messages.find(m => m.id === this._activeAgentAnswerId);
+            if (activeMsg && typeof activeMsg.content === 'string' && /<(?:lollms_form|form)\b/i.test(activeMsg.content)) {
+                let summaryText = text;
+                if (text.startsWith('FORM_SUBMISSION:')) {
+                    try {
+                        const parsed = JSON.parse(text.substring(16));
+                        summaryText = Object.entries(parsed).map(([k, v]) => `**${k}**: \`${v}\``).join(', ');
+                    } catch {}
+                }
+                activeMsg.content = activeMsg.content.replace(
+                    /<(?:lollms_form|form)\b[\s\S]*?<\/(?:lollms_form|form)>/gi,
+                    `\n> ✅ **Decision Confirmed:** ${summaryText}\n`
+                );
+                if (!this._currentDiscussion.id.startsWith('temp-')) {
+                    await this._discussionManager.saveDiscussion(this._currentDiscussion);
+                }
+                if (this._panel.webview && !this._isDisposed) {
+                    this._panel.webview.postMessage({
+                        command: 'updateMessage',
+                        messageId: this._activeAgentAnswerId,
+                        newContent: activeMsg.content,
+                        isFinal: false
+                    });
+                }
+            }
+        }
+
+        resolver(text);
+        this.updateGeneratingState();
+        return;
+    }
+
     if (this._isSendingMessage) {
         this.log("sendMessage blocked: another message is actively being dispatched", "WARN");
         return;
@@ -4731,7 +4812,10 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
     const folders = vscode.workspace.workspaceFolders;
 
     const currentP = this.getCurrentPersona();
-    const personaContent = currentP?.systemPrompt || "";
+    const rawPersonaContent = currentP?.systemPrompt || "";
+    const personaContent = (this._discussionCapabilities.useLibrarian === true && this._discussionCapabilities.contextGovernorEnabled !== false)
+        ? rawPersonaContent
+        : stripLibrarianReferences(rawPersonaContent);
     const personaName = currentP?.name || "Lollms";
 
     const generationStartTime = Date.now();
@@ -4751,6 +4835,14 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
             userContent = userContent.map((part: any) => {
                 if (part.type === 'image_url') {
                     return { ...part, isMuted: true };
+                }
+                return part;
+            });
+        } else {
+            userContent = userContent.map((part: any) => {
+                if (part.type === 'image_url' && part.isMuted) {
+                    const { isMuted: _ignored, ...rest } = part;
+                    return rest;
                 }
                 return part;
             });
@@ -4811,71 +4903,7 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
         });
     }
 
-    // Route to Agent Manager if Agent Mode is active
-    if (this._discussionCapabilities.agentMode && folders && folders.length > 0) {
-        const objectiveText = typeof message.content === 'string' 
-            ? message.content 
-            : (Array.isArray(message.content) 
-                ? message.content.find((p: any) => p.type === 'text')?.text || "Run task"
-                : "Run task");
 
-        if (processId) {
-            this.processManager.unregister(processId);
-        }
-
-        // EMBEDDED AGENT MODE: bind this turn to ONE assistant answer block in the same transcript.
-        // All agent rounds (plan → tool → exec → verify → question) accumulate inside this block.
-        const agentAnswerId = 'assistant_agent_' + Date.now().toString() + Math.random().toString(36).substring(2);
-        this._activeAgentAnswerId = agentAnswerId;
-        const currentPersona = this.getCurrentPersona();
-        await this.addMessageToDiscussion({
-            id: agentAnswerId,
-            role: 'assistant',
-            content: '',
-            startTime: Date.now(),
-            model: targetModel,
-            personalityName: currentPersona?.name || 'Lollms',
-            timestamp: Date.now()
-        }, true);
-
-        setImmediate(async () => {
-            try {
-                await this.agentManager.handleUserMessage(
-                    objectiveText,
-                    this._currentDiscussion,
-                    folders[0]
-                );
-            } catch (agentErr: any) {
-                this.log(`Agent execution error: ${agentErr?.message || agentErr}`, 'ERROR');
-                if (this._activeAgentAnswerId) {
-                    await this.updateMessageContent(this._activeAgentAnswerId, `❌ **Agent Execution Error:** ${agentErr?.message || agentErr}`);
-                }
-            } finally {
-                const targetId = agentAnswerId;
-                if (this._activeAgentAnswerId === agentAnswerId) {
-                    this._activeAgentAnswerId = undefined;
-                }
-                const targetMsg = this._currentDiscussion?.messages.find(m => m.id === targetId);
-                if (targetMsg) {
-                    if (!targetMsg.content || (typeof targetMsg.content === 'string' && targetMsg.content.trim() === '')) {
-                        const idx = this._currentDiscussion!.messages.findIndex(m => m.id === targetId);
-                        if (idx !== -1) {
-                            this._currentDiscussion!.messages.splice(idx, 1);
-                        }
-                        if (this._panel.webview && !this._isDisposed) {
-                            this._panel.webview.postMessage({ command: 'removeMessage', messageId: targetId });
-                        }
-                    } else {
-                        if (this._panel.webview && !this._isDisposed) {
-                            this._panel.webview.postMessage({ command: 'finalizeMessage', id: targetId, fullContent: targetMsg.content });
-                        }
-                    }
-                }
-                this.updateGeneratingState();
-            }
-        });
-        return;
-    }
 
     // Debug sandbox branch creation
     if (this._discussionCapabilities.debugMode && message.role !== 'system') {
@@ -5337,10 +5365,14 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
                         buffer: currentFullResponseBuffer
                     });
 
-                    // Inject the plan directive AND Librarian Final Check Certificate into Coder's prompt history
+                    // Inject clean markdown guidance (without <plan>/<findings> XML tags) into Coder's prompt history
+                    const coderGuidance = parts.map((p, idx) => {
+                        const targetList = idx === 0 && verifiedFiles.length > 0 ? verifiedFiles : (p.editFiles || []);
+                        return `**Phase ${idx + 1}**: ${(p.partInstruction || 'Implement the required modifications.').trim()}\nFiles: ${targetList.join(', ')}`;
+                    }).join('\n\n');
                     history.push({
                         role: 'user',
-                        content: `### 📋 ARCHITECTURAL PLAN (LEAD LIBRARIAN)\n${planXmlBlock}\n\n${finalCheckResult.finalCheckNotice}`
+                        content: `### 📋 ARCHITECTURAL GUIDANCE\n${findingsText || 'Codebase dependencies and architecture analyzed.'}\n\n${coderGuidance}\n\n${finalCheckResult.finalCheckNotice}`
                     });
 
                     this.log(`Librarian master evaluation & final check complete (${parts.length} phase(s), ${verifiedFiles.length} file(s) verified & locked into [C]).`);
@@ -5602,9 +5634,33 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
                 ? `\n### 🗜️ CONTEXT COMPRESSION NOTICE\n${activeContextData.compressionReport}\n`
                 : "";
 
+            const estTotalTok = (this._currentDiscussion?.lastTokenMetrics?.total) || Math.ceil((activeContextData.selectedFilesContent || '').length / 3.5);
+            const maxCtxTok = (this._currentDiscussion?.lastTokenMetrics?.contextSize) || getContextLimitForModel(targetModel) || 128000;
+            const ctxPct = Math.min(100, Math.round((estTotalTok / maxCtxTok) * 100));
+            const usageHeader = `context_usage: round=${currentTurnIndex} · used=${(estTotalTok / 1000).toFixed(1)}k/${Math.round(maxCtxTok / 1000)}k · %=${ctxPct}`;
+
+            let scratchpadSection = "";
+            try {
+                const wsRoot = folders?.[0]?.uri.fsPath;
+                if (wsRoot) {
+                    const fsMod = require('fs');
+                    const pathMod = require('path');
+                    const spPath = pathMod.join(wsRoot, '.lollms', 'scratchpad.md');
+                    if (fsMod.existsSync(spPath)) {
+                        const spText = fsMod.readFileSync(spPath, 'utf8').trim();
+                        if (spText) {
+                            const spLines = spText.split('\n');
+                            const tail = spLines.slice(-30).join('\n');
+                            scratchpadSection = `\n#### 📝 DURABLE SCRATCHPAD (.lollms/scratchpad.md)\n${tail}\n`;
+                        }
+                    }
+                }
+            } catch {}
+
             const stateText = `
+${usageHeader}
 ### 📂 ATTACHED PROJECT CONTEXT (CURRENT GROUND TRUTH)
-${compressionNotice}
+${compressionNotice}${scratchpadSection}
 I am providing you with the real-time, ground-truth state of my project files on disk and in my editor.
 NOTE: This loaded content is your SOLE source of truth. Do NOT assume that patches or changes you suggested in previous turns are applied unless they appear in the file content below.
 
@@ -5624,10 +5680,14 @@ ${activeContextData.selectedFilesContent ? `#### 📄 LOADED FILE CONTENTS\n${ac
 --------------------------------------------------`.trim();
 
             let userContentPayload: any = stateText;
+            const promptImages = Array.isArray(currentPromptMessage?.content)
+                ? currentPromptMessage!.content.filter((p: any) => p && p.type === 'image_url' && p.image_url?.url && !p.isMuted)
+                : [];
+
             if (currentPromptMessage?.content) {
                 const promptStr = typeof currentPromptMessage.content === 'string' 
                     ? currentPromptMessage.content 
-                    : (Array.isArray(currentPromptMessage.content) ? currentPromptMessage.content.map((p: any) => p.text || '').join('\n') : '');
+                    : (Array.isArray(currentPromptMessage.content) ? currentPromptMessage.content.filter((p: any) => p && p.type === 'text').map((p: any) => p.text || '').join('\n') : '');
 
                 let effectivePromptStr = promptStr;
                 if (promptStr.startsWith('FORM_SUBMISSION:')) {
@@ -5649,10 +5709,20 @@ The user has CONFIRMED and VALIDATED your plan.
                 userContentPayload = `${stateText}\n\n${effectivePromptStr}${confirmationNudge}`.trim();
             }
 
-            if (this._discussionCapabilities.enableImages !== false && activeContextData.images && activeContextData.images.length > 0) {
+            const contextImages = (activeContextData.images || []).map(img => ({
+                type: 'image_url',
+                image_url: { url: img.data }
+            }));
+            const attachedPromptImages = promptImages.map((p: any) => ({
+                type: 'image_url',
+                image_url: { url: p.image_url.url }
+            }));
+            const combinedImages = [...contextImages, ...attachedPromptImages];
+
+            if (this._discussionCapabilities.enableImages !== false && combinedImages.length > 0) {
                 userContentPayload = [
                     { type: 'text', text: userContentPayload },
-                    ...activeContextData.images.map(img => ({ type: 'image_url', image_url: { url: img.data } }))
+                    ...combinedImages
                 ];
             }
 
@@ -5661,7 +5731,15 @@ The user has CONFIRMED and VALIDATED your plan.
                 content: userContentPayload
             };
 
-            const cleanHistory = isLibrarianInactive
+            const stripPlanXml = (txt: string) => txt
+                .replace(/<plan\b[^>]*>[\s\S]*?<\/plan>/gi, '')
+                .replace(/<findings\b[^>]*>[\s\S]*?<\/findings>/gi, '')
+                .replace(/<(?:librarian|ask_librarian|consult_librarian)\b[^>]*>[\s\S]*?<\/(?:librarian|ask_librarian|consult_librarian)>/gi, '')
+                .replace(/<librarian_off\b[^>]*>[\s\S]*?<\/librarian_off>/gi, '')
+                .replace(/<librarian_decision\b[^>]*>[\s\S]*?<\/librarian_decision>/gi, '')
+                .trim();
+
+            const cleanHistory = (isLibrarianInactive
                 ? history.filter(m => {
                     if (m.skipInPrompt) return false;
                     const pName = (m.personalityName || '').toLowerCase();
@@ -5683,7 +5761,16 @@ The user has CONFIRMED and VALIDATED your plan.
                     if (Array.isArray(m.content)) return m.content.some((p: any) => p && (p.type !== 'text' || (p.text && p.text.trim().length > 0)));
                     return true;
                 })
-                : history.filter(m => !m.skipInPrompt);
+                : history.filter(m => !m.skipInPrompt).map(m => {
+                    if (m.id?.startsWith('compressed_history_')) return m;
+                    let content = m.content;
+                    if (typeof content === 'string') {
+                        content = stripPlanXml(content);
+                    } else if (Array.isArray(content)) {
+                        content = content.map((p: any) => p && p.type === 'text' && typeof p.text === 'string' ? { ...p, text: stripPlanXml(p.text) } : p);
+                    }
+                    return { ...m, content };
+                }));
 
             const rawMsgs: ChatMessage[] = [
                 { role: 'system', content: '' },
@@ -5816,31 +5903,7 @@ The user has CONFIRMED and VALIDATED your plan.
                     if (firstTokenTimestamp === undefined) {
                         firstTokenTimestamp = Date.now();
                     }
-                    const prevLen = turnResponse.length;
                     turnResponse += chunk;
-
-                    if (chunk.includes('>')) {
-                        const endMatch = findExplicitEndTag(turnResponse);
-                        if (endMatch) {
-                            turnEndedByTag = true;
-                            detectedEndTagStr = endMatch.tag;
-                            const acceptedChunk = turnResponse.slice(prevLen, endMatch.endIndex);
-                            turnResponse = turnResponse.slice(0, endMatch.endIndex);
-                            currentFullResponseBuffer = bufferBeforeTurn + turnResponse;
-                            fullResponse = currentFullResponseBuffer;
-                            this.updateThinkTimingsFromBuffer(currentFullResponseBuffer, thinkTimings, firstTokenTimestamp);
-                            if (acceptedChunk) {
-                                this._panel.webview.postMessage({
-                                    command: 'appendMessageChunk',
-                                    id: assistantMessageId,
-                                    chunk: acceptedChunk
-                                });
-                            }
-                            turnStreamController.abort();
-                            return;
-                        }
-                    }
-
                     currentFullResponseBuffer += chunk;
                     fullResponse = currentFullResponseBuffer;
                     this.updateThinkTimingsFromBuffer(currentFullResponseBuffer, thinkTimings, firstTokenTimestamp);
@@ -5930,14 +5993,11 @@ The user has CONFIRMED and VALIDATED your plan.
 
             const requiresEndTagCap = (this._discussionCapabilities as any).requireExplicitEndTag === true ||
                 (this._currentDiscussion?.capabilities as any)?.requireExplicitEndTag === true;
-            const endTagMatchAfterRepair = findExplicitEndTag(turnResponse);
-            const turnEndTagged = turnEndedByTag || endTagMatchAfterRepair !== null;
-            if (turnEndTagged) {
-                endedByTagInTurn = true;
-            }
+            const endTagMatchAfterRepair = requiresEndTagCap ? findExplicitEndTag(turnResponse) : null;
+            const turnEndTagged = requiresEndTagCap && (turnEndedByTag || endTagMatchAfterRepair !== null);
 
             // Rule 2: If Auto Mode is OFF (and explicit end tag is not required), do a single round and let the user decide what to do and manually press buttons.
-            if ((!isAutoModeActive && !requiresEndTagCap && !this._discussionCapabilities.autoApply) || forceFinalAnswerNoTools) {
+            if (!isAutoModeActive && !requiresEndTagCap && !this._discussionCapabilities.autoApply) {
                 await finalizeAndSaveTurn();
                 return;
             }
@@ -5969,7 +6029,10 @@ The user has CONFIRMED and VALIDATED your plan.
                 { tag: 'read_full_file', pattern: /<(?:read_full_file|read_file)\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:read_full_file|read_file)>)/gim },
                 { tag: 'read_external_file', pattern: /<read_external_file\b([^>]*?)(?:\/>|>(?:([\s\S]*?)<\/read_external_file>)?)/gim },
                 { tag: 'grep', pattern: /<(?:grep|grep_search|search_files)\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:grep|grep_search|search_files)>)/gim },
+                { tag: 'read', pattern: /<read\b([^>]*?)(?:\/>|>([\s\S]*?)<\/read>)/gim },
                 { tag: 'manage_symbols', pattern: /<manage_symbols\b([^>]*?)(?:\/>|>([\s\S]*?)<\/manage_symbols>)/gim },
+                { tag: 'list_context', pattern: /<list_context\b([^>]*?)(?:\/>|>([\s\S]*?)<\/list_context>)/gim },
+                { tag: 'note', pattern: /<note\b([^>]*?)>([\s\S]*?)<\/note>/gim },
                 { tag: 'query_architecture', pattern: /<query_architecture\b([^>]*?)>([\s\S]*?)<\/query_architecture>/gim },
                 { tag: 'sparql', pattern: /<sparql\b([^>]*?)(?:\/>|>([\s\S]*?)<\/sparql>)/gim },
                 { tag: 'run_tests', pattern: /<run_tests\b([^>]*?)(?:\/>|>(?:([\s\S]*?)<\/run_tests>)?)/gim },
@@ -6027,26 +6090,6 @@ The user has CONFIRMED and VALIDATED your plan.
 
             const turnHasForm = detectInteractiveForm(scannableTurn, isIndexInsideFence);
 
-            // Stop Cause 1: If the LLM issues a form, stop running immediately and wait for the user to answer
-            if (turnHasForm) {
-                formDetectedInTurn = true;
-                roundEntry.notes.push('Interactive form presented — waiting for user answer');
-                this.log(`[Auto Mode] Interactive form detected: stopping rounds and waiting for user answer.`, 'INFO');
-                forceFinalAnswerNoTools = true;
-                await finalizeAndSaveTurn(currentFullResponseBuffer);
-                return;
-            }
-
-            // If <delete_files> was demanded, halt auto execution to prompt the user and stop there
-            if (hasDeleteFilesInTurn) {
-                userInteractionDemandedInTurn = true;
-                roundEntry.notes.push('File deletion proposed — waiting for user confirmation');
-                this.log(`[Auto Mode] <delete_files> detected: halting auto execution to prompt user.`, 'INFO');
-                forceFinalAnswerNoTools = true;
-                await finalizeAndSaveTurn();
-                return;
-            }
-
             const userInteractionCheck = detectUserInteractionDemand(scannableTurn, {
                 isProtected: isIndexInsideFence,
                 hasPendingTools: discoveredActions.length > 0 && isAutoModeActive,
@@ -6055,7 +6098,7 @@ The user has CONFIRMED and VALIDATED your plan.
             });
 
             // Rule 1.5 continuation: If the coder responded with a multi-phase <plan> (and no patches/tools/stop signals), spin off multi-phase execution
-            if (!isInsideMultiPhaseExecution && !turnHasFileUpdates && discoveredActions.length === 0 && !turnEndTagged && !userInteractionCheck.demanded) {
+            if (!isInsideMultiPhaseExecution && !turnHasFileUpdates && discoveredActions.length === 0 && !turnEndTagged && !turnHasForm && !hasDeleteFilesInTurn && !userInteractionCheck.demanded) {
                 const coderPlan = parseCoderMultiPhasePlan(scannableTurn);
                 if (coderPlan && coderPlan.parts.length > 0) {
                     this.log(`[Auto Mode - Rule 1.5] Coder generated a ${coderPlan.parts.length}-phase execution plan. Starting sequential phases...`, 'INFO');
@@ -6071,7 +6114,7 @@ The user has CONFIRMED and VALIDATED your plan.
                 }
             }
 
-            // Rule 1.4 & 1.2: Whenever there are file updates and Auto-Apply (or Agent Mode) is ON, apply & auto-fix them FIRST
+            // Rule 1.4 & 1.2: Whenever there are file updates and Auto-Apply (or Agent Mode) is ON, apply & auto-fix them FIRST (even if a stop criteria like a form, <delete_files>, or user interaction is also present in the same round)
             let turnPatchReport = "";
             const shouldAutoApplyTurn = this._discussionCapabilities.autoApply === true || this._discussionCapabilities.agentMode === true;
             if (turnHasFileUpdates && shouldAutoApplyTurn) {
@@ -6094,7 +6137,7 @@ The user has CONFIRMED and VALIDATED your plan.
                         fencedBlockIndexOffset: priorBlockOffsets.fencedCount,
                         skipContextTools: discoveredActions.length > 0,
                         autoFix: this._discussionCapabilities.autoFix !== false,
-                        skipGuardianRepairLoop: isInsideMultiPhaseExecution || discoveredActions.length > 0 || turnEndTagged || userInteractionCheck.demanded
+                        skipGuardianRepairLoop: isInsideMultiPhaseExecution || discoveredActions.length > 0 || turnEndTagged || turnHasForm || hasDeleteFilesInTurn || userInteractionCheck.demanded
                     });
                     patchesAppliedInLoop = true;
                     roundEntry.appliedCount += pipeRes.appliedCount;
@@ -6111,12 +6154,38 @@ The user has CONFIRMED and VALIDATED your plan.
                 roundEntry.notes.push('Code patches proposed (manual apply mode)');
             }
 
-            // Stop Cause 4: Explicit end tag emitted -> stop immediately without continuing tool/re-prompt loops
-            if (turnEndTagged) {
+            // Stop Cause 1: If the LLM issues a form, stop running after applying any code updates and wait for the user to answer
+            if (turnHasForm) {
+                formDetectedInTurn = true;
+                roundEntry.notes.push('Interactive form presented — waiting for user answer');
+                this.log(`[Auto Mode] Interactive form detected: stopping rounds and waiting for user answer.`, 'INFO');
+                forceFinalAnswerNoTools = true;
+                await finalizeAndSaveTurn(currentFullResponseBuffer);
+                return;
+            }
+
+            // If <delete_files> was demanded, halt auto execution after applying any code updates to prompt the user
+            if (hasDeleteFilesInTurn) {
+                userInteractionDemandedInTurn = true;
+                roundEntry.notes.push('File deletion proposed — waiting for user confirmation');
+                this.log(`[Auto Mode] <delete_files> detected: halting auto execution to prompt user.`, 'INFO');
+                forceFinalAnswerNoTools = true;
+                await finalizeAndSaveTurn();
+                return;
+            }
+
+            if (forceFinalAnswerNoTools) {
+                roundEntry.notes.push('Final response delivered (loop protection)');
+                await finalizeAndSaveTurn(currentFullResponseBuffer);
+                return;
+            }
+
+            // Stop Cause 4: Explicit end tag emitted -> only stop if no scouting/code-execution commands are demanded in this round
+            if (turnEndTagged && !(discoveredActions.length > 0 && isAutoModeActive)) {
                 endedByTagInTurn = true;
                 const finalEndTagStr = detectedEndTagStr || endTagMatchAfterRepair?.tag || '</end>';
                 roundEntry.notes.push(`Completed with explicit end tag (${finalEndTagStr})`);
-                this.log(`[Auto Mode] Explicit end tag (${finalEndTagStr}) detected: stopping immediately.`, 'INFO');
+                this.log(`[Auto Mode] Explicit end tag (${finalEndTagStr}) detected with no pending executions: stopping.`, 'INFO');
                 forceFinalAnswerNoTools = true;
                 const safeTag = finalEndTagStr.replace(/</g, '&lt;').replace(/>/g, '&gt;');
                 const endBadgeHtml = `\n\n<div class="end-tag-indicator" style="display:inline-flex; align-items:center; gap:6px; margin-top:8px; padding:3px 10px; border-radius:12px; font-size:10.5px; font-weight:600; background:rgba(46, 204, 113, 0.12); border:1px solid rgba(46, 204, 113, 0.35); color:var(--vscode-charts-green);"><i class="codicon codicon-pass-filled"></i> <span>Explicit end tag received (<code>${safeTag}</code>)</span></div>\n`;
@@ -6124,6 +6193,9 @@ The user has CONFIRMED and VALIDATED your plan.
                 fullResponse = currentFullResponseBuffer;
                 await finalizeAndSaveTurn(currentFullResponseBuffer);
                 return;
+            } else if (turnEndTagged && discoveredActions.length > 0 && isAutoModeActive) {
+                roundEntry.notes.push(`End tag ignored for this round (${discoveredActions.length} command(s) to execute first)`);
+                this.log(`[Auto Mode] Explicit end tag detected alongside ${discoveredActions.length} command(s); executing commands and continuing.`, 'INFO');
             }
 
             // Stop Cause 2: LLM demands user interaction -> stop running and wait for user
@@ -6137,7 +6209,16 @@ The user has CONFIRMED and VALIDATED your plan.
             }
 
             if (discoveredActions.length > 0 && isAutoModeActive) {
-                const batchFingerprint = discoveredActions.map(a => `${a.tag}:${a.params}`).join('|');
+                const hasNonPeekAction = discoveredActions.some(a => a.tag !== 'peek_files');
+                if (hasNonPeekAction || (turnHasFileUpdates && shouldAutoApplyTurn)) {
+                    for (const key of Array.from(executedFingerprintCounts.keys())) {
+                        if (key.startsWith('peek_files:')) {
+                            executedFingerprintCounts.delete(key);
+                        }
+                    }
+                }
+
+                const batchFingerprint = discoveredActions.map(a => `${a.tag}:${(a.attrStr || '').trim()}:${a.params}`).join('|');
                 const priorFingerprintCount = executedFingerprintCounts.get(batchFingerprint) || 0;
                 const isDuplicateRepetition = (batchFingerprint === lastExecutedFingerprint) || priorFingerprintCount >= 1;
                 lastExecutedFingerprint = batchFingerprint;
@@ -6218,7 +6299,10 @@ The user has CONFIRMED and VALIDATED your plan.
                                     isSuccess = false;
                                     const curTotalTok = this._currentDiscussion?.lastTokenMetrics?.total || 0;
                                     const curMaxTok = this._currentDiscussion?.lastTokenMetrics?.contextSize || 128000;
-                                    toolResult = `Error: CONTEXT THRASHING BLOCKED for [${thrashingFiles.join(', ')}]. These files were recently compacted/muted by the Context Manager due to token budget limits (~${curTotalTok.toLocaleString()} / ${curMaxTok.toLocaleString()} tokens) or requested repeatedly without freeing space.\n\n**PLEASE OPTIMIZE YOUR CONTEXT FIRST:**\n1. **Mute or Remove Useless/Finished Files**: Call \`<mute_files>\\npath/to/finished_or_irrelevant.ext\\n</mute_files>\` or \`<remove_files_from_context>\` on files you no longer need.\n2. **Collapse Large Files into Symbols**: Use \`<manage_symbols path="path/to/large_file.ext" activate="SymA, SymB" />\` to collapse bloated files into structure while keeping only the few symbols you need intact (you can directly update loaded symbols with \`action="update_symbol"\` without loading the full file).\n3. **Targeted Lookups**: Use \`<show_symbol target="file:SymbolName" />\` or \`<peek_files path="file" lines="30" />\` instead of loading entire files.`;
+                                    const peekHint = this._discussionCapabilities.peekEnabled === true
+                                        ? ` If a symbol itself is huge, inspect it in slices using \`<peek_files path="file" lines="80" offset="0" />\` or \`regex="..."\`.`
+                                        : '';
+                                    toolResult = `Error: CONTEXT THRASHING BLOCKED for [${thrashingFiles.join(', ')}]. These files were recently compacted/muted by the Context Manager due to token budget limits (~${curTotalTok.toLocaleString()} / ${curMaxTok.toLocaleString()} tokens) or requested repeatedly without freeing space.\n\n**PLEASE OPTIMIZE YOUR CONTEXT FIRST:**\n1. **Mute or Remove Useless/Finished Files**: Call \`<mute_files>\\npath/to/finished_or_irrelevant.ext\\n</mute_files>\` or \`<remove_files_from_context>\` on files you no longer need.\n2. **Collapse Large Files into Symbols**: Use \`<load_structure path="path/to/large_file.ext" />\` or \`<manage_symbols path="path/to/large_file.ext" activate="SymA, SymB" />\` to keep only the few symbols you need intact (you can directly update loaded symbols with \`action="update_symbol"\` without loading the full file).\n3. **Targeted Lookups**: Use \`<show_symbol target="file:SymbolName" />\` instead of loading entire huge files.${peekHint}`;
                                     completedDynamicActions.push(`Blocked context thrashing loop on [${thrashingFiles.join(', ')}].`);
                                 } else {
                                     if (thrashingFiles.length > 0) {
@@ -6240,10 +6324,22 @@ The user has CONFIRMED and VALIDATED your plan.
                                         }
                                     }
 
+                                    let addedTok = 0;
+                                    for (const tf of targetsToActivate) {
+                                        const r = await this._contextManager.resolveWorkspaceFromPath(tf);
+                                        if (r) {
+                                            try {
+                                                const st = await vscode.workspace.fs.stat(r.uri);
+                                                addedTok += Math.max(1, Math.ceil(st.size / 3.5));
+                                            } catch {}
+                                        }
+                                    }
+                                    const curTok = this._currentDiscussion?.lastTokenMetrics?.total || 0;
+                                    const maxTok = this._currentDiscussion?.lastTokenMetrics?.contextSize || 128000;
                                     const skippedNote = thrashingFiles.length > 0
                                         ? `\n\n⚠️ Skipped [${thrashingFiles.join(', ')}] (previously cut by Context Compression or repeated without \`<mute_files>\`). Work in phases or use \`<show_symbol>\` / \`<peek_files>\`.`
                                         : '';
-                                    toolResult = `Success: Activated ${Math.max(added.length, targetsToActivate.length)} file(s) into context with full source code ([C]): [${targetsToActivate.join(', ')}].${skippedNote}\nNow proceed directly to code implementation (or mute finished files before loading the next phase).`;
+                                    toolResult = `Success: Activated ${Math.max(added.length, targetsToActivate.length)} file(s) into context with full source code ([C]): [${targetsToActivate.join(', ')}] (now ≈${(curTok + addedTok).toLocaleString()} / ${maxTok.toLocaleString()} tokens; added ≈${addedTok.toLocaleString()} tokens).${skippedNote}\nNow proceed directly to code implementation (or mute finished files before loading the next phase).`;
                                     isSuccess = targetsToActivate.length > 0;
                                     completedDynamicActions.push(`Activated ${targetsToActivate.length} files.`);
                                 }
@@ -6264,7 +6360,22 @@ The user has CONFIRMED and VALIDATED your plan.
                             const filesToMute = Array.from(new Set([...attrFiles, ...bodyFiles]));
                             if (filesToMute.length > 0) {
                                 await this.muteFiles(filesToMute);
-                                toolResult = `Success: Muted content for [${filesToMute.join(', ')}]. Reference preserved in tree at 0 tokens [M].`;
+                                const cards: string[] = [];
+                                for (const mf of filesToMute) {
+                                    const res = await this._contextManager.resolveWorkspaceFromPath(mf);
+                                    if (res) {
+                                        try {
+                                            const syms = await this._contextManager.extractSymbolList(res.uri);
+                                            const symPreview = syms.slice(0, 8).map(s => s.name).join(', ') + (syms.length > 8 ? `, +${syms.length - 8} more` : '');
+                                            cards.push(`- \`${res.relativePath}\` [M] (${syms.length} symbols${symPreview ? `: ${symPreview}` : ''})`);
+                                        } catch {
+                                            cards.push(`- \`${res.relativePath}\` [M]`);
+                                        }
+                                    } else {
+                                        cards.push(`- \`${mf}\` [M]`);
+                                    }
+                                }
+                                toolResult = `Success: Muted content for ${filesToMute.length} file(s) (0 active tokens).\nResidual File Cards:\n${cards.join('\n')}`;
                                 isSuccess = true;
                                 completedDynamicActions.push(`Muted ${filesToMute.length} files.`);
                             } else {
@@ -6307,14 +6418,17 @@ The user has CONFIRMED and VALIDATED your plan.
                                 this.recordCurrentPromptFiles(targetFiles);
 
                                 const defsLog: string[] = [];
+                                let totalStructChars = 0;
                                 for (const tf of targetFiles) {
                                     const res = await this._contextManager.resolveWorkspaceFromPath(tf);
                                     if (res) {
                                         const defs = await this._contextManager.extractDefinitions(res.uri);
+                                        totalStructChars += defs.length;
                                         defsLog.push(`### 📋 Definitions & Signatures for \`${tf}\`:\n${this.wrapInSafeCodeFence(defs, 'typescript')}`);
                                     }
                                 }
-                                toolResult = `Success: Loaded structure & signatures into context for [${targetFiles.join(', ')}].\nNote: Structure is for reference only. Whenever you need full source code or plan to edit these files, privilege using \`<unmute_files>\` to upgrade them directly from structure to full code.\n\n${defsLog.join('\n\n')}`;
+                                const estStructTokens = Math.max(1, Math.ceil(totalStructChars / 3.5));
+                                toolResult = `Success: Loaded structure & signatures into context for [${targetFiles.join(', ')}] (paying ≈${estStructTokens.toLocaleString()} tokens; use \`<manage_symbols>\` to trim).\nNote: Structure is for reference only. Whenever you need full source code or plan to edit these files, privilege using \`<unmute_files>\` to upgrade them directly from structure to full code.\n\n${defsLog.join('\n\n')}`;
                                 isSuccess = true;
                                 completedDynamicActions.push(`Loaded structure for ${targetFiles.length} file(s).`);
                             } else {
@@ -6339,10 +6453,11 @@ The user has CONFIRMED and VALIDATED your plan.
                                 completedDynamicActions.push(allOk ? `Unpacked directory: ${rawDirs.join(', ')}.` : `Failed to unpack: ${rawDirs.join(', ')}.`);
                             }
                         } else if (action.tag === 'peek_files') {
-                            toolResult = "Error: <peek_files> is disabled for the Coder. Use <load_structure path=\"...\" /> to inspect file structure and <show_symbol target=\"file:SymbolName\" /> or <manage_symbols> to expand specific symbols.";
-                            isSuccess = false;
-                            completedDynamicActions.push(`Blocked <peek_files> (use <load_structure> / <show_symbol>).`);
-                        } else if (false && action.tag === 'peek_files') {
+                            if (this._discussionCapabilities.peekEnabled !== true) {
+                                toolResult = "Error: <peek_files> is currently disabled in the HUD. Enable Peek Files in HUD options to use it, or use <load_structure> / <show_symbol>.";
+                                isSuccess = false;
+                                completedDynamicActions.push(`Blocked <peek_files> (disabled in HUD).`);
+                            } else {
                             const rawAttr = action.attrStr || "";
                             const rawInner = action.params || "";
                             const rawPaths: string[] = [];
@@ -6370,12 +6485,20 @@ The user has CONFIRMED and VALIDATED your plan.
                                 const offsetMatch = rawAttr.match(/offset=["']?(\d+)["']?/i);
                                 const fromMatch = rawAttr.match(/from=["']?(top|bottom)["']?/i);
                                 const regexMatch = rawAttr.match(/regex=["']([^"']+)["']/i);
+                                const contextMatch = rawAttr.match(/context=["']?(\d+)["']?/i);
+                                const anchorMatch = rawAttr.match(/anchor=["']([^"']+)["']/i);
+                                const shaMatch = rawAttr.match(/sha=["']([^"']+)["']/i);
+                                const acceptNewMatch = rawAttr.match(/accept_new=["']?(true|false)["']?/i);
                                 const peekOpts: any = {};
                                 if (linesMatch) peekOpts.lines = parseInt(linesMatch[1], 10);
                                 if (wordsMatch) peekOpts.words = parseInt(wordsMatch[1], 10);
                                 if (offsetMatch) peekOpts.offset = parseInt(offsetMatch[1], 10);
                                 if (fromMatch) peekOpts.from = fromMatch[1].toLowerCase();
                                 if (regexMatch) peekOpts.regex = regexMatch[1];
+                                if (contextMatch) peekOpts.context = parseInt(contextMatch[1], 10);
+                                if (anchorMatch) peekOpts.anchor = anchorMatch[1];
+                                if (shaMatch) peekOpts.sha = shaMatch[1];
+                                if (acceptNewMatch) peekOpts.acceptNew = acceptNewMatch[1].toLowerCase() === 'true';
 
                                 const peekPayload = rawPaths.map(p => ({ path: p, ...peekOpts }));
                                 const peekRes = await this._contextManager.peekFiles(peekPayload);
@@ -6387,12 +6510,14 @@ The user has CONFIRMED and VALIDATED your plan.
                                     } else {
                                         anyOk = true;
                                         const preview = pr.content.length > 3000 ? pr.content.substring(0, 3000) + '\n... [truncated]' : pr.content;
-                                        outMsgs.push(`### 📄 PEEK: \`${pr.path}\`\n\`\`\`\n${preview}\n\`\`\``);
+                                        const shaTag = pr.sha ? ` (sha=${pr.sha})` : '';
+                                        outMsgs.push(`### 📄 PEEK: \`${pr.path}\`${shaTag}\n\`\`\`\n${preview}\n\`\`\``);
                                     }
                                 }
                                 toolResult = outMsgs.join('\n\n');
                                 isSuccess = anyOk;
                                 completedDynamicActions.push(`Peeked at ${rawPaths.length} file(s).`);
+                            }
                             }
                         } else if (action.tag === 'show_symbol') {
                             const attrStr = (action as any).attrStr || action.params || "";
@@ -6444,9 +6569,11 @@ The user has CONFIRMED and VALIDATED your plan.
                                 workspaceRoot: folders?.[0],
                                 currentPlan: null
                             };
+                            const sliceMatch = attrStr.match(/slice=["']([^"']+)["']/i);
                             const symRes = await showSymbolTool.execute({
                                 target: filePath,
-                                symbols: symbolsList
+                                symbols: symbolsList,
+                                slice: sliceMatch ? sliceMatch[1].trim() : undefined
                             }, env as any, controller.signal);
 
                             toolResult = symRes.output;
@@ -6509,27 +6636,78 @@ The user has CONFIRMED and VALIDATED your plan.
                                 completedDynamicActions.push(`Blocked <grep> (disabled in HUD).`);
                             } else {
                             const attrStr = `${action.attrStr || ''} ${action.params || ''}`.trim();
-                            const pMatch = attrStr.match(/(?:pattern|query)=["']([^"']+)["']/i);
+                            const pMatch = attrStr.match(/(?:pattern|query|symbol)=["']([^"']+)["']/i);
                             const pattern = (pMatch ? pMatch[1] : (action.params || '').split(/[\r\n]+/)[0]).replace(/^['"]|['"]$/g, '').trim();
                             const pathSubMatch = attrStr.match(/(?:path|include)=["']([^"']+)["']/i);
-                            const subPath = pathSubMatch ? pathSubMatch[1].trim() : undefined;
+                            const scopeMatch = attrStr.match(/scope=["']([^"']+)["']/i);
+                            const kindMatch = attrStr.match(/kind=["'](definition|references|text)["']/i);
+                            const offsetMatch = attrStr.match(/offset=["']?(\d+)["']?/i);
+                            const contextMatch = attrStr.match(/context=["']?(\d+)["']?/i);
+
+                            const scopeVal = scopeMatch ? scopeMatch[1].trim() : 'workspace';
+                            const kindVal = kindMatch ? kindMatch[1].toLowerCase() : 'text';
+                            const offsetVal = offsetMatch ? Math.max(0, parseInt(offsetMatch[1], 10)) : 0;
+                            const contextVal = contextMatch ? Math.max(0, Math.min(10, parseInt(contextMatch[1], 10))) : 0;
+
+                            let subPath = pathSubMatch ? pathSubMatch[1].trim() : undefined;
+                            if (scopeVal.startsWith('path=')) {
+                                subPath = scopeVal.substring(5).trim();
+                            } else if (scopeVal === 'loaded') {
+                                const provider = this._contextManager.getContextStateProvider();
+                                const mutedSet = new Set((this._currentDiscussion?.mutedFiles || []).map(m => m.replace(/\\/g, '/').toLowerCase()));
+                                const loadedPaths = (provider?.getIncludedFiles() || [])
+                                    .filter(f => f && f.path && !mutedSet.has(f.path.replace(/\\/g, '/').toLowerCase()))
+                                    .map(f => f.path);
+                                if (loadedPaths.length > 0) {
+                                    subPath = loadedPaths.join(',');
+                                }
+                            }
 
                             if (!pattern) {
                                 toolResult = "Error: No search pattern specified in <grep>.";
                                 isSuccess = false;
                             } else {
+                                let effectivePattern = pattern;
+                                if (kindVal === 'definition') {
+                                    const esc = pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                                    effectivePattern = `(?:^|\\s)(?:async\\s+)?(?:def|class|function|interface|const|let|var)\\s+${esc}\\b`;
+                                } else if (kindVal === 'references') {
+                                    const esc = pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                                    effectivePattern = `\\b${esc}\\b`;
+                                }
+
                                 const searchRes = await this._contextManager.searchWorkspaceContent(
-                                    pattern,
-                                    { matchCase: false, wholeWord: false, include: subPath, bypassGate: true },
+                                    effectivePattern,
+                                    { matchCase: kindVal !== 'text', wholeWord: false, include: subPath, contextLines: contextVal, maxResults: 200, maxPerFile: 20, bypassGate: true },
                                     controller.signal
                                 );
-                                if (searchRes.length > 0) {
-                                    const snippet = searchRes.slice(0, 15).map(r => `${r.path}:${r.line} - ${r.snippet}`).join('\n');
-                                    toolResult = `### 🔍 GREP RESULTS FOR "${pattern}" (${searchRes.length} hits):\n${this.wrapInSafeCodeFence(snippet)}`;
+
+                                // Mark shadowed definitions in the same file when kind="definition"
+                                if (kindVal === 'definition' && searchRes.length > 1) {
+                                    const lastLineByFile = new Map<string, string>();
+                                    for (const r of searchRes) {
+                                        if (r.line) lastLineByFile.set(r.path, r.line);
+                                    }
+                                    for (const r of searchRes) {
+                                        const lastL = lastLineByFile.get(r.path);
+                                        if (lastL && r.line && r.line !== lastL) {
+                                            r.snippet = `${r.snippet}  [SHADOWED_BY: L${lastL}]`;
+                                        }
+                                    }
+                                }
+
+                                const pageSize = 25;
+                                const paged = searchRes.slice(offsetVal, offsetVal + pageSize);
+                                if (paged.length > 0) {
+                                    const snippet = paged.map(r => `${r.path}:${r.line} - ${r.snippet}`).join('\n');
+                                    const trailer = searchRes.length > offsetVal + pageSize
+                                        ? `\n(${searchRes.length} matches; showing ${offsetVal + 1}–${offsetVal + paged.length} — use offset=${offsetVal + pageSize} to page)`
+                                        : '';
+                                    toolResult = `### 🔍 GREP RESULTS FOR "${pattern}" (${searchRes.length} hits):\n${this.wrapInSafeCodeFence(snippet)}${trailer}`;
                                     isSuccess = true;
                                     completedDynamicActions.push(`Grepped for: "${pattern}" (${searchRes.length} hits)`);
                                 } else {
-                                    toolResult = `### 🔍 GREP RESULTS FOR "${pattern}":\nNo matches found in workspace.`;
+                                    toolResult = `### 🔍 GREP RESULTS FOR "${pattern}":\nNo matches found${offsetVal > 0 ? ` at offset=${offsetVal}` : ' in workspace'}.`;
                                     isSuccess = true;
                                     completedDynamicActions.push(`Grepped for: "${pattern}" (0 hits)`);
                                 }
@@ -6598,6 +6776,26 @@ The user has CONFIRMED and VALIDATED your plan.
                                 toolResult = "Error: No file path specified in <manage_symbols>.";
                                 isSuccess = false;
                             } else {
+                                const expandRegexSymbols = async (items: string[]): Promise<string[]> => {
+                                    if (!items.some(i => i.startsWith('regex:'))) return items;
+                                    const resolved = await this._contextManager.resolveWorkspaceFromPath(filePath);
+                                    if (!resolved) return items;
+                                    const allSyms = await this._contextManager.extractSymbolList(resolved.uri);
+                                    const out: string[] = [];
+                                    for (const item of items) {
+                                        if (item.startsWith('regex:')) {
+                                            try {
+                                                const re = new RegExp(item.substring(6).trim(), 'i');
+                                                allSyms.filter(s => re.test(s.name) || re.test(s.displayName)).forEach(s => out.push(s.name));
+                                            } catch {}
+                                        } else {
+                                            out.push(item);
+                                        }
+                                    }
+                                    return out;
+                                };
+                                toActivate = await expandRegexSymbols(toActivate);
+                                toDeactivate = await expandRegexSymbols(toDeactivate);
                                 const res = await this.applySymbolBatchUpdate(
                                     filePath,
                                     toActivate,
@@ -6606,7 +6804,115 @@ The user has CONFIRMED and VALIDATED your plan.
                                 );
                                 toolResult = res.message;
                                 isSuccess = res.success;
-                                completedDynamicActions.push(`Updated symbol visibility for ${filePath}`);
+                                completedDynamicActions.push(`Managed symbols for ${filePath}`);
+                            }
+                        } else if (action.tag === 'read') {
+                            const attrStr = action.attrStr || '';
+                            const inner = (action.params || '').trim();
+                            const pathM = attrStr.match(/(?:path|file|target)=["']([^"']+)["']/i);
+                            let reqPath = (pathM ? pathM[1] : (inner.split(/[\r\n\s]+/)[0] || '')).replace(/^['"]|['"]$/g, '').trim();
+                            const modeM = attrStr.match(/\bmode=["'](overview|structure|full|symbol|range)["']/i);
+                            const modeVal = modeM ? modeM[1].toLowerCase() : 'overview';
+
+                            if (!reqPath) {
+                                toolResult = 'Error: Missing "path" attribute in <read>.';
+                                isSuccess = false;
+                            } else if (modeVal === 'symbol') {
+                                const symM = attrStr.match(/\b(?:symbol|symbols)=["']([^"']+)["']/i);
+                                const sliceM = attrStr.match(/\bslice=["']([^"']+)["']/i);
+                                const syms = symM ? symM[1].split(/[\r\n,;]+/).map(s => s.trim()).filter(Boolean) : [];
+                                if (syms.length === 0 && reqPath.includes(':') && !/^[a-zA-Z]:[\\/]/.test(reqPath)) {
+                                    const col = reqPath.indexOf(':');
+                                    syms.push(...reqPath.substring(col + 1).split(/[\r\n,;]+/).map(s => s.trim()).filter(Boolean));
+                                    reqPath = reqPath.substring(0, col).trim();
+                                }
+                                const { showSymbolTool } = require('../../tools/builtins/showSymbol');
+                                const env = { contextManager: this._contextManager, lollmsApi: this._lollmsAPI, workspaceRoot: folders?.[0], currentPlan: null };
+                                const symRes = await showSymbolTool.execute({ target: reqPath, symbols: syms, slice: sliceM?.[1] }, env as any, controller.signal);
+                                toolResult = symRes.output;
+                                isSuccess = symRes.success;
+                                completedDynamicActions.push(`Read symbol (${reqPath})`);
+                            } else if (modeVal === 'range') {
+                                const linesM = attrStr.match(/lines=["']?(\d+)["']?/i);
+                                const offsetM = attrStr.match(/offset=["']?(\d+)["']?/i);
+                                const anchorM = attrStr.match(/anchor=["']([^"']+)["']/i);
+                                const regexM = attrStr.match(/regex=["']([^"']+)["']/i);
+                                const contextM = attrStr.match(/context=["']?(\d+)["']?/i);
+                                const shaM = attrStr.match(/sha=["']([^"']+)["']/i);
+                                const acceptNewM = attrStr.match(/accept_new=["']?(true|false)["']?/i);
+                                const peekRes = await this._contextManager.peekFiles([{
+                                    path: reqPath,
+                                    lines: linesM ? parseInt(linesM[1], 10) : undefined,
+                                    offset: offsetM ? parseInt(offsetM[1], 10) : undefined,
+                                    anchor: anchorM?.[1],
+                                    regex: regexM?.[1],
+                                    context: contextM ? parseInt(contextM[1], 10) : undefined,
+                                    sha: shaM?.[1],
+                                    acceptNew: acceptNewM ? acceptNewM[1].toLowerCase() === 'true' : undefined
+                                }]);
+                                const pr = peekRes[0];
+                                if (!pr || pr.error) {
+                                    toolResult = `❌ ${reqPath}: ${pr?.error || 'Failed to read range.'}`;
+                                    isSuccess = false;
+                                } else {
+                                    const shaTag = pr.sha ? ` (sha=${pr.sha})` : '';
+                                    toolResult = `### 📄 READ RANGE: \`${pr.path}\`${shaTag}\n\`\`\`\n${pr.content}\n\`\`\``;
+                                    isSuccess = true;
+                                }
+                                completedDynamicActions.push(`Read range (${reqPath})`);
+                            } else if (modeVal === 'full') {
+                                await this.unmuteFiles([reqPath]);
+                                await this._contextManager.getContextStateProvider()?.addFilesToContext([reqPath]);
+                                this.recordCurrentPromptFiles([reqPath]);
+                                turnJustAddedFiles.push(reqPath);
+                                toolResult = `Success: Activated full source code ([C]) for \`${reqPath}\`.`;
+                                isSuccess = true;
+                                completedDynamicActions.push(`Read full (${reqPath})`);
+                            } else {
+                                // overview / structure
+                                const res = await this._contextManager.resolveWorkspaceFromPath(reqPath);
+                                if (!res) {
+                                    toolResult = `Error: Could not resolve path "${reqPath}".`;
+                                    isSuccess = false;
+                                } else {
+                                    const defs = await this._contextManager.extractDefinitions(res.uri);
+                                    const estTok = Math.max(1, Math.ceil(defs.length / 3.5));
+                                    toolResult = `### 📋 OVERVIEW: \`${reqPath}\` (paying ≈${estTok.toLocaleString()} tokens; use \`<manage_symbols>\` to trim)\n${this.wrapInSafeCodeFence(defs, 'typescript')}`;
+                                    isSuccess = true;
+                                    completedDynamicActions.push(`Read overview (${reqPath})`);
+                                }
+                            }
+                        } else if (action.tag === 'list_context') {
+                            const provider = this._contextManager.getContextStateProvider();
+                            const rawInc = provider ? provider.getIncludedFiles() : [];
+                            const reconciled = this.reconcileDiscussionFiles(rawInc, (this._currentDiscussion as any)?.includedFiles);
+                            const mutedList = this._currentDiscussion?.mutedFiles || [];
+                            const { arePathsEqual: arePathsEqualList } = require('../../utils');
+                            const rows = reconciled.map(f => {
+                                const isM = mutedList.some(m => arePathsEqualList(m, f.path));
+                                const tag = isM ? '[M]' : ((f.state === 'definitions-only' || (f.state as string) === 'structure') ? '[D]' : '[C]');
+                                const tok = f.tokens || Math.max(1, Math.ceil((f.bytes || 100) / 3.5));
+                                return `- ${tag} \`${f.path}\` (~${isM ? 0 : tok} tok)`;
+                            });
+                            toolResult = `### 📋 CURRENT CONTEXT FILES (${rows.length}):\n${rows.join('\n') || '(No files in context)'}`;
+                            isSuccess = true;
+                            completedDynamicActions.push(`Listed context files (${rows.length})`);
+                        } else if (action.tag === 'note') {
+                            const noteBody = (action.params || '').trim();
+                            if (!noteBody || !folders?.[0]) {
+                                toolResult = 'Error: Empty <note> body or no workspace.';
+                                isSuccess = false;
+                            } else {
+                                const fsMod = require('fs');
+                                const pathMod = require('path');
+                                const lollmsDir = pathMod.join(folders[0].uri.fsPath, '.lollms');
+                                if (!fsMod.existsSync(lollmsDir)) fsMod.mkdirSync(lollmsDir, { recursive: true });
+                                const spPath = pathMod.join(lollmsDir, 'scratchpad.md');
+                                const entry = `\n- [R${currentTurnIndex}] ${noteBody}\n`;
+                                fsMod.appendFileSync(spPath, entry, 'utf8');
+                                toolResult = `✅ Appended note to durable scratchpad (.lollms/scratchpad.md).`;
+                                isSuccess = true;
+                                completedDynamicActions.push(`Appended scratchpad note`);
                             }
                         } else if (action.tag === 'query_architecture' || action.tag === 'sparql') {
                             if (this._discussionCapabilities.sparqlEnabled === false) {
@@ -6668,10 +6974,19 @@ The user has CONFIRMED and VALIDATED your plan.
                             isSuccess = testRes.success;
                             completedDynamicActions.push(`Ran tests on [${targets.join(', ')}]: ${isSuccess ? 'PASSED' : 'FAILED'}`);
                         } else if (action.tag === 'execute_code') {
-                            const langMatch = (action.attrStr || '').match(/\blang=["']?([\w\-\+#.]+)["']?/i);
+                            const attrStr = action.attrStr || '';
+                            const langMatch = attrStr.match(/\blang=["']?([\w\-\+#.]+)["']?/i);
                             const lang = (langMatch ? langMatch[1] : 'bash').toLowerCase();
+                            const isBackground = /\bbackground=["']?true["']?/i.test(attrStr);
+                            const waitSMatch = attrStr.match(/\bwait_s=["']?(\d+)["']?/i);
+                            const timeoutSMatch = attrStr.match(/\btimeout_s=["']?(\d+)["']?/i);
+                            const summaryMatch = attrStr.match(/\bsummary=["']([^"']+)["']/i);
+                            const scriptNameMatch = attrStr.match(/\bscript_name=["']([^"']+)["']/i);
+                            const keepScript = /\bkeep=["']?true["']?/i.test(attrStr);
+                            const waitMs = Math.min(120000, Math.max(1000, (waitSMatch ? parseInt(waitSMatch[1], 10) : 10) * 1000));
+                            const timeoutMs = Math.min(300000, Math.max(5000, (timeoutSMatch ? parseInt(timeoutSMatch[1], 10) : 60) * 1000));
                             const codeBody = action.params.trim();
-                            toolDisplayName = lang;
+                            toolDisplayName = isBackground ? `${lang} (bg)` : (scriptNameMatch ? `${lang}:${scriptNameMatch[1]}` : lang);
 
                             if (!codeBody) {
                                 toolResult = "Error: Empty <execute_code> body — nothing to execute.";
@@ -6682,10 +6997,14 @@ The user has CONFIRMED and VALIDATED your plan.
                             } else {
                                 const workspaceRoots = folders.map(f => f.uri.fsPath);
                                 const secLevel = this.agentManager?.getSecurityLevel?.() || (this._discussionCapabilities.agentSecurityLevel || 'guarded');
-                                const validation = AgentSecurityGuard.validateExecution(codeBody, lang, {
+                                const guardOpts = {
                                     workspaceRoots,
-                                    level: secLevel
-                                });
+                                    level: secLevel,
+                                    authorizedFamilies: (this._discussionCapabilities.agentAuthorizedFamilies || []) as any,
+                                    allowAll: this._discussionCapabilities.agentAllowAll === true,
+                                    unauthorizedAction: this._discussionCapabilities.agentUnauthorizedAction || 'ask'
+                                };
+                                const validation = AgentSecurityGuard.validateExecution(codeBody, lang, guardOpts);
 
                                 let executionPermitted = validation.allowed;
                                 let denyReason = validation.reason;
@@ -6705,7 +7024,7 @@ The user has CONFIRMED and VALIDATED your plan.
                                                 try {
                                                     const bytes = await vscode.workspace.fs.readFile(resolved.uri);
                                                     const scriptText = Buffer.from(bytes).toString('utf8');
-                                                    const scriptScan = AgentSecurityGuard.analyzeScriptContent(scriptText, resolved.relativePath, secLevel, workspaceRoots);
+                                                    const scriptScan = AgentSecurityGuard.analyzeScriptContent(scriptText, resolved.relativePath, secLevel, workspaceRoots, guardOpts);
                                                     if (scriptScan.decision === 'block') {
                                                         executionPermitted = false;
                                                         denyReason = scriptScan.reason;
@@ -6726,7 +7045,11 @@ The user has CONFIRMED and VALIDATED your plan.
                                 } else {
                                     if (validation.decision === 'confirm' && !(this._currentDiscussion as any)?.allowAllExecuteCodeForDiscussion) {
                                         const safeReason = String(denyReason || 'Requires user confirmation').replace(/"/g, '&quot;');
+                                        const guardFamilies = Array.isArray((validation as any).families) && (validation as any).families.length > 0
+                                            ? (validation as any).families.join(', ')
+                                            : 'strict_mode';
                                         const confirmPrompt = `### 🛡️ Security Confirmation Required (\`<execute_code lang="${lang}">\`)
+**Guard Family:** \`${guardFamilies}\`
 **Reason:** ${denyReason}
 
 ${this.wrapInSafeCodeFence(codeBody, lang)}
@@ -6776,11 +7099,26 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                                         const { execFile } = require('child_process');
                                         const pathMod = require('path');
                                         const fsMod = require('fs');
-                                        const tempDir = pathMod.join(folders[0].uri.fsPath, '.lollms', 'temp_scripts');
+                                        const tempDir = scriptNameMatch
+                                            ? pathMod.join(folders[0].uri.fsPath, '.lollms', 'scripts')
+                                            : pathMod.join(folders[0].uri.fsPath, '.lollms', 'temp_scripts');
                                         if (!fsMod.existsSync(tempDir)) {
                                             fsMod.mkdirSync(tempDir, { recursive: true });
                                         }
-                                        const stamp = `${Date.now()}_${Math.random().toString(36).slice(2)}`;
+                                        // Auto-prune stale sandbox scripts older than 24 hours
+                                        try {
+                                            const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+                                            for (const f of fsMod.readdirSync(tempDir)) {
+                                                const fp = pathMod.join(tempDir, f);
+                                                const st = fsMod.statSync(fp);
+                                                if (st.isFile() && st.mtimeMs < cutoff) {
+                                                    fsMod.unlinkSync(fp);
+                                                }
+                                            }
+                                        } catch {}
+                                        const stamp = scriptNameMatch
+                                            ? scriptNameMatch[1].replace(/[^a-zA-Z0-9._-]/g, '_')
+                                            : `${Date.now()}_${Math.random().toString(36).slice(2)}`;
                                         let scriptPath = '';
                                         let cmd = '';
                                         let cmdArgs: string[] = [];
@@ -6809,10 +7147,61 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                                                 }
                                             }
 
-                                            const execRes = await new Promise<{ stdout: string; stderr: string; code: number }>((resolve) => {
-                                                execFile(cmd, cmdArgs, { cwd: folders[0].uri.fsPath, encoding: 'utf8', timeout: 60000, maxBuffer: 1024 * 1024 }, (err: any, stdout: string, stderr: string) => {
-                                                    resolve({ stdout: stdout || '', stderr: stderr || '', code: err ? (typeof err.code === 'number' ? err.code : 1) : 0 });
-                                                });
+                                            const { spawn } = require('child_process');
+                                            const execRes = await new Promise<{ stdout: string; stderr: string; code: number; pid?: number; stillRunning?: boolean }>((resolve) => {
+                                                if (isBackground) {
+                                                    const child = spawn(cmd, cmdArgs, {
+                                                        cwd: folders[0].uri.fsPath,
+                                                        detached: process.platform !== 'win32',
+                                                        stdio: ['ignore', 'pipe', 'pipe']
+                                                    });
+                                                    let outBuf = '';
+                                                    let errBuf = '';
+                                                    let exited = false;
+                                                    let exitCode = 0;
+
+                                                    const appendBounded = (buf: string, chunk: any, maxLen: number) => {
+                                                        const next = buf + String(chunk || '');
+                                                        if (next.length <= maxLen) return next;
+                                                        return next.slice(0, Math.floor(maxLen * 0.25)) + '\n... [truncated] ...\n' + next.slice(-Math.floor(maxLen * 0.7));
+                                                    };
+
+                                                    child.stdout?.on('data', (d: any) => { outBuf = appendBounded(outBuf, d, 20000); });
+                                                    child.stderr?.on('data', (d: any) => { errBuf = appendBounded(errBuf, d, 8000); });
+                                                    child.on('exit', (code: number | null) => {
+                                                        exited = true;
+                                                        exitCode = typeof code === 'number' ? code : 0;
+                                                        clearTimeout(waitTimer);
+                                                        resolve({ stdout: outBuf, stderr: errBuf, code: exitCode, pid: child.pid, stillRunning: false });
+                                                    });
+                                                    child.on('error', (err: any) => {
+                                                        exited = true;
+                                                        clearTimeout(waitTimer);
+                                                        resolve({ stdout: outBuf, stderr: errBuf + '\n' + err.message, code: 1, pid: child.pid, stillRunning: false });
+                                                    });
+
+                                                    const waitTimer = setTimeout(() => {
+                                                        if (!exited) {
+                                                            resolve({ stdout: outBuf, stderr: errBuf, code: 0, pid: child.pid, stillRunning: true });
+                                                        }
+                                                    }, waitMs);
+
+                                                    controller.signal.addEventListener('abort', () => {
+                                                        if (!exited && child.pid) {
+                                                            try {
+                                                                if (process.platform === 'win32') {
+                                                                    execFile('taskkill', ['/pid', String(child.pid), '/T', '/F'], () => {});
+                                                                } else {
+                                                                    process.kill(-child.pid, 'SIGKILL');
+                                                                }
+                                                            } catch {}
+                                                        }
+                                                    }, { once: true });
+                                                } else {
+                                                    execFile(cmd, cmdArgs, { cwd: folders[0].uri.fsPath, encoding: 'utf8', timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (err: any, stdout: string, stderr: string) => {
+                                                        resolve({ stdout: stdout || '', stderr: stderr || '', code: err ? (typeof err.code === 'number' ? err.code : 1) : 0 });
+                                                    });
+                                                }
                                             });
 
                                             const trim = (s: string, n: number) => {
@@ -6827,17 +7216,29 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                                             const outGate = await ContextPoisoningGate.sanitizeExecutionOutput(rawOut, `execute_code://${lang}/stdout`, { signal: controller.signal });
                                             const errGate = await ContextPoisoningGate.sanitizeExecutionOutput(rawErr, `execute_code://${lang}/stderr`, { signal: controller.signal });
 
-                                            const out = outGate.sanitizedOutput;
-                                            const errOut = errGate.sanitizedOutput;
+                                            let out = outGate.sanitizedOutput;
+                                            let errOut = errGate.sanitizedOutput;
+                                            if (summaryMatch?.[1]) {
+                                                try {
+                                                    const sumRe = new RegExp(summaryMatch[1], 'i');
+                                                    out = out.split('\n').filter((l: string) => sumRe.test(l)).join('\n') || '(no lines matched summary regex)';
+                                                    if (errOut) {
+                                                        errOut = errOut.split('\n').filter((l: string) => sumRe.test(l)).join('\n');
+                                                    }
+                                                } catch {}
+                                            }
                                             isSuccess = execRes.code === 0 && !outGate.blocked && !errGate.blocked;
-                                            toolResult = `### ⚡ EXECUTE_CODE (${lang}) — Exit Code: ${execRes.code}\n**stdout:**\n${this.wrapInSafeCodeFence(out || '(empty)')}\n${errOut ? `**stderr:**\n${this.wrapInSafeCodeFence(errOut)}\n` : ''}`;
+                                            const bgStatus = execRes.stillRunning
+                                                ? ` | status="running" (PID: ${execRes.pid})`
+                                                : ` | status="exited(rc=${execRes.code})"`;
+                                            toolResult = `### ⚡ EXECUTE_CODE (${lang})${bgStatus}\n**stdout:**\n${this.wrapInSafeCodeFence(out || '(empty)')}\n${errOut ? `**stderr:**\n${this.wrapInSafeCodeFence(errOut)}\n` : ''}`;
                                             completedDynamicActions.push(`Executed ${lang} code (exit ${execRes.code}).`);
                                         } catch (execErr: any) {
                                             toolResult = `Error executing <execute_code lang="${lang}">: ${execErr.message}`;
                                             isSuccess = false;
                                             completedDynamicActions.push(`Crashed executing ${lang} code.`);
                                         } finally {
-                                            try { if (scriptPath && !isInlineShell && fsMod.existsSync(scriptPath)) fsMod.unlinkSync(scriptPath); } catch {}
+                                            try { if (scriptPath && !isInlineShell && !keepScript && fsMod.existsSync(scriptPath)) fsMod.unlinkSync(scriptPath); } catch {}
                                         }
                                     }
                                 }
@@ -7109,7 +7510,7 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                 );
 
                 const transientTokens = Math.ceil(getTransientChars(loopTransientTurns) / 3.5);
-                const turnProtectedFiles = Array.from(new Set([...activePhaseTargetFiles, ...turnJustAddedFiles]));
+                const turnProtectedFiles = Array.from(new Set([...activePhaseTargetFiles, ...turnJustAddedFiles, ...Array.from(this._currentPromptAddedFiles)]));
                 const turnBudgetOpt = await this.enforceContextBudgetProtection(
                     currentContextPayload,
                     rawUserPromptText,
@@ -7204,17 +7605,56 @@ Keep each phase focused on a small subset (1–3 files${requestedTargetsList.len
                     : (roundsRemainingEndTag <= 3
                         ? `\n⚠️ **APPROACHING ROUND LIMIT (${roundsRemainingEndTag}/${maxTurnsLimit} remaining)**: Prepare to wrap up, clean up temporary files, and end with \`</end>\` or ask the user for more rounds.`
                         : `\n🔄 **Auto-Mode Round Budget**: ${roundsRemainingEndTag} of ${maxTurnsLimit} round(s) remaining.`);
-                loopMessages.push({
+                const endTagContinuationMsg: ChatMessage = {
                     role: 'user',
                     content: `${turnPatchReport ? `${turnPatchReport}\n` : ''}### ⏳ CONTINUATION REQUIRED — EXPLICIT END TAG MISSING
 "Require Explicit End Tag" is enabled and your response did not contain the completion marker.${endTagBudgetWarning}
 - If work remains, continue IMMEDIATELY: use tool tags ${toolExamples} or \`<file path="..." action="write|patch|update_symbol">\` mutation tags.
 - Do NOT wait for the user to say "continue".
-- When the task is fully complete, end your final response with the tag \`</end>\` (or \`</done>\`).
+- **NEVER** emit \`</end>\` or \`</done>\` on intermediate turns (doing so halts the loop immediately). Emit \`</end>\` (or \`</done>\`) **ONLY** in your final response when the entire task is 100% complete.
 
 Respond immediately.`
-                });
-                loopMessages = ensureStrictAlternatingRoles(loopMessages);
+                };
+                loopTransientTurns.push({ role: 'assistant', content: stripThinkingTags(turnResponse).trim() }, endTagContinuationMsg);
+                const endTagTransientTokens = Math.ceil(
+                    loopTransientTurns.reduce((sum, m) => sum + (typeof m.content === 'string' ? m.content.length : 0), 0) / 3.5
+                );
+                const endTagBudgetOpt = await this.enforceContextBudgetProtection(
+                    currentContextPayload,
+                    rawUserPromptText,
+                    targetModel,
+                    controller.signal,
+                    history,
+                    activePhaseTargetFiles,
+                    assistantMessageId,
+                    processId,
+                    endTagTransientTokens
+                );
+                currentContextPayload = endTagBudgetOpt.contextData;
+                history = endTagBudgetOpt.history;
+                loopMessages = ensureStrictAlternatingRoles([
+                    ...buildLoopMessages(currentContextPayload, false),
+                    ...loopTransientTurns
+                ]);
+                await runTurn(isInsideMultiPhaseExecution);
+                return;
+            } else if (isAutoModeActive && roundEntry.patchesFailed.length > 0 && consecutiveFailsCount < maxFailsAllowed && !forceFinalAnswerNoTools) {
+                consecutiveFailsCount++;
+                const failedReport = roundEntry.patchesFailed
+                    .map(fp => `- \`${fp.filePath}\`: ${fp.error}`)
+                    .join('\n');
+                roundEntry.notes.push(`Patch failure reported to coder (${roundEntry.patchesFailed.length} failed)`);
+                this.log(`[Auto Mode] ${roundEntry.patchesFailed.length} patch(es) failed to apply. Reporting to coder for next round (${consecutiveFailsCount}/${maxFailsAllowed}).`, 'WARN');
+
+                const failFeedbackMsg: ChatMessage = {
+                    role: 'user',
+                    content: `### ❌ PATCH APPLICATION FAILED (${roundEntry.patchesFailed.length} file(s))\nThe following patches failed to apply to disk:\n${failedReport}\n\nPlease inspect the current file contents in \`LOADED FILE CONTENTS\` and output corrected \`<file path="..." action="patch|update_symbol|write">\` blocks.`
+                };
+                loopTransientTurns.push({ role: 'assistant', content: stripThinkingTags(turnResponse).trim() }, failFeedbackMsg);
+                loopMessages = ensureStrictAlternatingRoles([
+                    ...buildLoopMessages(currentContextPayload, false),
+                    ...loopTransientTurns
+                ]);
                 await runTurn(isInsideMultiPhaseExecution);
                 return;
             } else {
@@ -7485,7 +7925,9 @@ ${phaseSigs}${phaseTargets}> 🎯 **Instructions for Implementation**:
                             if (controller?.signal.aborted || phaseStreamCtrl.signal.aborted) return;
                             const prevLen = phaseResponse.length;
                             phaseResponse += chunk;
-                            if (chunk.includes('>')) {
+                            const requiresEndTagInPhase = (this._discussionCapabilities as any).requireExplicitEndTag === true ||
+                                (this._currentDiscussion?.capabilities as any)?.requireExplicitEndTag === true;
+                            if (requiresEndTagInPhase && chunk.includes('>')) {
                                 const endMatch = findExplicitEndTag(phaseResponse);
                                 if (endMatch) {
                                     phaseEndedByTag = true;
@@ -7563,7 +8005,8 @@ ${phaseSigs}${phaseTargets}> 🎯 **Instructions for Implementation**:
                 'Focus Chat'
             ).then(choice => {
                 if (choice === 'Focus Chat' && !this._isDisposed) {
-                    this._panel.reveal();
+                    this._panel.reveal(undefined, false);
+                    this._panel.webview.postMessage({ command: 'focusChatAndScrollToLast' });
                 }
             });
         }
@@ -8287,7 +8730,7 @@ ${cleanOutput.substring(0, 3000) || '(Process exited with error)'}
 
 **DEBUGGING MANDATE (${isAssistant ? 'ASSISTANT MODE - HUMAN VALIDATION REQUIRED' : 'AGENT MODE'}):**
 1. **View & Analyze**: Diagnose the exact root cause from the traceback, exception, or unexpected output.
-${isFast ? '2. **Request Missing Files**: If you need to inspect additional files from the project tree, request them using `<unmute_files>` or `<add_files_to_context>`.' : '2. **Consult Librarian if needed**: If you need to inspect or locate files, summon the Librarian using `<ask_librarian>`.'}
+2. **Request Missing Files**: If you need to inspect additional files from the project tree, request them using \`<unmute_files>\`, \`<add_files_to_context>\`, \`<show_symbol>\`, or \`<grep>\`.
 3. **Propose Surgical Fix**: Provide the surgical fix using \`<file path="..." action="patch">\` (or targeted symbol replacement \`<file path="..." action="update_symbol">\`).
 ${isAssistant ? '4. **Human Validation Gate**: Because we are in Assistant Mode, do not assume changes are applied automatically. Present the changes clearly for the user to review in the diff editor and apply. Explain how the fix resolves the issue.' : '4. Apply the fix and verify.'}`;
           } else {
@@ -11983,6 +12426,7 @@ OUTPUT RULES:
             case 'updateDiscussionModel':
                 if (this._currentDiscussion) {
                     this._currentDiscussion.model = message.model || undefined;
+                    this._discussionManager.context.globalState.update('lollms_last_used_model', message.model || undefined);
                     ChatPanel._tokenCountCache.clear();
                     const effectiveModel = message.model || this._lollmsAPI.getModelName();
                     this._panel.webview.postMessage({ command: 'updateModelNameOnly', modelName: effectiveModel });
@@ -12260,29 +12704,7 @@ Task:
                     this.updateAgentMode(this.agentManager?.getIsActive() || false);
                 }
                 break;
-            case 'toggleAgentMode':
-                this.agentManager.toggleAgentMode();
-                this._discussionCapabilities.agentMode = this.agentManager.getIsActive();
-                this.saveCapabilities();
-                this._panel.webview.postMessage({ command: 'updateDiscussionCapabilities', capabilities: this._discussionCapabilities });
-                break;
-            case 'setAgentMode':
-                {
-                    const isActive = !!message.isActive;
-                    this._discussionCapabilities.agentMode = isActive;
-                    if (this.agentManager) {
-                        (this.agentManager as any).isActive = isActive;
-                    }
-                    await this.saveCapabilities();
-                    this.updateAgentMode(isActive);
-                    ChatPanel.panels.forEach(p => {
-                        if (!p._isDisposed && p._panel && p._panel.webview) {
-                            p._panel.webview.postMessage({ command: 'setAgentMode', isActive });
-                            p._panel.webview.postMessage({ command: 'updateDiscussionCapabilities', capabilities: p._discussionCapabilities });
-                        }
-                    });
-                }
-                break;
+
             case 'agentSecurityAction':
                 {
                     const act = message.action;
@@ -12352,58 +12774,7 @@ Task:
                     this.resolvePendingAgentQuestion(answerText);
                 }
                 break;
-            case 'runAgent':
-                if (!this._currentDiscussion) return;
-                try {
-                    await vscode.workspace.saveAll(false);
-                } catch {}
 
-                // Handle continuation after manual approval
-                if (message.objective === 'CONTINUE_AFTER_APPROVAL') {
-                    const approvedTaskId = parseInt(message.taskId, 10);
-                    const alwaysAllow = !!message.alwaysAllow;
-
-                    if (alwaysAllow && (this.agentManager as any)['currentPlan']) {
-                        const task = (this.agentManager as any)['currentPlan'].tasks.find((t: any) => t.id === approvedTaskId);
-                        if (task) {
-                            const policies = this._discussionCapabilities.toolPolicies || {};
-                            policies[task.action] = 'autonomous';
-                            await this.updateCapabilities({ toolPolicies: policies });
-                        }
-                    }
-
-                    const { id: processId, controller } = this.processManager.register(this.discussionId, 'Executing approved task...');
-                    this.updateGeneratingState();
-
-                    try {
-                        await this.agentManager.resumeTask(approvedTaskId, processId, controller.signal);
-                    } finally {
-                        this.processManager.unregister(processId);
-                        this.updateGeneratingState();
-                    }
-                    return;
-                }
-
-                if (message.message) await this.addMessageToDiscussion(message.message);
-                if (vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0) {
-                    await this.agentManager.handleUserMessage(
-                        message.objective, 
-                        this._currentDiscussion, 
-                        vscode.workspace.workspaceFolders[0]
-                    );
-                } else {
-                    this.addMessageToDiscussion({ role: 'system', content: 'Agent requires an active workspace folder.' });
-                    this.updateGeneratingState();
-                }
-                break;
-            case 'retryAgentTask':
-                this.agentManager?.retryFailedTask(parseInt(message.taskId, 10));
-                break;
-            case 'editAndRetryAgentTask':
-                if (this.agentManager) {
-                    this.agentManager.editAndRetryTask(parseInt(message.taskId, 10), message.params);
-                }
-                break;
             case 'loadFile':
                 {
                     const { name: fileName2, content: fileContent2, isImage: isImage2 } = message.file;
@@ -13129,6 +13500,9 @@ ${itemizedReports.join('\n\n---\n\n')}
                         await vscode.workspace.getConfiguration('lollmsVsCoder').update('preciseTokenization', partial.preciseTokenization, vscode.ConfigurationTarget.Global);
                     }
 
+                    if (partial.verifierMode === true && partial.allowCodeExecution !== false) {
+                        partial.allowCodeExecution = true;
+                    }
                     if (partial.allowCodeExecution === false) {
                         partial.autoExecuteCode = false;
                     }
@@ -14491,9 +14865,8 @@ ${itemizedReports.join('\n\n---\n\n')}
                                   seenNonWs = true;
                                   continue;
                               } else {
-                                  rebuilt += `&lt;/${rawCloseName}&gt;`;
                                   wasRepaired = true;
-                                  repairs.push(`Escaped stray </${rawCloseName}>`);
+                                  repairs.push(`Stripped stray </${rawCloseName}>`);
                                   col += closeLen;
                                   seenNonWs = true;
                                   continue;
@@ -14968,7 +15341,7 @@ ${itemizedReports.join('\n\n---\n\n')}
               ? Math.min(triggerBudget, Math.round(maxTokens * Math.min(baseTargetPct, 55) / 100))
               : (pruningStrategy === 'permissive'
                   ? Math.min(triggerBudget, Math.max(rawTargetBudget, Math.round(maxTokens * 0.88)))
-                  : Math.min(triggerBudget, Math.max(rawTargetBudget, Math.round(maxTokens * 0.82))));
+                  : Math.min(triggerBudget, rawTargetBudget));
 
           let activeHistory = (historyMessages || (this._currentDiscussion.llmHistory || this._currentDiscussion.messages || []).filter(m => !m.skipInPrompt)).map(m => ({
               ...m,
@@ -15157,13 +15530,42 @@ ${itemizedReports.join('\n\n---\n\n')}
               if (recentTurns.includes(norm) || (baseName.length > 2 && recentTurns.includes(baseName))) score += 2000;
               if (norm.includes('main') || norm.includes('app') || norm.includes('types') || norm.includes('schema') || norm.includes('index')) score += 200;
 
-              const bodyLower = (fb.rawContent || '').toLowerCase();
-              for (const kw of promptKeywords) {
-                  if (norm.includes(kw)) score += 1500;
-                  if (bodyLower.includes(kw)) score += 300;
+              const bodyRaw = fb.rawContent || '';
+              const bodyLower = bodyRaw.toLowerCase();
+
+              const activityTs = this._contextManager.getFileActivityTimestamp(rawPath);
+              if (activityTs > 0) {
+                  const ageMs = Math.max(0, Date.now() - activityTs);
+                  const maxWindowMs = 30 * 60 * 1000;
+                  if (ageMs < maxWindowMs) {
+                      score += Math.round((1 - ageMs / maxWindowMs) * 15000);
+                  }
               }
+
+              const docLenFactor = 1 + Math.log(1 + Math.max(1, bodyLower.length / 40));
               for (const kw of allKeywords) {
-                  if (!promptKeywords.includes(kw) && norm.includes(kw)) score += 150;
+                  const isPromptKw = promptKeywords.includes(kw);
+                  if (norm.includes(kw)) {
+                      score += isPromptKw ? 1800 : 400;
+                  }
+                  if (kw.length >= 3 && bodyLower.includes(kw)) {
+                      let count = 0;
+                      let pos = bodyLower.indexOf(kw);
+                      while (pos !== -1 && count < 15) {
+                          count++;
+                          pos = bodyLower.indexOf(kw, pos + kw.length);
+                      }
+                      const tf = count / docLenFactor;
+                      score += Math.round(tf * (isPromptKw ? 2500 : 900));
+
+                      if (/[a-z][A-Z]|_/.test(kw) || kw.length >= 6) {
+                          const escapedKw = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                          const symDefRe = new RegExp(`\\b(?:function|def|class|interface|const|let|var|async)\\s+${escapedKw}\\b|\\b${escapedKw}\\s*\\(`, 'i');
+                          if (symDefRe.test(bodyRaw)) {
+                              score += 8000;
+                          }
+                      }
+                  }
               }
 
               return {
@@ -15392,8 +15794,8 @@ ${itemizedReports.join('\n\n---\n\n')}
                   if (totalEstimated <= triggerBudget) break;
 
                   const mutePassProtected = candidateBlocks
-                      .filter(c => !c.muted && c.isProtected)
-                      .sort((a, b) => Number(a.isJustAdded) - Number(b.isJustAdded) || a.score - b.score || b.tokens - a.tokens);
+                      .filter(c => !c.muted && c.isProtected && !c.isJustAdded)
+                      .sort((a, b) => a.score - b.score || b.tokens - a.tokens);
 
                   for (const cand of mutePassProtected) {
                       if (totalEstimated <= triggerBudget) break;
@@ -15404,6 +15806,26 @@ ${itemizedReports.join('\n\n---\n\n')}
               }
 
               if (!madeProgress) break;
+          }
+
+          // Last-Resort Scratchpad Compression (only if still over triggerBudget after all code/history/tree reductions)
+          if (totalEstimated > triggerBudget && folders?.[0]?.uri?.fsPath) {
+              try {
+                  const fsMod = require('fs');
+                  const pathMod = require('path');
+                  const spPath = pathMod.join(folders[0].uri.fsPath, '.lollms', 'scratchpad.md');
+                  if (fsMod.existsSync(spPath)) {
+                      const spText = fsMod.readFileSync(spPath, 'utf8').trim();
+                      const spLines = spText.split('\n').filter((l: string) => l.trim().length > 0);
+                      if (spLines.length > 15) {
+                          const keptTail = spLines.slice(-15).join('\n');
+                          const compacted = `- [Earlier ${spLines.length - 15} scratchpad notes compacted as last resort]\n${keptTail}\n`;
+                          fsMod.writeFileSync(spPath, compacted, 'utf8');
+                          const savedSpTok = Math.max(0, Math.ceil((spText.length - compacted.length) / 3.5));
+                          totalEstimated = Math.max(0, totalEstimated - savedSpTok);
+                      }
+                  }
+              } catch {}
           }
 
           // Persist symbol-scoped, structure-only, and muted states cleanly
@@ -15483,16 +15905,25 @@ ${itemizedReports.join('\n\n---\n\n')}
 
           let compressionReport: string | undefined = undefined;
           if (compressionSummaryLines.length > 0) {
+              const didCompactHistory = historyCompressedCount > 0 || compactedCodeBlocksCount > 0;
+              const didCompactCode = convertedToSymbols.length > 0 || finalStructureEntries.length > 0 || mutedFilePaths.length > 0;
+              const didCompactTree = omittedFolders.length > 0;
+              const chosenTargets: string[] = [];
+              if (didCompactHistory) chosenTargets.push('History');
+              if (didCompactCode) chosenTargets.push('Code');
+              if (didCompactTree && chosenTargets.length === 0) chosenTargets.push('Project Tree');
+              const strategyLabel = chosenTargets.length > 0 ? chosenTargets.join(' + ') : 'Context';
+
               const phasedRuleLine = allCutFilesList.length > 0
-                  ? `\n- **Optimize Your Context**: Current full context size is **~${totalEstimated.toLocaleString()} / ${maxTokens.toLocaleString()} tokens**. Please help keep context lean: mute/remove useless or finished files (\`<mute_files>\` / \`<remove_files_from_context>\`), or collapse large files into symbols (\`<manage_symbols path="..." activate="Sym1, Sym2" />\`) while keeping only the few symbols you need intact.`
+                  ? `\n- **Optimize Your Context**: Current full context size is **~${totalEstimated.toLocaleString()} / ${maxTokens.toLocaleString()} tokens**. Please help keep context lean: mute/remove useless or finished files (\`<mute_files>\` / \`<remove_files_from_context>\`), or collapse large files into symbols (\`<manage_symbols path="..." activate="Sym1, Sym2" />\`) while keeping only the few symbols you need intact. If a file or symbol is too large, use \`<show_symbol>\` or sliced \`<peek_files>\` (when enabled) rather than re-unmuting the entire file.`
                   : '';
-              compressionReport = `Automated context compression ran before sending because context exceeded budget (${initialTotalTokens.toLocaleString()} → ${totalEstimated.toLocaleString()} est. tokens; model limit: ${maxTokens.toLocaleString()}):\n${compressionSummaryLines.join('\n')}${phasedRuleLine}`;
+              compressionReport = `Automated context compression ran [${strategyLabel}] before sending because context exceeded budget (${initialTotalTokens.toLocaleString()} → ${totalEstimated.toLocaleString()} est. tokens; model limit: ${maxTokens.toLocaleString()}):\n${compressionSummaryLines.join('\n')}${phasedRuleLine}`;
               this.log(`[Context Compression] ${compressionReport.replace(/\n/g, ' | ')}`, 'INFO');
 
               await this.addMessageToDiscussion({
                   id: `ctx_compression_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
                   role: 'system',
-                  content: `🗜️ **Context Compression Applied** (~${initialTotalTokens.toLocaleString()} → ~${totalEstimated.toLocaleString()} tokens / ${maxTokens.toLocaleString()} limit)\n${compressionSummaryLines.join('\n')}`,
+                  content: `🗜️ **Context Compression Applied — Chose: ${strategyLabel}** (~${initialTotalTokens.toLocaleString()} → ~${totalEstimated.toLocaleString()} tokens / ${maxTokens.toLocaleString()} limit)\n${compressionSummaryLines.join('\n')}`,
                   skipInPrompt: true
               });
           }

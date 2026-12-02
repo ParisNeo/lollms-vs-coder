@@ -149,6 +149,9 @@ export function isProjectFile(filePathOrItem: any): boolean {
     const p = typeof filePathOrItem === 'string' ? filePathOrItem : (filePathOrItem?.path || '');
     if (!p) return true;
     const norm = p.replace(/\\/g, '/').toLowerCase().trim();
+    if (norm.includes('.lollms/scripts/') || norm.startsWith('.lollms/scripts')) {
+        return true;
+    }
     if (
         norm.includes('.lollms/external_files') || 
         norm.startsWith('.lollms/external_files') ||
@@ -310,6 +313,9 @@ export interface DiscussionCapabilities {
     includeGitInfo?: boolean;
     agentMode: boolean;
     agentSecurityLevel?: 'strict' | 'guarded' | 'relaxed';
+    agentAuthorizedFamilies?: string[];
+    agentAllowAll?: boolean;
+    agentUnauthorizedAction?: 'ask' | 'refuse';
     dynamicMode?: boolean; // Added for live in-chat multi-turn tools loop
     debugMode: boolean;
     verifierMode: boolean;
@@ -453,8 +459,8 @@ export function isValidFilePath(filePath: string, options?: { allowExtensionless
     // Reject whitespace inside path
     if (/\s/.test(clean)) return false;
 
-    // Reject if starts or ends with slash or dot
-    if (clean.startsWith('/') || clean.endsWith('/') || clean.endsWith('.')) return false;
+    // Reject if ends with slash or dot (allow leading '/' for absolute paths)
+    if (clean.endsWith('/') || clean.endsWith('.')) return false;
 
     // Reject common placeholders
     if (/^(?:block\s*\d+|file\.ext|path\/to\/file.*|filename\.ext|code_block|snippet|undefined|null|none)$/i.test(clean)) {
@@ -1497,7 +1503,7 @@ You are operating under strict **Agentic Engineering** constraints to prevent Th
         const cleanReport = cleanedLines.join('\n').trim();
 
         if (cleanReport) {
-            librarianReportSection = `\n\n## 🏛️ CODEBASE ARCHITECTURE & WORKINGS GUIDE (LIBRARIAN FINDINGS REPORT)\nThe following architectural reference guide was compiled and patched by the Context Librarian (.lollms/structure.md) to explain the ground-truth internal workings, component relationships, and logic flow of the codebase. Always let the Librarian discover the inner workings and select files you need. Never assume function names if not seen explicitly in code or in these findings. If you detect something new or changed, update the findings using <structure action="patch">:\n${cleanReport}\n`;
+            librarianReportSection = `\n\n## 🏛️ CODEBASE ARCHITECTURE & WORKINGS GUIDE\nThe following architectural reference guide (.lollms/structure.md) explains the ground-truth internal workings, component relationships, and logic flow of the codebase. Never assume function names if not seen explicitly in code or in this guide:\n${cleanReport}\n`;
         }
     }
 
@@ -1696,10 +1702,17 @@ export function isModelVisionCapable(modelName: string, config?: vscode.Workspac
     const visionKeywords = [
         'vision', '-vl', '_vl', '-v', '_v', '4v', '5v', 'visual', 'multimodal', 
         'llava', 'bakllava', 'minicpm', 'mplug', 'internvl', 'cogvlm', 'pixtral',
-        'gpt-4o', 'gpt-4-turbo', 'gpt-4-vision', 'claude-3', 'gemini', 'omni',
-        'glm', 'glm-4', 'glm-5', 'zhipu'
+        'gpt-4o', 'gpt-4-turbo', 'gpt-4-vision', 'gpt-4.1', 'gpt-4.5', 'gpt-5',
+        'claude-3', 'claude-4', 'claude-sonnet-4', 'claude-opus-4', 'claude-haiku-4',
+        'gemini', 'omni',
+        'gemma3', 'gemma-3', 'gemma4', 'gemma-4',
+        'llama4', 'llama-4', 'llama-3.2-11b', 'llama-3.2-90b',
+        'qwen2-vl', 'qwen2.5-vl', 'qwen3-vl', 'qwen3.5', 'qwen-3.5', 'qvq',
+        'mistral-small-3', 'mistral-small3', 'mistral-medium-3', 'magistral',
+        'phi-4-multimodal', 'grok-2-vision', 'grok-3', 'grok-4', 'kimi-k2.5',
+        'glm', 'glm-4', 'glm-5', 'zhipu', 'granite-vision', 'smolvlm', 'paligemma', 'molmo'
     ];
-    if (visionKeywords.some(k => model.includes(k) || rawModel.includes(k))) {
+    if (visionKeywords.some(k => model.includes(k) || rawModel.includes(k)) || /\b(?:o1|o3|o4)(?:-|\b)/.test(rawModel)) {
         return true;
     }
 
@@ -1753,7 +1766,11 @@ export function estimateImageTokens(modelName: string, width?: number, height?: 
 
     // --- MULTIMODAL DETECTION ---
     // Keywords indicating vision capability in local/open-source models
-    const visionKeywords = ['vision', '-vl', 'multimodal', 'llava', 'minicpm', 'mplug'];
+    const visionKeywords = [
+        'vision', '-vl', '_vl', 'multimodal', 'llava', 'minicpm', 'mplug',
+        'gemma3', 'gemma-3', 'gemma4', 'gemma-4', 'qwen3.5', 'qwen-3.5', 'qvq',
+        'llama4', 'llama-4', 'llama-3.2-11b', 'llama-3.2-90b', 'pixtral', 'omni'
+    ];
     const isExplicitVision = visionKeywords.some(k => model.includes(k));
 
     // Known multimodal-first families
@@ -2062,7 +2079,7 @@ export interface ExtractedFileBlock {
 
 export interface FileTagAttributes {
     path: string;
-    action: 'write' | 'patch' | 'update_symbol';
+    action: 'write' | 'patch' | 'update_symbol' | 'delete_code';
     symbol?: string;
 }
 
@@ -2115,8 +2132,10 @@ export function parseFileTagAttributes(attrStr: string, rawContent?: string): Fi
         symbol = parts.slice(1).join(':').trim();
     }
 
-    let action: 'write' | 'patch' | 'update_symbol' = 'write';
-    if (actionRaw === 'write' || actionRaw === 'create' || actionRaw === 'overwrite' || actionRaw === 'new' || actionRaw === 'add') {
+    let action: 'write' | 'patch' | 'update_symbol' | 'delete_code' = 'write';
+    if (actionRaw === 'delete_code' || actionRaw === 'remove_code' || actionRaw === 'remove' || (actionRaw === 'delete' && rawContent && rawContent.trim().length > 0)) {
+        action = 'delete_code';
+    } else if (actionRaw === 'write' || actionRaw === 'create' || actionRaw === 'overwrite' || actionRaw === 'new' || actionRaw === 'add') {
         action = 'write';
     } else if (actionRaw === 'update_symbol' || (symbol && actionRaw !== 'patch')) {
         action = 'update_symbol';
@@ -2137,9 +2156,7 @@ export function normalizePseudoFileBlocks(text: string): string {
 
     result = result.replace(/<execute_command\b[^>]*>[\s\r\n]*(?:<command\b[^>]*>([\s\S]*?)<\/command>|([\s\S]*?))[\s\r\n]*<\/execute_command>/gi, (_m, cmd1, cmd2) => {
         const body = (cmd1 ?? cmd2 ?? '').trim();
-        return `<execute_code lang="bash">\n${body}\n</execute_code>
-
-`;
+        return `<execute_code lang="bash">\n${body}\n</execute_code>`;
     });
 
     const replaceTagRegex = /<replace\b[^>]*>[\s\r\n]*<search\b[^>]*>([\s\S]*?)<\/search>[\s\r\n]*<(?:replace_with|replace)\b[^>]*>([\s\S]*?)<\/(?:replace_with|replace)>[\s\r\n]*<\/replace>/gi;
@@ -2150,6 +2167,14 @@ export function normalizePseudoFileBlocks(text: string): string {
     const standaloneSearchReplace = /<search\b[^>]*>([\s\S]*?)<\/search>[\s\r\n]*<(?:replace_with|replace)\b[^>]*>([\s\S]*?)<\/(?:replace_with|replace)>/gi;
     result = result.replace(standaloneSearchReplace, (_match, s, r) => {
         return `<<<<<<< SEARCH\n${s.trimEnd()}\n=======\n${r.trimStart()}\n>>>>>>> REPLACE`;
+    });
+
+    result = result.replace(/^[ \t]*<delete_code\b([^>]*?)>([\s\S]*?)<\/delete_code>[ \t]*$/gim, (fullMatch, attrStr, body) => {
+        const attrs = parseFileTagAttributes(attrStr);
+        if (attrs?.path && isValidFilePath(attrs.path)) {
+            return `\n\n<file path="${attrs.path}" action="delete_code">\n${body.trim()}\n</file>\n\n`;
+        }
+        return fullMatch;
     });
 
     const existingFileRanges: { start: number; end: number }[] = [];
@@ -2543,7 +2568,8 @@ export function findExplicitEndTag(text: string): { index: number; endIndex: num
 
     let activeFence: { char: string; len: number } | null = null;
     let activeThinkTag: string | null = null;
-    let activeOpaqueTag: 'file' | 'delete_code' | 'execute_code' | null = null;
+    let activeOpaqueTag: 'file' | 'delete_code' | 'execute_code' | 'lollms_tool' | 'lollms_form' | 'user_instruction' | 'mission_briefing' | null = null;
+    let detailsDepth = 0;
 
     while (lineStart < len) {
         let nlIdx = text.indexOf('\n', lineStart);
@@ -2563,7 +2589,7 @@ export function findExplicitEndTag(text: string): { index: number; endIndex: num
             continue;
         }
 
-        if (!activeThinkTag && !activeOpaqueTag) {
+        if (!activeThinkTag && !activeOpaqueTag && detailsDepth === 0) {
             const of = lineText.match(/^[ \t]*(`{3,}|~{3,})(.*)$/);
             if (of) {
                 const marker = of[1];
@@ -2583,7 +2609,7 @@ export function findExplicitEndTag(text: string): { index: number; endIndex: num
         while (col < lineText.length) {
             const ch = lineText[col];
 
-            if (!activeThinkTag && !activeOpaqueTag && ch === '`') {
+            if (!activeThinkTag && !activeOpaqueTag && detailsDepth === 0 && ch === '`') {
                 const endCol = findMatchingInlineBacktickEnd(lineText, col);
                 if (endCol !== -1) {
                     col = endCol;
@@ -2625,6 +2651,34 @@ export function findExplicitEndTag(text: string): { index: number; endIndex: num
                     continue;
                 }
 
+                if (detailsDepth > 0) {
+                    const closeDetailsM = slice.match(/^<\/\s*details\s*>/i);
+                    if (closeDetailsM) {
+                        detailsDepth--;
+                        col += closeDetailsM[0].length;
+                        seenNonWs = true;
+                        continue;
+                    }
+                    const openDetailsM = slice.match(/^<details\b[^>]*>/i);
+                    if (openDetailsM && !openDetailsM[0].trimEnd().endsWith('/>')) {
+                        detailsDepth++;
+                        col += openDetailsM[0].length;
+                        seenNonWs = true;
+                        continue;
+                    }
+                    col++;
+                    seenNonWs = true;
+                    continue;
+                }
+
+                const openDetailsM = slice.match(/^<details\b[^>]*>/i);
+                if (openDetailsM && !openDetailsM[0].trimEnd().endsWith('/>')) {
+                    detailsDepth++;
+                    col += openDetailsM[0].length;
+                    seenNonWs = true;
+                    continue;
+                }
+
                 const openThinkM = slice.match(/^<(think|thinking|thought|analysis|reasoning)\b[^>]*>/i);
                 if (openThinkM && !openThinkM[0].trimEnd().endsWith('/>')) {
                     activeThinkTag = openThinkM[1].toLowerCase();
@@ -2646,10 +2700,10 @@ export function findExplicitEndTag(text: string): { index: number; endIndex: num
                     }
                 }
 
-                const openOpaqueM = slice.match(/^<(delete_code|execute_code)\b([^>\r\n]*?)>/i);
+                const openOpaqueM = slice.match(/^<(delete_code|execute_code|lollms_tool|lollms_form|user_instruction|mission_briefing)\b([^>\r\n]*?)>/i);
                 if (openOpaqueM) {
                     if (!openOpaqueM[2].trimEnd().endsWith('/')) {
-                        activeOpaqueTag = openOpaqueM[1].toLowerCase() as 'delete_code' | 'execute_code';
+                        activeOpaqueTag = openOpaqueM[1].toLowerCase() as any;
                     }
                     col += openOpaqueM[0].length;
                     seenNonWs = true;

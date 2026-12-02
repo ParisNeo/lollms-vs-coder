@@ -1219,16 +1219,21 @@ export class LollmsAPI {
                 }
                 content = combined || '[Image suppressed]';
             } else {
-                content = content.map(part => {
-                    if (part.type === 'image_url' && part.image_url?.url) {
-                        let url = part.image_url.url;
-                        if (!url.startsWith('data:') && !url.startsWith('http')) {
-                            url = `data:image/png;base64,${url}`;
+                content = content
+                    .filter(part => part && !part.isMuted)
+                    .map(part => {
+                        if (part.type === 'image_url' && part.image_url?.url) {
+                            let imgUrl = part.image_url.url;
+                            if (!imgUrl.startsWith('data:') && !imgUrl.startsWith('http')) {
+                                imgUrl = `data:image/png;base64,${imgUrl}`;
+                            }
+                            return { type: 'image_url', image_url: { url: imgUrl } };
                         }
-                        return { ...part, image_url: { ...part.image_url, url } };
-                    }
-                    return part;
-                });
+                        if (part.type === 'text') {
+                            return { type: 'text', text: part.text || '' };
+                        }
+                        return part;
+                    });
             }
         }
 
@@ -1254,7 +1259,8 @@ export class LollmsAPI {
         const role = msg.role.toUpperCase();
         // Fixed: If content is already an object/array (multipart), don't stringify it here, 
         // just get a preview for the logs.
-        const contentPreview = typeof msg.content === 'string' ? msg.content : "[Multipart/Vision Content]";
+        const imgCount = Array.isArray(msg.content) ? msg.content.filter((p: any) => p?.type === 'image_url' || p?.type === 'image').length : 0;
+        const contentPreview = typeof msg.content === 'string' ? msg.content : `[Multipart/Vision Content: ${imgCount} image(s)]`;
         const len = typeof msg.content === 'string' ? msg.content.length : 0;
         
         if (len > 800 && typeof msg.content === 'string') {
@@ -1309,11 +1315,42 @@ export class LollmsAPI {
     const thinkingBudget = options?.capabilities?.thinkingBudget || vsConfig.get<number>('thinkingBudget') || 16000;
     const reqMaxTokens = options?.maxTokens ?? options?.max_tokens;
 
+    const parseDataUri = (dataUrl: string): { mimeType: string; data: string } | null => {
+        const match = String(dataUrl || '').match(/^data:([^;]+);base64,([\s\S]+)$/i);
+        if (match) {
+            return { mimeType: match[1].trim(), data: match[2].trim() };
+        }
+        return null;
+    };
+
     if (backend === 'ollama') {
         url = url.endsWith('/api/chat') ? url : `${url}/api/chat`;
+        const ollamaMessages = sanitizedMessages.map((m: any) => {
+            if (!Array.isArray(m.content)) {
+                return m;
+            }
+            const textParts = m.content
+                .filter((p: any) => p && p.type === 'text' && typeof p.text === 'string')
+                .map((p: any) => p.text);
+            const images = m.content
+                .filter((p: any) => p && p.type === 'image_url' && p.image_url?.url)
+                .map((p: any) => {
+                    const parsed = parseDataUri(p.image_url.url);
+                    return parsed ? parsed.data : p.image_url.url;
+                })
+                .filter(Boolean);
+            const msgObj: any = {
+                role: m.role,
+                content: textParts.join('\n')
+            };
+            if (images.length > 0) {
+                msgObj.images = images;
+            }
+            return msgObj;
+        });
         body = { 
             model, 
-            messages: sanitizedMessages, 
+            messages: ollamaMessages, 
             stream
         };
         const ollamaOpts: any = {};
@@ -1340,9 +1377,43 @@ export class LollmsAPI {
             'anthropic-version': '2023-06-01'
         };
         const systemMsg = messages.find(m => m.role === 'system');
+        const anthropicMessages = sanitizedMessages
+            .filter((m: any) => m.role !== 'system')
+            .map((m: any) => {
+                if (!Array.isArray(m.content)) {
+                    return m;
+                }
+                const parts = m.content.map((p: any) => {
+                    if (p && p.type === 'image_url' && p.image_url?.url) {
+                        const parsed = parseDataUri(p.image_url.url);
+                        if (parsed) {
+                            return {
+                                type: 'image',
+                                source: {
+                                    type: 'base64',
+                                    media_type: parsed.mimeType,
+                                    data: parsed.data
+                                }
+                            };
+                        }
+                        return {
+                            type: 'image',
+                            source: {
+                                type: 'url',
+                                url: p.image_url.url
+                            }
+                        };
+                    }
+                    if (p && p.type === 'text') {
+                        return { type: 'text', text: p.text || '' };
+                    }
+                    return p;
+                });
+                return { role: m.role, content: parts };
+            });
         body = {
             model,
-            messages: sanitizedMessages.filter((m: any) => m.role !== 'system'),
+            messages: anthropicMessages,
             system: systemMsg ? systemMsg.content : undefined,
             stream,
             max_tokens: reqMaxTokens && reqMaxTokens > 0 ? reqMaxTokens : 4096
@@ -1384,10 +1455,30 @@ export class LollmsAPI {
         url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:${method}?key=${this.config.apiKey}`;
         headers = { 'Content-Type': 'application/json' };
         body = {
-            contents: sanitizedMessages.map((m: any) => ({
-                role: m.role === 'assistant' ? 'model' : 'user',
-                parts: [{ text: m.content }]
-            }))
+            contents: sanitizedMessages.map((m: any) => {
+                const role = m.role === 'assistant' ? 'model' : 'user';
+                if (!Array.isArray(m.content)) {
+                    return { role, parts: [{ text: String(m.content || '') }] };
+                }
+                const parts: any[] = [];
+                for (const p of m.content) {
+                    if (p && p.type === 'text' && p.text) {
+                        parts.push({ text: p.text });
+                    } else if (p && p.type === 'image_url' && p.image_url?.url) {
+                        const parsed = parseDataUri(p.image_url.url);
+                        if (parsed) {
+                            parts.push({
+                                inlineData: {
+                                    mimeType: parsed.mimeType,
+                                    data: parsed.data
+                                }
+                            });
+                        }
+                    }
+                }
+                if (parts.length === 0) parts.push({ text: '' });
+                return { role, parts };
+            })
         };
         const genConfig: any = {};
         if (options?.temperature !== undefined) {

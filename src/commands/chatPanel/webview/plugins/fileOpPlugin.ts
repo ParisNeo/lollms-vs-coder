@@ -51,6 +51,14 @@ export function normalizePseudoFileBlocks(text: string): string {
         return `<<<<<<< SEARCH\n${s.trimEnd()}\n=======\n${r.trimStart()}\n>>>>>>> REPLACE`;
     });
 
+    result = result.replace(/^[ \t]*<delete_code\b([^>]*?)>([\s\S]*?)<\/delete_code>[ \t]*$/gim, (fullMatch, attrStr, body) => {
+        const attrs = parseFileTagAttributes(attrStr);
+        if (attrs?.path && isValidFilePath(attrs.path)) {
+            return `\n\n<file path="${attrs.path}" action="delete_code">\n${body.trim()}\n</file>\n\n`;
+        }
+        return fullMatch;
+    });
+
     const existingFileRanges: { start: number; end: number }[] = [];
     const existingFileRegex = /^[ \t]*<file\b[^>]*>[\s\S]*?<\/\s*file(?:\s+[^>\r\n]*)?\s*>/gim;
     let efm: RegExpExecArray | null;
@@ -2393,11 +2401,11 @@ export const readFullFilePlugin: TagPlugin = {
 
 export const executeCodePlugin: TagPlugin = {
     id: 'execute_code',
-    tagPattern: /<execute_code\b([^>]*?)>([\s\S]*?)<\/execute_code>/gim,
-    render: (match) => {
+    tagPattern: /<execute_code\b([^>]*?)>([\s\S]*?)(?:<\/execute_code>|(?=<details\b[^>]*class=["'][^"']*processing-block)|$)/gi,
+    render: (match, context) => {
         const attrStr = match[1] || '';
         const codeBody = (match[2] || '').trim();
-        if (!codeBody) return null;
+        if (!codeBody && context.isFinal) return null;
 
         const langMatch = attrStr.match(/\blang=["']?([\w\-\+#.]+)["']?/i);
         const rawLang = (langMatch ? langMatch[1] : 'bash').toLowerCase();
@@ -2409,19 +2417,37 @@ export const executeCodePlugin: TagPlugin = {
             .replace(/'/g, '&#039;');
         const safeLang = escapeHtml(rawLang);
         const escapedCode = escapeHtml(codeBody);
+        const isBackground = /\bbackground=["']?true["']?/i.test(attrStr);
+        const scriptNameMatch = attrStr.match(/\bscript_name=["']([^"']+)["']/i);
+        const bgBadge = isBackground
+            ? `<span class="file-token-badge weight-medium" style="font-size: 9px; padding: 1px 6px;">background</span>`
+            : '';
+        const scriptBadge = scriptNameMatch
+            ? `<span class="file-token-badge weight-light" style="font-size: 9px; padding: 1px 6px;">${escapeHtml(scriptNameMatch[1])}</span>`
+            : '';
         const blockId = `exec-code-${Date.now().toString(36)}-${Math.random().toString(36).substring(7)}`;
 
+        const encodedCode = encodeURIComponent(codeBody);
         return `
         <div class="file-operation-block execute-code-card" id="${blockId}" style="background-color: var(--vscode-editor-inactiveSelectionBackground); border: 1.5px solid var(--vscode-charts-orange); border-radius: 8px; margin: 10px 0; overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.15);">
-            <div class="file-operation-header" style="padding: 8px 12px; background: var(--vscode-sideBarSectionHeader-background); display: flex; align-items: center; justify-content: space-between; font-weight: 600; font-size: 12px; border-bottom: 1px solid var(--vscode-widget-border);">
+            <div class="file-operation-header" style="padding: 8px 12px; background: var(--vscode-sideBarSectionHeader-background); display: flex; align-items: center; justify-content: space-between; font-weight: 600; font-size: 12px; border-bottom: 1px solid var(--vscode-widget-border); flex-wrap: wrap; gap: 6px;">
                 <div style="display: flex; align-items: center; gap: 8px;">
                     <span class="codicon codicon-terminal" style="color: var(--vscode-charts-orange);"></span>
                     <span>Execute Code</span>
                     <span class="lang-badge" data-lang="${safeLang}">${safeLang}</span>
+                    ${bgBadge}${scriptBadge}
                 </div>
-                <button class="code-action-btn copy-exec-code-btn" data-code="${encodeURIComponent(codeBody)}" title="Copy code to clipboard" style="height: 22px; font-size: 10px; padding: 0 8px;">
-                    <i class="codicon codicon-copy"></i> Copy
-                </button>
+                <div style="display: flex; gap: 6px; align-items: center;">
+                    <button class="code-action-btn copy-exec-code-btn" data-code="${encodedCode}" title="Copy code to clipboard" style="height: 22px; font-size: 10px; padding: 0 8px;">
+                        <i class="codicon codicon-copy"></i> Copy
+                    </button>
+                    <button class="code-action-btn secondary-btn exec-code-run-btn" data-code="${encodedCode}" data-lang="${safeLang}" title="Execute code and capture output" style="height: 22px; font-size: 10px; padding: 0 8px;">
+                        <i class="codicon codicon-play"></i> Execute
+                    </button>
+                    <button class="code-action-btn apply-btn exec-code-reprompt-btn" data-code="${encodedCode}" data-lang="${safeLang}" title="Execute code and send output back to the LLM" style="height: 22px; font-size: 10px; padding: 0 10px; font-weight: bold;">
+                        <i class="codicon codicon-sync"></i> Execute &amp; Reprompt
+                    </button>
+                </div>
             </div>
             <div class="expansion-body" style="padding: 0;">
                 <pre style="margin: 0; padding: 10px 12px; max-height: 300px; overflow: auto; background: var(--vscode-editor-background);"><code class="language-${safeLang}">${escapedCode}</code></pre>
@@ -2440,6 +2466,32 @@ export const executeCodePlugin: TagPlugin = {
                     const orig = btnEl.innerHTML;
                     btnEl.innerHTML = '<i class="codicon codicon-check"></i> Copied!';
                     setTimeout(() => { btnEl.innerHTML = orig; }, 2000);
+                } catch {}
+            };
+        });
+
+        container.querySelectorAll('.exec-code-run-btn, .exec-code-reprompt-btn').forEach(btn => {
+            (btn as HTMLElement).onclick = (e: MouseEvent) => {
+                e.stopPropagation();
+                const btnEl = btn as HTMLButtonElement;
+                const raw = btnEl.dataset.code;
+                const language = btnEl.dataset.lang || 'bash';
+                const reprompt = btnEl.classList.contains('exec-code-reprompt-btn');
+                if (!raw) return;
+                try {
+                    const orig = btnEl.innerHTML;
+                    btnEl.disabled = true;
+                    btnEl.innerHTML = '<div class="spinner"></div> Running...';
+                    context.vscode.postMessage({
+                        command: 'runScript',
+                        code: decodeURIComponent(raw),
+                        language,
+                        reprompt
+                    });
+                    setTimeout(() => {
+                        btnEl.disabled = false;
+                        btnEl.innerHTML = orig;
+                    }, 3000);
                 } catch {}
             };
         });

@@ -1373,9 +1373,59 @@ export class FileRepairStudioPanel {
             return;
         }
 
-        // Prioritize highest criticality errors first (critical > type > import > warning > cosmetic)
-        targetErrors.sort((a, b) => (b.criticalityScore - a.criticalityScore) || (a.line - b.line));
+        // Group selected errors by file so multi-file repair splits the work per selected file
+        const fileGroups = new Map<string, FileDiagnosticItem[]>();
+        for (const err of targetErrors) {
+            const fPath = (err.filePath || this._relPath).replace(/\\/g, '/');
+            if (!fileGroups.has(fPath)) {
+                fileGroups.set(fPath, []);
+            }
+            fileGroups.get(fPath)!.push(err);
+        }
 
+        const isMultiFile = fileGroups.size > 1;
+        let fileIdx = 0;
+
+        for (const [groupRelPath, groupErrors] of fileGroups.entries()) {
+            fileIdx++;
+            if (this._activeAbortController?.signal.aborted) break;
+
+            let groupUri = this._fileUri;
+            if (groupRelPath !== this._relPath) {
+                const res = await this._services.contextManager.resolveWorkspaceFromPath(groupRelPath);
+                if (res) {
+                    groupUri = res.uri;
+                }
+            }
+
+            groupErrors.sort((a, b) => (b.criticalityScore - a.criticalityScore) || (a.line - b.line));
+            const fileHint = isMultiFile
+                ? `${userPromptHint ? userPromptHint + '\n' : ''}(Multi-file batch ${fileIdx}/${fileGroups.size}: focusing strictly on ${groupRelPath})`
+                : userPromptHint;
+
+            const shouldContinue = await this._runSingleFileRepairPass(
+                groupRelPath,
+                groupUri,
+                groupErrors,
+                fileHint,
+                isMultiFile
+            );
+            if (!shouldContinue) break;
+        }
+
+        if (isMultiFile) {
+            await new Promise(r => setTimeout(r, 500));
+            await this.refreshDiagnosticsFromHost();
+        }
+    }
+
+    private async _runSingleFileRepairPass(
+        targetRelPath: string,
+        targetUri: vscode.Uri,
+        targetErrors: FileDiagnosticItem[],
+        userPromptHint?: string,
+        autoApply: boolean = false
+    ): Promise<boolean> {
         const config = vscode.workspace.getConfiguration('lollmsVsCoder');
         const activeModel = (this._selectedModel || '').trim() 
             || ChatPanel.currentPanel?.getCurrentDiscussion()?.model 
@@ -1390,9 +1440,9 @@ export class FileRepairStudioPanel {
         const signal = this._activeAbortController.signal;
 
         // Register with ProcessManager so active pass appears in the Active Processes view
-        const fileName = path.basename(this._fileUri.fsPath);
+        const fileName = path.basename(targetUri.fsPath);
         const proc = this._services.processManager.register(
-            this._relPath,
+            targetRelPath,
             `Repairing ${fileName} (Round ${this._round}/${this._maxRounds}): ${targetErrors.length} error(s)...`
         );
         const processId = proc.id;
@@ -1424,7 +1474,7 @@ export class FileRepairStudioPanel {
             }
 
             // Read ground-truth current file content directly from disk
-            const doc = await vscode.workspace.openTextDocument(this._fileUri);
+            const doc = await vscode.workspace.openTextDocument(targetUri);
             let currentContent = doc.getText();
             const docLang = doc.languageId;
 
@@ -1514,19 +1564,19 @@ You are provided with:
                     entries.map(([k, v]) => `#### \`${k}\`:\n\`\`\`\n${v.substring(0, 1500)}\n\`\`\``).join('\n\n') + '\n';
             }
 
-            const userPrompt = `### 🔍 COMPILER / LINTER ERRORS & CONTEXT IN \`${this._relPath}\` (Round ${this._round}):
+            const userPrompt = `### 🔍 COMPILER / LINTER ERRORS & CONTEXT IN \`${targetRelPath}\` (Round ${this._round}):
 ${errorReportLines}
 
 ${userPromptHint ? `### 👤 USER INSTRUCTIONS / HINTS:\n"${userPromptHint}"\n` : ''}
 ${mutualizedScoutingText}
-> 🎯 **TARGET FILE ONLY**: You must only generate code modifications for \`${this._relPath}\`. If another file needs modification, propose it as a discussion prompt.
+> 🎯 **TARGET FILE ONLY**: You must only generate code modifications for \`${targetRelPath}\`. If another file needs modification, propose it as a discussion prompt.
 
-### 📄 FULL GROUND-TRUTH CONTENT ON DISK (\`${this._relPath}\`):
+### 📄 FULL GROUND-TRUTH CONTENT ON DISK (\`${targetRelPath}\`):
 \`\`\`${docLang}
 ${currentContent}
 \`\`\`
 
-Generate the surgical fix for \`${this._relPath}\`.`;
+Generate the surgical fix for \`${targetRelPath}\`.`;
 
             const conversation: any[] = [
                 { role: 'system', content: systemPrompt },
@@ -1587,17 +1637,33 @@ Generate the surgical fix for \`${this._relPath}\`.`;
                 if (signal.aborted || !this._isRunning) {
                     this._isRunning = false;
                     this._panel.webview.postMessage({ command: 'repairStopped' });
-                    return;
+                    return false;
                 }
 
                 finalCleanResponse = stripThinkingTags(response).trim();
 
                 // Check for discovery tool execution on other files
+                const treeMatch = finalCleanResponse.match(/<show_tree\b([^>]*?)(?:\/>|>([\s\S]*?)<\/show_tree>)/i);
                 const peekMatch = finalCleanResponse.match(/<peek_files\b([^>]*?)>([\s\S]*?)<\/peek_files>/i) ||
                                   finalCleanResponse.match(/<peek_files\s+([^>]*?)\/>/i);
                 const grepMatch = finalCleanResponse.match(/<grep\b([^>]*?)(?:\/>|>([\s\S]*?)<\/grep>)/i);
                 const symMatch = finalCleanResponse.match(/<(?:show_symbol|get_symbol_code|read_symbol)\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:show_symbol|get_symbol_code|read_symbol)>)/i);
                 const readMatch = finalCleanResponse.match(/<(?:read_full_file|read_file)\b[^>]*path=["']([^"']+)["'][^>]*\/>/i);
+
+                if (treeMatch) {
+                    const treeOutput = await this._services.contextManager.generateProjectTree(undefined, signal);
+                    FileRepairStudioPanel._mutualizedScoutingCache.set('project_tree', treeOutput);
+
+                    this._panel.webview.postMessage({
+                        command: 'toolExecuted',
+                        tool: 'show_tree',
+                        output: treeOutput.slice(0, 1500)
+                    });
+
+                    conversation.push({ role: 'assistant', content: finalCleanResponse });
+                    conversation.push({ role: 'user', content: `Project Tree:\n\`\`\`text\n${treeOutput.slice(0, 8000)}\n\`\`\`\n\nNow deliver your surgical patch for ${targetRelPath}.` });
+                    continue;
+                }
 
                 if (symMatch) {
                     const attrStr = symMatch[1] || "";
@@ -1699,16 +1765,16 @@ Generate the surgical fix for \`${this._relPath}\`.`;
             if (signal.aborted || !this._isRunning) {
                 this._isRunning = false;
                 this._panel.webview.postMessage({ command: 'repairStopped' });
-                return;
+                return false;
             }
 
-            // 🛡️ VALIDATE-BEFORE-APPLY: evaluate patch in memory, open a diff for user review.
+            // 🛡️ VALIDATE-BEFORE-APPLY: evaluate patch in memory, open a diff for user review (or auto-apply in multi-file batch).
             this._services.processManager.updateDescription(processId, `Preparing preview diff for ${fileName}...`);
             const normalizedPatch = normalizeAiderContent(finalCleanResponse);
 
             let candidateContent = this._applyAiderPatchInMemory(currentContent, normalizedPatch);
-            let targetPatchRelPath = this._relPath;
-            let targetPatchFileUri = this._fileUri;
+            let targetPatchRelPath = targetRelPath;
+            let targetPatchFileUri = targetUri;
             let patchApplied = candidateContent !== currentContent;
 
             // Fallback 1: <file> blocks evaluated in-memory (handles path="..." or action="write|patch")
@@ -1798,10 +1864,26 @@ Generate the surgical fix for \`${this._relPath}\`.`;
                 this._panel.webview.postMessage({
                     command: 'repairPreviewFailed',
                     round: this._round,
-                    reason: 'The model\'s patch did not match the current content of ' + this._relPath + '. No changes were made.'
+                    reason: 'The model\'s patch did not match the current content of ' + targetRelPath + '. No changes were made.'
                 });
                 this._services.processManager.updateDescription(processId, `Patch did not match disk; skipped.`);
-                return;
+                return true;
+            }
+
+            if (autoApply) {
+                await vscode.workspace.fs.writeFile(targetPatchFileUri, Buffer.from(candidateContent, 'utf8'));
+                this._services.contextManager.refreshFileInCache(targetPatchFileUri);
+                this._panel.webview.postMessage({
+                    command: 'repairPassCompleted',
+                    round: this._round,
+                    maxRounds: this._maxRounds,
+                    patchApplied: true,
+                    accepted: true,
+                    currentCode: candidateContent,
+                    explanation: `Applied surgical patch to \`${targetPatchRelPath}\`.\n\n` + finalCleanResponse.replace(/```[\s\S]*?```/g, '').trim(),
+                    patch: normalizedPatch
+                });
+                return true;
             }
 
             this._pendingPatch = {
@@ -1822,12 +1904,13 @@ Generate the surgical fix for \`${this._relPath}\`.`;
             });
 
             await this._openPendingDiff();
+            return true;
 
         } catch (err: any) {
             if (signal.aborted || !this._isRunning || err.name === 'AbortError' || err.message === 'AbortError') {
                 this._isRunning = false;
                 this._panel.webview.postMessage({ command: 'repairStopped' });
-                return;
+                return false;
             }
             Logger.error("Repair pass error:", err);
             vscode.window.showErrorMessage(`File Repair Studio error: ${err.message}`);
@@ -1835,6 +1918,7 @@ Generate the surgical fix for \`${this._relPath}\`.`;
                 command: 'repairError',
                 error: err.message
             });
+            return false;
         } finally {
             if (this._activeProcessId) {
                 this._services.processManager.unregister(this._activeProcessId);

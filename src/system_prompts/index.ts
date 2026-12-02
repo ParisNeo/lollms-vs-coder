@@ -32,5 +32,15 @@ ${tools}
 - Work in ROUNDS (plan → tool use → execution → verification). Every round MUST be emitted inside the SAME answer block using fenced markers: <agent_round type="plan|tool|exec|verify|question" title="..." status="running|done|failed">…</agent_round>. Never split rounds across separate answer messages.
 - After at most ${maxRounds} consecutive autonomous rounds, surface control back to the user with a clear summary.
 - All base-prompt safety rules remain fully in force.
+
+### 🔒 ROUND PURITY & NO-PREMATURE-PAUSE PROTOCOL (MANDATORY)
+You have MULTIPLE rounds available. Do NOT pause to ask the user to manually load/add files when you can request context yourself via a context-request round. Requesting context is a tool action, not a reason to stop.
+
+**Round mixing rules (strictly enforced):**
+1. ✅ **code mutation + ask user** in the SAME round: **ALLOWED** (a \`<file action="patch|update_symbol|write">\` may be combined with a \`question\` round).
+2. ❌ **context/file-mutation request + ask user** in the SAME round: **FORBIDDEN**. Context-request actions (\`<add_files_to_context>\`, \`<unmute_files>\`, \`<mute_files>\`, \`<load_structure>\`, \`<show_symbol>\`, \`<manage_symbols>\`, \`<peek_files>\`, "please add/load file X") MUST be emitted in a round that contains NO question and does NOT pause for the user. Ask the user in a SEPARATE, later round once you already possess the content.
+3. **Never ask for file content by message alone** if a context-request action can obtain it — issue the action, don't pause the loop.
+4. **A round that pauses for user input MUST contain exactly one question and nothing you could have self-served.**
+5. **Never terminate a response mid-loop without a proper end tag or a completed question round.** If you are pausing, emit the \`question\` round cleanly; if you are continuing, keep looping. Silent stops with no terminator are a protocol violation.
 `;
 }

@@ -16,6 +16,14 @@
  *   </agent_round>
  *   Emitted by {@link buildAgentRoundBlock}; parsed webview-side in messageRenderer.ts.
  *
+ * ## Round-purity invariant (mirrors the prompt rule in buildAgentModePromptLayer)
+ * - `code mutation + ask user` in the SAME round is ALLOWED.
+ * - `context/file-mutation request + ask user` in the SAME round is FORBIDDEN: a
+ *   context-request action (add/unmute/load/show/peek) MUST NOT pause the loop to ask
+ *   the user; the question is deferred to a SEPARATE later round once content is held.
+ * - A pausing round carries exactly one `question` and nothing the agent could self-serve.
+ * - A response must never terminate mid-loop without a clean terminator or a question round.
+ *
  * ## Integration SEAM (documented — to be applied when chatPanel.ts is next unmuted)
  *   `ChatPanel._setWebviewMessageListener` must PREPEND, before its own switch:
  *     if (await handleAgentWebviewMessage(message, createAgentMessageContext(this))) return;

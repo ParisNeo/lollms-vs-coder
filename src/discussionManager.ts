@@ -172,6 +172,9 @@ export class DiscussionManager {
             herdCriticEnabled: false,
             agentMode: false,
             agentSecurityLevel: (config.get<string>('agent.securityLevel') as ('strict' | 'guarded' | 'relaxed')) || 'guarded',
+            agentAuthorizedFamilies: [],
+            agentAllowAll: false,
+            agentUnauthorizedAction: 'ask',
             dynamicMode: false,
             debugMode: false,
             verifierMode: false,
@@ -205,7 +208,7 @@ export class DiscussionManager {
             autoMaxRounds: 12,
             autoFix: true,
             autoBranch: false,
-            maxFixRetries: 3,
+            maxFixRetries: 5,
             explainCode: true,
             addPedagogicalInstruction: false,
             forceFullCodePath: false,
@@ -255,6 +258,7 @@ export class DiscussionManager {
                 merged.responseProfileId = defaults.responseProfileId;
             }
             delete (merged as any).includedFiles;
+            merged.agentMode = false;
             merged.mutedFiles = this.getLastMutedFiles();
             return merged;
         }
@@ -275,7 +279,8 @@ export class DiscussionManager {
 
         // Check if the model has a bound optimal temperature setting
         const config = vscode.workspace.getConfiguration('lollmsVsCoder');
-        const defaultModel = config.get<string>('modelName') || '';
+        const lastUsedModel = this.context.globalState.get<string>('lollms_last_used_model');
+        const defaultModel = lastUsedModel || config.get<string>('modelName') || '';
         const optimalSettings = config.get<Record<string, { enableTemperature: boolean, temperature?: number }>>('modelOptimalSettings') || {};
         const rawModelName = defaultModel.includes('::') ? defaultModel.split('::')[1] : defaultModel;
         const bound = optimalSettings[defaultModel] || optimalSettings[rawModelName];
@@ -298,6 +303,7 @@ export class DiscussionManager {
             timestamp: Date.now(),
             groupId,
             plan: null,
+            model: lastUsedModel || undefined,
             capabilities: caps,
             personalityId: activePersonality,
             importedSkills: [],

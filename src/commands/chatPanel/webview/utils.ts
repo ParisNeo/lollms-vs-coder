@@ -3,6 +3,29 @@ export function isScrolledToBottom(el: HTMLElement): boolean {
 }
 
 /**
+ * Scrolls the messages container to the bottom of the last message without overshooting.
+ */
+export function scrollMessagesToBottom(messagesDiv: HTMLElement | null, smooth: boolean = false): void {
+    if (!messagesDiv) return;
+
+    const maxScroll = Math.max(0, messagesDiv.scrollHeight - messagesDiv.clientHeight);
+    let targetTop = maxScroll;
+
+    const lastMsg = messagesDiv.querySelector('#chat-messages-container > .message-wrapper:last-of-type') as HTMLElement | null;
+    if (lastMsg) {
+        const lastMsgBottom = lastMsg.offsetTop + lastMsg.offsetHeight + 12;
+        const clampedToLastMsg = Math.max(0, lastMsgBottom - messagesDiv.clientHeight);
+        targetTop = Math.min(maxScroll, clampedToLastMsg);
+    }
+
+    if (smooth) {
+        messagesDiv.scrollTo({ top: targetTop, behavior: 'smooth' });
+    } else {
+        messagesDiv.scrollTop = targetTop;
+    }
+}
+
+/**
  * Collapses a details block while preserving its exact vertical position in the viewport.
  * Prevents the scroll viewport from jumping disorientingly when height changes.
  */
@@ -431,7 +454,7 @@ export function isValidFilePath(filePath: string, options?: { allowExtensionless
     if (clean.length < 2) return false;
     if (/[\[\](){}<>"'`;=*?|,\!@\$^\t\n\r]/.test(clean)) return false;
     if (/\s/.test(clean)) return false;
-    if (clean.startsWith('/') || clean.endsWith('/') || clean.endsWith('.')) return false;
+    if (clean.endsWith('/') || clean.endsWith('.')) return false;
 
     if (/^(?:block\s*\d+|file\.ext|path\/to\/file.*|filename\.ext|code_block|snippet|undefined|null|none)$/i.test(clean)) {
         return false;
@@ -870,7 +893,7 @@ export function applySearchReplace(content: string, searchBlock: string, replace
 
 export interface FileTagAttributes {
     path: string;
-    action: 'write' | 'patch' | 'update_symbol';
+    action: 'write' | 'patch' | 'update_symbol' | 'delete_code';
     symbol?: string;
 }
 
@@ -921,8 +944,10 @@ export function parseFileTagAttributes(attrStr: string, rawContent?: string): Fi
         symbol = parts.slice(1).join(':').trim();
     }
 
-    let action: 'write' | 'patch' | 'update_symbol' = 'write';
-    if (actionRaw === 'write' || actionRaw === 'create' || actionRaw === 'overwrite' || actionRaw === 'new') {
+    let action: 'write' | 'patch' | 'update_symbol' | 'delete_code' = 'write';
+    if (actionRaw === 'delete_code' || actionRaw === 'remove_code' || actionRaw === 'remove' || (actionRaw === 'delete' && rawContent && rawContent.trim().length > 0)) {
+        action = 'delete_code';
+    } else if (actionRaw === 'write' || actionRaw === 'create' || actionRaw === 'overwrite' || actionRaw === 'new') {
         action = 'write';
     } else if (actionRaw === 'update_symbol' || (symbol && actionRaw !== 'patch')) {
         action = 'update_symbol';

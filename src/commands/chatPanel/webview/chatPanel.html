@@ -356,11 +356,7 @@
 
     <div class="chat-container">
         <div class="chat-content-wrapper">
-            <!-- 🤖 Sidebar ON THE LEFT -->
-            <div id="agent-plan-zone"></div>
-            <div id="plan-resizer"></div>
-
-            <!-- 💬 Main Chat ON THE RIGHT -->
+            <!-- 💬 Main Chat -->
             <div class="chat-main-column">
                 <!-- 🚀 PERSISTENT SURGICAL HUD -->
                 <div id="context-container" class="persistent-hud"></div>
@@ -458,11 +454,6 @@
                 <div class="input-area-wrapper">
                     <div id="more-actions-menu">
                         <div class="menu-view" id="menu-main">
-                            <div class="menu-item has-submenu" data-target="menu-modes">
-                                <i class="codicon codicon-settings-gear"></i>
-                                <span>Sovereign Modes</span>
-                                <span class="menu-arrow">›</span>
-                            </div>
                             <div class="menu-item has-submenu" data-target="menu-protocols">
                                 <i class="codicon codicon-beaker"></i>
                                 <span>Auxiliary Protocols</span>
@@ -479,7 +470,6 @@
                             <button class="menu-item" id="forkAndCompressMenuBtn"><i class="codicon codicon-git-pull-request"></i><span>Fork &amp; Compress Chat History</span></button>
                             <button class="menu-item" id="compressHistoryMenuBtn"><i class="codicon codicon-fold"></i><span>Compress Chat History (In-Place)</span></button>
                             <button class="menu-item" id="discussionToolsButton"><i class="codicon codicon-settings"></i><span>Discussion Settings</span></button>
-                            <button class="menu-item" id="agentToolsButton"><i class="codicon codicon-briefcase"></i><span>Agent Settings</span></button>
                             <div class="menu-separator"></div>
                             <button class="menu-item" id="attachButton"><i class="codicon codicon-add"></i><span>Attach Files</span></button>
                             <button class="menu-item" id="importSkillsButton"><i class="codicon codicon-lightbulb"></i><span>Import Skill</span></button>
@@ -563,6 +553,22 @@
                             <div class="toolbar-separator"></div>
                             <button class="toolbar-tool" data-wrap-type="python" title="Python Block"><i class="codicon codicon-symbol-method"></i><span>Python</span></button>
                             <button class="toolbar-tool" data-wrap-type="code" title="Code Block"><i class="codicon codicon-code"></i><span>Code</span></button>
+                            <select id="toolbar-tag-insert-select" class="toolbar-tool" title="Insert XML Tag" style="height: 22px; font-size: 11px; padding: 0 4px; background: var(--vscode-dropdown-background); color: var(--vscode-dropdown-foreground); border: 1px solid var(--vscode-dropdown-border); border-radius: 3px; cursor: pointer;">
+                                <option value="">🏷️ Insert Tag...</option>
+                                <option value="add_files">➕ &lt;add_files_to_context&gt;</option>
+                                <option value="remove_files">➖ &lt;remove_files_from_context&gt;</option>
+                                <option value="mute_files">🙈 &lt;mute_files&gt;</option>
+                                <option value="unmute_files">👁️ &lt;unmute_files&gt;</option>
+                                <option value="load_structure">🧩 &lt;load_structure&gt;</option>
+                                <option value="show_symbol">🔍 &lt;show_symbol&gt;</option>
+                                <option value="grep">🔎 &lt;grep&gt;</option>
+                                <option value="read_full_file">📖 &lt;read_full_file&gt;</option>
+                                <option value="execute_code">💻 &lt;execute_code&gt;</option>
+                                <option value="file_write">📝 &lt;file action="write"&gt;</option>
+                                <option value="file_patch">🩹 &lt;file action="patch"&gt;</option>
+                                <option value="run_tests">🧪 &lt;run_tests&gt;</option>
+                                <option value="sparql">📊 &lt;sparql&gt;</option>
+                            </select>
                             <div class="toolbar-separator"></div>
                             <button class="toolbar-tool" data-wrap-type="h1" title="Heading 1"><span>H1</span></button>
                             <button class="toolbar-tool" data-wrap-type="h2" title="Heading 2"><span>H2</span></button>
@@ -798,7 +804,21 @@
                 <h2>Discussion Settings</h2>
                 <span class="close-btn" id="close-discussion-tools-modal">&times;</span>
             </div>
-            <div class="modal-body">
+            <div style="padding: 8px 16px; background: var(--vscode-sideBar-background); border-bottom: 1px solid var(--vscode-widget-border); display: flex; flex-direction: column; gap: 8px;">
+                <div style="display: flex; align-items: center; gap: 8px; background: var(--vscode-input-background); border: 1px solid var(--vscode-input-border); border-radius: 4px; padding: 3px 8px;">
+                    <i class="codicon codicon-search" style="font-size: 12px; opacity: 0.7;"></i>
+                    <input type="text" id="ds-search-input" placeholder="Search settings (e.g. retries, temperature, librarian, web, aider)..." style="background: transparent; border: none; outline: none; font-size: 12px; color: var(--vscode-input-foreground); flex: 1; height: 22px; padding: 0;">
+                    <button type="button" id="ds-search-clear" class="icon-btn" style="padding: 0; width: 18px; height: 18px; display: none;" title="Clear search"><i class="codicon codicon-close"></i></button>
+                </div>
+                <div id="ds-tabs-nav" class="wizard-tabs-nav" style="padding: 0; border-bottom: none; gap: 4px;">
+                    <button type="button" class="wizard-tab-btn ds-tab-btn active" data-ds-tab="tab-ds-ai">👤 Persona &amp; AI</button>
+                    <button type="button" class="wizard-tab-btn ds-tab-btn" data-ds-tab="tab-ds-context">🧠 Context &amp; Tools</button>
+                    <button type="button" class="wizard-tab-btn ds-tab-btn" data-ds-tab="tab-ds-coding">🛠️ Coding &amp; Auto</button>
+                    <button type="button" class="wizard-tab-btn ds-tab-btn" data-ds-tab="tab-ds-web">🌐 Web &amp; Files</button>
+                </div>
+            </div>
+            <div class="modal-body" id="ds-modal-body">
+                <div id="tab-ds-ai" class="ds-tab-content" style="display: block;">
                 <div class="modal-section" style="border-left: 4px solid var(--vscode-charts-blue);">
                     <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
                         <h3 style="display: flex; align-items: center; gap: 6px; margin: 0;">
@@ -921,6 +941,8 @@
 
 
                 
+                </div>
+                <div id="tab-ds-context" class="ds-tab-content" style="display: none;">
                 <div class="modal-section">
                     <h3>Context Management</h3>
                     <div class="form-group" style="margin-bottom: 12px;">
@@ -1028,6 +1050,8 @@
                     </div>
                 </div>
 
+                </div>
+                <div id="tab-ds-coding" class="ds-tab-content" style="display: none;">
                 <div class="modal-section">
                     <h3>Code Generation Strategy</h3>
                     <div class="checkbox-container">
@@ -1069,18 +1093,14 @@
                         <label class="switch"><input type="checkbox" id="cap-autoExecuteTools"><span class="slider"></span></label>
                         <label for="cap-autoExecuteTools"><strong>Auto Mode:</strong> Automatically apply &amp; fix patches, execute context/tool calls, and split overflowing context into phases</label>
                     </div>
-                    <div id="automation-sub-options" style="margin-left: 25px; opacity: 0.5; pointer-events: none;">
+                    <div id="automation-sub-options" style="margin-left: 25px; margin-top: 8px; padding-left: 10px; border-left: 2px solid var(--vscode-widget-border);">
                         <div class="checkbox-container">
                             <label class="switch"><input type="checkbox" id="cap-autoBranch"><span class="slider"></span></label>
                             <label for="cap-autoBranch">Auto Branch (Git)</label>
                         </div>
-                        <div class="checkbox-container">
-                            <label class="switch"><input type="checkbox" id="cap-autoFix"><span class="slider"></span></label>
-                            <label for="cap-autoFix">Auto Fix (Repair linting errors)</label>
-                        </div>
                         <div style="margin-top:8px; display:flex; align-items:center; gap:10px;">
-                            <label style="font-size:11px;">Max Fix Retries:</label>
-                            <input type="number" id="cap-maxFixRetries" value="3" min="1" max="10" style="width:50px;">
+                            <label for="cap-maxFixRetries" style="font-size:11px; font-weight:600;">Max Fix Retries:</label>
+                            <input type="number" id="cap-maxFixRetries" value="5" min="1" max="20" style="width:60px; height:24px; padding:2px 6px; background:var(--vscode-input-background); color:var(--vscode-input-foreground); border:1px solid var(--vscode-input-border); border-radius:4px;">
                         </div>
                     </div>
                 </div>
@@ -1096,7 +1116,7 @@
                         <label for="cap-forceFullCodePath">Strict <code>\`\`\`lang:path</code> blocks</label>
                     </div>
                 </div>
-                <div class="modal-section">
+                <div class="modal-section" data-ds-group="context">
                     <h3>📋 Monitored Log Paths</h3>
                     <div class="form-group">
                         <label style="font-size: 11px; font-weight: bold;">Custom Log Files (one per line)</label>
@@ -1138,6 +1158,8 @@
                     </div>
                 </div>
 
+                </div>
+                <div id="tab-ds-web" class="ds-tab-content" style="display: none;">
                 <div class="modal-section">
                     <h3>Search & Web Tools</h3>
                     <div class="checkbox-container">
@@ -1277,6 +1299,7 @@
                         <label class="switch"><input type="checkbox" id="mode-funMode"><span class="slider"></span></label>
                         <label for="mode-funMode">Fun Mode 🤪</label>
                     </div>
+                </div>
                 </div>
             </div>
             <div class="modal-footer" style="display:flex; justify-content:space-between; align-items:center;">

@@ -1,5 +1,5 @@
 import { dom, vscode, state } from './dom.js';
-import { isScrolledToBottom, collapseBlockWithScrollPreservation, parseAiderHunks, parseFileTagAttributes, isValidFilePath, createFilePatternMatcher } from './utils.js';
+import { isScrolledToBottom, scrollMessagesToBottom, collapseBlockWithScrollPreservation, parseAiderHunks, parseFileTagAttributes, isValidFilePath, createFilePatternMatcher } from './utils.js';
 import { extractFileBlocks, normalizePseudoFileBlocks } from './plugins/fileOpPlugin.js';
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
@@ -261,10 +261,7 @@ try {
     marked.setOptions({
         breaks: true,
         gfm: true,
-        highlight: (code, lang) => {
-            return code;
-        },
-    });
+    } as any);
 } catch (e) {
     console.error("Failed to configure marked:", e);
 }
@@ -277,7 +274,7 @@ const SANITIZE_CONFIG = {
         'onclick', 'data-value', 'data-type', 'data-message-id', 'data-pid',
         'data-files', 'data-block-id', 'data-action', 'data-id', 'data-section', 'data-title', 
         'data-content', 'data-importance', 'data-mem-id', 'data-path', 'data-symbol',
-        'data-block-index', 'data-raw-code', 'data-lang', 'data-hunk-index', 'data-idx', 'data-closed',
+        'data-block-index', 'data-raw-code', 'data-code', 'data-lang', 'data-hunk-index', 'data-idx', 'data-closed',
         'data-base', 'data-label', 'data-branch', 'data-files-count', 'data-raw-instruction', 'data-title',
         'data-start-ms', 'data-form-id', 'data-group', 'type', 'name', 'value', 'checked', 'placeholder', 'selected', 'rows',
         'open', 'style'
@@ -769,7 +766,7 @@ export function renderCytoscapeDiagram(data: any, container: HTMLElement) {
     ];
 
     const layoutStyle = data.layout || 'cose-bilkent';
-    let layoutConfig = {
+    let layoutConfig: any = {
             name: 'cose-bilkent',
             animate: 'end',
             animationEasing: 'ease-out-quad',
@@ -1527,7 +1524,7 @@ function enhanceCodeBlocks(container: HTMLElement, messageId: string, contentSou
         if (
             !code ||
             pre.parentElement?.classList.contains('code-collapsible') ||
-            pre.closest('.skill-preview, .processing-block, .processing-body, .librarian-plan-card, .librarian-decision-card, .plan-scratchpad, .debug-report-card, .user-instruction-card')
+            pre.closest('.think-block, .think-body, .skill-preview, .processing-block, .processing-body, .librarian-plan-card, .librarian-decision-card, .plan-scratchpad, .debug-report-card, .user-instruction-card, .execute-code-card')
         ) {
             return;
         }
@@ -1852,7 +1849,7 @@ function enhanceCodeBlocks(container: HTMLElement, messageId: string, contentSou
             const rz = document.createElement('div');
             rz.className = 'diagram-render-zone';
             parent.insertBefore(rz, pre);
-            renderDiagram(code, language, rz);
+            renderDiagram(code as HTMLElement, language, rz);
             pre.remove();
             return; // Exit early to prevent duplicate raw code rendering
         }
@@ -1980,7 +1977,7 @@ function enhanceCodeBlocks(container: HTMLElement, messageId: string, contentSou
 
                 hunkUndo.onclick = () => {
                     const finalPath = (details.querySelector('.path-editor-input') as HTMLInputElement)?.value || pathVal;
-                    hunkUndo.disabled = true;
+                    (hunkUndo as HTMLButtonElement).disabled = true;
                     vscode.postMessage({ command: 'replaceCode', filePath: finalPath, content: m[0], messageId: currentMsgId, blockIndex: blockIdx, hunkIndex: hIdx, options: { undo: true } });
                 };
 
@@ -2004,9 +2001,10 @@ function enhanceCodeBlocks(container: HTMLElement, messageId: string, contentSou
             pre.replaceWith(details);
         } else {
             // --- STANDARD MODE: GUTTER + SYNTAX HIGHLIGHTING ---
-            pre.style.display = 'flex';
-            pre.style.flexDirection = 'row';
-            pre.style.overflow = 'auto';
+            const preEl = pre as HTMLElement;
+            preEl.style.display = 'flex';
+            preEl.style.flexDirection = 'row';
+            preEl.style.overflow = 'auto';
 
             const gutter = document.createElement('div');
             gutter.className = 'code-line-gutter';
@@ -2790,7 +2788,7 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
     // Precompute protected ranges in dependency order so <file>, processing-blocks, code fences, inline code, and <think> do not corrupt each other
     const protectedFileRanges = extractFileBlocks(mainProcessedContent).map(b => ({ start: b.start, end: b.end }));
     const protectedProcessingRanges = findBalancedProcessingBlockRanges(mainProcessedContent, protectedFileRanges);
-    const toolFenceTagRe = /^(?:add_files_to_context|remove_files_from_context|mute_files|unmute_files|load_knowledge|update_knowledge|unpack_directory|load_structure|read_definitions|show_symbol|get_symbol_code|read_symbol|peek_files|read_full_file|read_file|read_external_file|grep|grep_search|search_files|manage_symbols|query_architecture|sparql|run_tests|lollms_tool|execute_code|lollms_form)\b/i;
+    const toolFenceTagRe = /^(?:add_files_to_context|remove_files_from_context|mute_files|unmute_files|delete_files|delete_file|load_knowledge|update_knowledge|unpack_directory|load_structure|read_definitions|show_symbol|get_symbol_code|read_symbol|peek_files|read_full_file|read_file|read_external_file|grep|grep_search|search_files|manage_symbols|query_architecture|sparql|run_tests|lollms_tool|execute_code|lollms_form)\b/i;
     const protectedCodeRanges = findProtectedCodeRangesInText(
         mainProcessedContent,
         [...protectedFileRanges, ...protectedProcessingRanges],
@@ -2997,6 +2995,9 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
     // any remaining occurrences in the markdown segments are *by definition* inline references.
     finalSegments.forEach(seg => {
         if (seg.type === 'markdown') {
+            seg.content = seg.content
+                .replace(/<\/(?:think|thinking|thought|analysis|reasoning)\s*>/gi, '')
+                .replace(/&lt;\/(?:think|thinking|thought|analysis|reasoning)\s*&gt;/gi, '');
             const forbiddenRanges: { start: number, end: number }[] = [];
             const inlineFenceRegex = /```[\s\S]*?(?:```|$)|`[^`\n\r]+`/g;
             let m;
@@ -3078,14 +3079,8 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
     // Detect Multi-Step updates structure in the current response
     const detectedMultiSteps = detectMultiStepsInContent(sourceText);
 
-    const isScoutingAuto = state.capabilities?.agentMode === true ||
-        state.capabilities?.dynamicMode === true ||
-        (state.capabilities?.autoExecuteScouting !== undefined
-            ? state.capabilities.autoExecuteScouting === true
-            : state.capabilities?.autoExecuteTools === true);
-
-    // Reserve slot for Tools & Scouting Actions card in manual scouting mode; populated strictly from verified rendered DOM cards after parsing
-    if (isFinal && !isScoutingAuto) {
+    // Always reserve slot for Scouting & Actions Queue card when finalized; populated strictly from verified rendered DOM cards after parsing
+    if (isFinal) {
         finalHtml += `<div class="tools-card-slot" id="tools-card-slot-${messageId}"></div>`;
     }
 
@@ -3309,6 +3304,8 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
             bodyZone.innerHTML = sanitized;
         }
 
+        // Secure Auto-render invocation for Math expressions (only when final and math delimiters exist)
+
         bodyZone.setAttribute('data-last-rendered-html', sanitized);
         bodyZone.setAttribute('data-last-source-text', sourceText);
         bodyZone.setAttribute('data-last-is-final', String(isFinal));
@@ -3341,7 +3338,7 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
     }
 
     // Highlight only code blocks that have NOT yet been highlighted by Prism
-    contentDiv.querySelectorAll('.think-block pre code:not([data-prism-highlighted]), .plan-scratchpad pre code:not([data-prism-highlighted]), .file-mutation-card pre code:not([data-prism-highlighted]), .code-collapsible pre code:not([data-prism-highlighted]), .processing-block pre code:not([data-prism-highlighted]), .user-instruction-card pre code:not([data-prism-highlighted])').forEach(block => {
+    contentDiv.querySelectorAll('.think-block pre code:not([data-prism-highlighted]), .plan-scratchpad pre code:not([data-prism-highlighted]), .file-mutation-card pre code:not([data-prism-highlighted]), .code-collapsible pre code:not([data-prism-highlighted]), .processing-block pre code:not([data-prism-highlighted]), .user-instruction-card pre code:not([data-prism-highlighted]), .execute-code-card pre code:not([data-prism-highlighted])').forEach(block => {
         Prism.highlightElement(block);
         block.setAttribute('data-prism-highlighted', 'true');
     });
@@ -3355,7 +3352,7 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
     }
 
     // Populate Scouting & Tools Execution Card strictly from actual rendered DOM action cards in document order
-    if (isFinal && !isScoutingAuto) {
+    if (isFinal) {
         const toolsSlot = contentDiv.querySelector(`#tools-card-slot-${messageId}`) as HTMLElement;
         if (toolsSlot) {
             const realActions = getExecutableActionsForMessage(messageId);
@@ -4380,7 +4377,7 @@ export function addMessage(message: any, isFinal: boolean = true, options?: { sk
         const wasAtBottom = dom.messagesDiv && (dom.messagesDiv.scrollHeight - dom.messagesDiv.scrollTop - dom.messagesDiv.clientHeight < 40);
         addChatMessage(message, isFinal, isPurelyTechnical);
         if (wasAtBottom && dom.messagesDiv) {
-            dom.messagesDiv.scrollTop = dom.messagesDiv.scrollHeight;
+            scrollMessagesToBottom(dom.messagesDiv);
         }
     }
 }
@@ -4612,7 +4609,7 @@ export class ContextPresenter {
             displayLabel = `${parts[1]} [${parts[0]}]`;
         }
         const matched = (models || []).find(m => m.id === currentModel || (m.id && m.id.split('::')[1] === currentModel));
-        const hasVision = matched?.hasVision || (matched?.id && /vision|-vl|_vl|-v|_v|4v|5v|visual|multimodal|llava|bakllava|minicpm|mplug|internvl|cogvlm|pixtral|gpt-4o|gpt-4-turbo|gpt-4-vision|claude-3|gemini|omni/i.test(matched.id));
+        const hasVision = matched?.hasVision || (matched?.id && /vision|-vl|_vl|-v|_v|4v|5v|visual|multimodal|llava|bakllava|minicpm|mplug|internvl|cogvlm|pixtral|gpt-4o|gpt-4-turbo|gpt-4-vision|gpt-4\.1|gpt-4\.5|gpt-5|claude-3|claude-4|claude-(?:sonnet|opus|haiku)-4|gemini|omni|gemma-?3|gemma-?4|llama-?4|qwen3\.5|qwen-3\.5|qvq/i.test(matched.id));
         const visionIcon = hasVision ? `<span class="codicon codicon-eye" title="Vision Supported" style="color:var(--vscode-charts-green); margin-right: 4px; font-size: 13px;"></span>` : '';
         return `
         <div class="badge-wrapper" style="position: relative;">
@@ -4640,7 +4637,7 @@ export class ContextPresenter {
         };
 
         // Normalize and deduplicate list items to objects with byte sizes, mtime, and approximate token conversions
-        const normalizedMap = new Map<string, { path: string; fileName: string; dirName: string; bytes: number; tokens: number; mtime: number; state: any; isMuted: boolean; isUnloaded: boolean }>();
+        const normalizedMap = new Map<string, { path: string; fileName: string; dirName: string; bytes: number; tokens: number; mtime: number; state: any; symbols?: string[]; isMuted: boolean; isUnloaded: boolean }>();
         for (const item of (list || [])) {
             const rawPath = (typeof item === 'string' ? item : (item?.path || '')).replace(/\\/g, '/').trim();
             if (!rawPath) continue;
@@ -4652,9 +4649,11 @@ export class ContextPresenter {
             let tokens = 0;
             let mtime = 0;
             let fileState = undefined;
+            let symbols: string[] | undefined = undefined;
 
             if (typeof item === 'object' && item !== null) {
                 fileState = item.state;
+                if (Array.isArray((item as any).symbols)) symbols = (item as any).symbols;
                 if (typeof item.bytes === 'number' && item.bytes > 0) bytes = item.bytes;
                 if (typeof item.tokens === 'number' && item.tokens > 0) tokens = item.tokens;
                 if (typeof (item as any).mtime === 'number') mtime = (item as any).mtime;
@@ -4665,6 +4664,7 @@ export class ContextPresenter {
                 if (tokens === 0 && typeof regItem.tokens === 'number' && regItem.tokens > 0) tokens = regItem.tokens;
                 if (mtime === 0 && typeof (regItem as any).mtime === 'number') mtime = (regItem as any).mtime;
                 if (!fileState) fileState = regItem.state;
+                if (!symbols && Array.isArray(regItem.symbols)) symbols = regItem.symbols;
             }
 
             if (tokens === 0 && fileTokensMap[rawPath]) {
@@ -4693,8 +4693,9 @@ export class ContextPresenter {
                 existing.isMuted = existing.isMuted || isMuted;
                 existing.isUnloaded = existing.isUnloaded && isUnloaded;
                 if (fileState) existing.state = fileState;
+                if (symbols && symbols.length > 0) existing.symbols = symbols;
             } else {
-                normalizedMap.set(dedupeKey, { path: rawPath, fileName, dirName, bytes, tokens, mtime, state: fileState, isMuted, isUnloaded });
+                normalizedMap.set(dedupeKey, { path: rawPath, fileName, dirName, bytes, tokens, mtime, state: fileState, symbols, isMuted, isUnloaded });
             }
         }
 
@@ -4788,10 +4789,18 @@ export class ContextPresenter {
                         <option value="muted" ${currentFileState === 'muted' ? 'selected' : ''}>🙈 Muted [M]</option>
                         <option value="unloaded" ${currentFileState === 'unloaded' ? 'selected' : ''}>⬜ Unloaded</option>
                     </select>
-                    ${currentFileState === 'definitions-only' ? `
-                    <button class="edit-file-structure-btn" data-path="${f}" title="Structure Selection Studio: Select which symbols to expand vs collapse" style="background: transparent; border: none; cursor: pointer; padding: 2px 4px; display: inline-flex; align-items: center; justify-content: center; color: var(--vscode-foreground); opacity: 0.65; transition: all 0.15s ease; flex-shrink: 0;">
-                        <span class="codicon codicon-list-filter"></span>
-                    </button>` : ''}
+                    ${currentFileState === 'definitions-only' ? (() => {
+                        const hasActiveSymbols = Array.isArray(item.symbols) && item.symbols.length > 0;
+                        const symColor = hasActiveSymbols ? 'var(--vscode-charts-green)' : 'var(--vscode-foreground)';
+                        const symOpacity = hasActiveSymbols ? '1' : '0.65';
+                        const symTitle = hasActiveSymbols
+                            ? `Structure Selection Studio (${item.symbols!.length} symbol(s) unmuted)`
+                            : 'Structure Selection Studio: Select which symbols to expand vs collapse';
+                        return `
+                    <button class="edit-file-structure-btn" data-path="${f}" title="${symTitle}" style="background: transparent; border: none; cursor: pointer; padding: 2px 4px; display: inline-flex; align-items: center; gap: 3px; justify-content: center; color: ${symColor}; opacity: ${symOpacity}; transition: all 0.15s ease; flex-shrink: 0;">
+                        <span class="codicon codicon-list-filter"></span>${hasActiveSymbols ? `<span style="font-size: 9.5px; font-weight: 700;">${item.symbols!.length}</span>` : ''}
+                    </button>`;
+                    })() : ''}
                     <div class="file-row-main" data-path="${f}" style="flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; cursor: pointer;" title="${f}">
                         <span class="codicon ${!isProjectFile(f) ? 'codicon-link' : 'codicon-file'}" style="flex-shrink: 0; ${!isProjectFile(f) ? 'color: var(--vscode-charts-teal, #00b4d8);' : ''}"></span>
                         <span class="path-text file-open-link" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; font-weight: 600; font-size: 11px;" title="${f}">${fileName}</span>
@@ -5062,6 +5071,7 @@ export class ContextPresenter {
                             <span class="codicon ${sortIconClass}"></span>
                         </button>
                         <button type="button" id="${toggleUnloadedId}" class="section-bulk-btn fp-toggle-unloaded-btn ${opts.showUnloaded ? 'active' : ''}" style="${opts.showUnloaded ? 'background: var(--vscode-button-background); color: var(--vscode-button-foreground); font-weight: bold;' : ''}" title="Show unloaded workspace files (or type in filter to search all workspace files)"><span class="codicon codicon-files"></span> Unloaded${typeof opts.unloadedCount === 'number' ? ` (${opts.unloadedCount})` : ''}</button>
+                        ${opts.filesCount > 0 ? `<button type="button" class="section-bulk-btn fp-mute-all-btn" title="Mute all visible files in this list (0 tokens)"><span class="codicon codicon-eye-closed"></span> Mute All</button><button type="button" class="section-bulk-btn fp-unmute-all-btn" title="Unmute all visible files in this list (Full [C])"><span class="codicon codicon-eye"></span> Unmute All</button>` : ''}
                         ${(opts.filesCount > 0 || opts.showUnloaded || opts.filterQuery) ? `<button type="button" id="${toggleBulkId}" class="section-bulk-btn fp-toggle-bulk-btn ${opts.isInlineBulkMode ? 'active' : ''}" style="${opts.isInlineBulkMode ? 'background: var(--vscode-button-background); color: var(--vscode-button-foreground); font-weight: bold;' : ''}" title="Toggle bulk selection checkboxes in file list"><span class="codicon codicon-checklist"></span> Select</button>` : ''}
                     </div>
                 </div>
@@ -5796,6 +5806,39 @@ export class ContextBinder {
             });
         });
 
+        const getVisibleLoadedPaths = (): string[] => {
+            const listRoot = container.querySelector('.fp-files-list') || container;
+            return Array.from(listRoot.querySelectorAll('.context-item[data-path]:not([data-unloaded="true"])'))
+                .filter((el: any) => {
+                    if (el.style.display === 'none') return false;
+                    const folder = el.closest('.context-tree-folder') as HTMLElement | null;
+                    if (folder && folder.style.display === 'none') return false;
+                    return true;
+                })
+                .map((el: any) => el.dataset.path)
+                .filter(Boolean);
+        };
+
+        const muteAllBtn = container.querySelector('.fp-mute-all-btn') as HTMLElement;
+        if (muteAllBtn) {
+            muteAllBtn.onclick = (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                const paths = getVisibleLoadedPaths();
+                if (paths.length > 0) callbacks.onBulkMute(paths);
+            };
+        }
+
+        const unmuteAllBtn = container.querySelector('.fp-unmute-all-btn') as HTMLElement;
+        if (unmuteAllBtn) {
+            unmuteAllBtn.onclick = (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                const paths = getVisibleLoadedPaths();
+                if (paths.length > 0) callbacks.onBulkUnmute(paths);
+            };
+        }
+
         const toggleBulkBtn = container.querySelector('.fp-toggle-bulk-btn') as HTMLElement;
         if (toggleBulkBtn) {
             toggleBulkBtn.onclick = (e) => {
@@ -5973,8 +6016,8 @@ export class ContextBinder {
                             const p = (typeof fi === 'string' ? fi : fi?.path || '').replace(/\\/g, '/').toLowerCase().trim();
                             return p.length > 0 && (p === normPath || p.endsWith('/' + normPath) || normPath.endsWith('/' + p));
                         });
-                        let bytes = (typeof itemData === 'object' && itemData) ? (itemData.bytes || 0) : 0;
-                        let tokens = (typeof itemData === 'object' && itemData) ? (itemData.tokens || 0) : 0;
+                        let bytes = (typeof itemData === 'object' && itemData) ? ((itemData as any).bytes || 0) : 0;
+                        let tokens = (typeof itemData === 'object' && itemData) ? ((itemData as any).tokens || 0) : 0;
                         if (tokens === 0 && state.fileTokensMap?.[filePath]) tokens = state.fileTokensMap[filePath];
                         if (bytes === 0 && tokens > 0) bytes = Math.round(tokens * 3.5);
                         else if (tokens === 0 && bytes > 0) tokens = Math.max(1, Math.ceil(bytes / 3.5));
@@ -6136,7 +6179,7 @@ export class ContextBinder {
                 let debounceTimer: any;
 
                 if (hudCodeToggle) {
-                    const isCodeActive = state.searchScope === 'all';
+                    const isCodeActive = (state as any).searchScope === 'all';
                     hudCodeToggle.classList.toggle('active', isCodeActive);
                     hudCodeToggle.style.opacity = isCodeActive ? '1' : '0.5';
                     hudCodeToggle.style.color = isCodeActive ? 'var(--vscode-textLink-foreground)' : '';
@@ -6147,8 +6190,8 @@ export class ContextBinder {
                     hudCodeToggle.onclick = (e: MouseEvent) => {
                         e.preventDefault();
                         e.stopPropagation();
-                        state.searchScope = state.searchScope === 'discussion' ? 'all' : 'discussion';
-                        const nowActive = state.searchScope === 'all';
+                        (state as any).searchScope = (state as any).searchScope === 'discussion' ? 'all' : 'discussion';
+                        const nowActive = (state as any).searchScope === 'all';
                         hudCodeToggle.classList.toggle('active', nowActive);
                         hudCodeToggle.style.opacity = nowActive ? '1' : '0.5';
                         hudCodeToggle.style.color = nowActive ? 'var(--vscode-textLink-foreground)' : '';
@@ -6929,7 +6972,7 @@ export class ContextBinder {
         const updateFloatingUnmuteBar = () => {
             const bar = document.getElementById('tree-multi-unmute-bar');
             const countEl = document.getElementById('tree-unmute-count');
-            const applyBtn = document.getElementById('tree-unmute-apply-btn') as HTMLButtonElement;
+            const applyBtn = document.getElementById('tree-unmute-apply-btn') as HTMLButtonElement | null;
             if (!bar) return;
 
             const count = queuedUnmutePaths.size;
@@ -7086,8 +7129,9 @@ export class ContextBinder {
                 return p === norm || p.endsWith('/' + norm) || norm.endsWith('/' + p);
             });
             if (fileEntry && typeof fileEntry === 'object') {
-                if (fileEntry.tokens && fileEntry.tokens > 0) return fileEntry.tokens;
-                if (fileEntry.bytes && fileEntry.bytes > 0) return Math.max(1, Math.ceil(fileEntry.bytes / 3.5));
+                const fe = fileEntry as any;
+                if (fe.tokens && fe.tokens > 0) return fe.tokens;
+                if (fe.bytes && fe.bytes > 0) return Math.max(1, Math.ceil(fe.bytes / 3.5));
             }
             const row = document.querySelector(`.context-item[data-path="${filePath}"]`);
             if (row) {
@@ -7172,6 +7216,7 @@ export class ContextBinder {
                     updateProgressBar(barContainer, state.lastTokenMetrics.totalTokens, state.lastTokenMetrics.contextSize, state.lastTokenMetrics.segments);
                 }
                 setCalculatingTokens(true, "Updating tokens...");
+                updateContext();
                 vscode.postMessage({ command: 'toggleMuteFile', path: pathVal, muted: isMutingNow });
             },
             onBulkMuteFolder: (paths, isUnmuting) => {
@@ -7226,7 +7271,17 @@ export class ContextBinder {
                 }
                 setCalculatingTokens(true, "Updating tokens...");
             },
-            onBulkMute: (paths) => vscode.postMessage({ command: 'bulkMuteFiles', paths }),
+            onBulkMute: (paths) => {
+                if (!state.mutedFiles) state.mutedFiles = [];
+                paths.forEach(p => {
+                    if (!state.mutedFiles.some(m => areFilesMatching(m, p))) {
+                        state.mutedFiles.push(p);
+                    }
+                });
+                if (state.lastContextData) state.lastContextData.mutedFiles = [...state.mutedFiles];
+                updateContext();
+                vscode.postMessage({ command: 'bulkMuteFiles', paths });
+            },
             onBulkUnmute: (paths) => vscode.postMessage({ command: 'bulkUnmuteFiles', paths }),
             onBulkStructure: (paths) => vscode.postMessage({ command: 'bulkSetFilesStructure', paths, targetState: 'definitions-only' }),
             onBulkRemove: (paths) => vscode.postMessage({ command: 'bulkRemoveFiles', paths }),
@@ -7624,8 +7679,8 @@ export function updateContext(
         projectTree: projectTree !== undefined ? projectTree : ((prev as any).projectTree || ""),
         briefing: briefing !== undefined ? briefing : (prev.briefing || ""),
         selections: selections !== undefined ? selections : ((prev as any).selections || []),
-        governorReport: governorReport !== undefined ? governorReport : (prev.governorReport || "")
-    };
+        governorReport: governorReport !== undefined ? governorReport : ((prev as any).governorReport || "")
+    } as any;
 
     const finalFiles = state.lastContextData.files || [];
     const finalTools = state.lastContextData.tools || [];

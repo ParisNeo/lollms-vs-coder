@@ -1,7 +1,7 @@
 import { dom, vscode, state } from './dom.js';
 import DOMPurify from 'dompurify';
 import { addMessage, renderMessageContent, updateContext, displayPlan, scheduleRender, checkAndSyncMessageAppliedState, collapseAllLibrarianMessages } from './messageRenderer.js';
-import { collapseBlockWithScrollPreservation, isScrolledToBottom } from './utils.js';
+import { collapseBlockWithScrollPreservation, isScrolledToBottom, scrollMessagesToBottom } from './utils.js';
 import { 
     setCalculatingTokens,
     showProjectLoader,
@@ -38,16 +38,10 @@ export async function handleExtensionMessage(event: MessageEvent) {
                 }
                 addMessage(message.message);
                 if (dom.messagesDiv) {
-                    dom.messagesDiv.scrollTop = dom.messagesDiv.scrollHeight;
-                    requestAnimationFrame(() => {
-                        if (dom.messagesDiv) dom.messagesDiv.scrollTop = dom.messagesDiv.scrollHeight;
-                    });
-                    setTimeout(() => {
-                        if (dom.messagesDiv) dom.messagesDiv.scrollTop = dom.messagesDiv.scrollHeight;
-                    }, 50);
-                    setTimeout(() => {
-                        if (dom.messagesDiv) dom.messagesDiv.scrollTop = dom.messagesDiv.scrollHeight;
-                    }, 200);
+                    scrollMessagesToBottom(dom.messagesDiv);
+                    requestAnimationFrame(() => scrollMessagesToBottom(dom.messagesDiv));
+                    setTimeout(() => scrollMessagesToBottom(dom.messagesDiv), 50);
+                    setTimeout(() => scrollMessagesToBottom(dom.messagesDiv), 200);
                 }
                 break;
             case 'startCountdown':
@@ -177,10 +171,7 @@ export async function handleExtensionMessage(event: MessageEvent) {
                     const wasAtBottom = dom.messagesDiv && isScrolledToBottom(dom.messagesDiv);
                     scheduleRender(message.id);
                     if (wasAtBottom && dom.messagesDiv) {
-                        // Defer to let the throttled render finish painting
-                        requestAnimationFrame(() => {
-                            if (dom.messagesDiv) dom.messagesDiv.scrollTop = dom.messagesDiv.scrollHeight;
-                        });
+                        requestAnimationFrame(() => scrollMessagesToBottom(dom.messagesDiv));
                     }
                 }
                 break;
@@ -832,10 +823,8 @@ export async function handleExtensionMessage(event: MessageEvent) {
 
                     renderMessageContent(message.messageId, message.newContent, isFinal);
 
-                    if (dom.messagesDiv && (wasAtBottom || !isFinal)) {
-                        requestAnimationFrame(() => {
-                            if (dom.messagesDiv) dom.messagesDiv.scrollTop = dom.messagesDiv.scrollHeight;
-                        });
+                    if (dom.messagesDiv && wasAtBottom) {
+                        requestAnimationFrame(() => scrollMessagesToBottom(dom.messagesDiv));
                     }
                 }
                 break;
@@ -1582,16 +1571,10 @@ export async function handleExtensionMessage(event: MessageEvent) {
                     }
 
                     if (dom.messagesDiv) {
-                        dom.messagesDiv.scrollTop = dom.messagesDiv.scrollHeight;
-                        requestAnimationFrame(() => {
-                            if (dom.messagesDiv) dom.messagesDiv.scrollTop = dom.messagesDiv.scrollHeight;
-                        });
-                        setTimeout(() => {
-                            if (dom.messagesDiv) dom.messagesDiv.scrollTop = dom.messagesDiv.scrollHeight;
-                        }, 50);
-                        setTimeout(() => {
-                            if (dom.messagesDiv) dom.messagesDiv.scrollTop = dom.messagesDiv.scrollHeight;
-                        }, 200);
+                        scrollMessagesToBottom(dom.messagesDiv);
+                        requestAnimationFrame(() => scrollMessagesToBottom(dom.messagesDiv));
+                        setTimeout(() => scrollMessagesToBottom(dom.messagesDiv), 50);
+                        setTimeout(() => scrollMessagesToBottom(dom.messagesDiv), 200);
                     }
                     setTimeout(() => {
                         collapseAllLibrarianMessages();
@@ -2350,16 +2333,22 @@ export async function handleExtensionMessage(event: MessageEvent) {
                 break;
             case 'forceScrollToBottom':
                 if (dom.messagesDiv) {
-                    dom.messagesDiv.scrollTop = dom.messagesDiv.scrollHeight;
-                    requestAnimationFrame(() => {
-                        if (dom.messagesDiv) dom.messagesDiv.scrollTop = dom.messagesDiv.scrollHeight;
-                    });
-                    setTimeout(() => {
-                        if (dom.messagesDiv) dom.messagesDiv.scrollTop = dom.messagesDiv.scrollHeight;
-                    }, 50);
-                    setTimeout(() => {
-                        if (dom.messagesDiv) dom.messagesDiv.scrollTop = dom.messagesDiv.scrollHeight;
-                    }, 200);
+                    scrollMessagesToBottom(dom.messagesDiv);
+                    requestAnimationFrame(() => scrollMessagesToBottom(dom.messagesDiv));
+                    setTimeout(() => scrollMessagesToBottom(dom.messagesDiv), 50);
+                    setTimeout(() => scrollMessagesToBottom(dom.messagesDiv), 200);
+                }
+                break;
+            case 'focusChatAndScrollToLast':
+                {
+                    const focusAndScroll = () => {
+                        scrollMessagesToBottom(dom.messagesDiv);
+                        window.focus();
+                        dom.messageInput?.focus();
+                    };
+                    focusAndScroll();
+                    requestAnimationFrame(focusAndScroll);
+                    setTimeout(focusAndScroll, 60);
                 }
                 break;
             case 'imageGenerationResult':
@@ -2785,6 +2774,34 @@ export async function handleExtensionMessage(event: MessageEvent) {
             }
             case 'fileSymbolsData':
                 import('./ui.js').then(ui => ui.handleFileSymbolsData(message));
+                break;
+            case 'fileSymbolsUpdated':
+                if (message.filePath) {
+                    const normTarget = String(message.filePath).replace(/\\/g, '/').toLowerCase().trim();
+                    const syms = Array.isArray(message.activeSymbols) ? message.activeSymbols : [];
+                    const matchesPath = (p: string) => {
+                        const normP = String(p || '').replace(/\\/g, '/').toLowerCase().trim();
+                        return normP === normTarget || normP.endsWith('/' + normTarget) || normTarget.endsWith('/' + normP);
+                    };
+                    if (state.lastContextData && Array.isArray(state.lastContextData.files)) {
+                        state.lastContextData.files.forEach((f: any) => {
+                            if (f && typeof f === 'object' && matchesPath(f.path)) {
+                                f.state = 'definitions-only';
+                                f.symbols = [...syms];
+                            }
+                        });
+                    }
+                    const reg = (window as any).lazyFilesRegistry as Map<string, any> | undefined;
+                    if (reg) {
+                        reg.forEach((v, k) => {
+                            if (v && typeof v === 'object' && matchesPath(k)) {
+                                v.state = 'definitions-only';
+                                v.symbols = [...syms];
+                            }
+                        });
+                    }
+                    updateContext();
+                }
                 break;
             case 'structureLoaded': {
                 const { blockId, files, success, error } = message;

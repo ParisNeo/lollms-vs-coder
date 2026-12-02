@@ -4,7 +4,7 @@
 [![License](https://img.shields.io/github/license/ParisNeo/lollms-vs-coder?style=flat-square)](https://github.com/ParisNeo/lollms-vs-coder/blob/main/LICENSE) 
 [![Languages](https://img.shields.io/github/languages/top/ParisNeo/lollms-vs-coder?style=flat-square)](https://github.com/ParisNeo/lollms-vs-coder) 
 
-**Lollms VS Coder** is your local-first AI partner. Whether you are a **Senior Architect** who wants to validate every byte of memory or a **Vibe Coder** who wants to summon a digital genie to manifest an app from pure thought, Lollms provides the tools to build without boundaries.
+**Lollms VS Coder** is your local-first, sovereign AI engineering partner. Built around a unified **Assistant with Composable Autonomy Levels**, Lollms gives you granular, deterministic control over every step—from manual diff review to full autonomous scouting, patching, and code execution—without unpredictable "black-box agent" loops.
 
 Now available in **English, French, Spanish, German, Arabic, and Chinese (Simplified)**! 🌍
 
@@ -23,11 +23,13 @@ For those who know exactly what they want and need to understand the *why*.
 - **Context Pinning**: Tell the AI exactly which files to look at and which to ignore.
 - **Guardian Protocol**: Watch the AI work and verify every self-healing step it takes.
 
-### 🧞 The Genie (Vibe Coding & Autonomy)
-For those who want to build at the speed of thought without being a "specialist."
-- **Summon the Agent**: Describe a goal in plain English—"Build me a weather dashboard with a retro UI"—and watch the Genie create the files, install dependencies, and run the server.
-- **Autonomous Repair**: If the Genie makes a mistake, it sees the error and fixes it before you even notice.
-- **Zero-Config Environments**: Let the AI manage your Python virtual environments and MCP tools.
+### ⚡ Composable Autonomy (Speed Without Surprises)
+Instead of a rigid, all-or-nothing "Agent Mode", Lollms lets you dial in the exact autonomy level you want right from the HUD:
+- **📚 Call Librarian First**: Automatically scout the codebase, inspect dependencies, and lock the exact files needed before coding.
+- **📝 Auto-Apply Patches**: Automatically apply and verify `<file>` mutations on disk with built-in self-correction.
+- **🔍 Auto-Execute Scouting**: Let the assistant run `grep`, `show_symbol`, `load_structure`, `unmute_files`, and `sparql` queries across turns.
+- **💻 Allow Code Issuing & ⚡ Auto-Execute Code**: Run shell, Python, or Node scripts in a sandboxed `.lollms/scripts` workflow and feed stdout/stderr back to the AI.
+- **🏁 Require Explicit End Tag**: Keep the assistant working across turns until the entire task is verified complete (`</end>`).
 
 ---
 
@@ -120,26 +122,14 @@ Tasks are delegated through a chain of command:
 
 ---
 
-## ⚖️ Choosing Your Mode: Consultant vs. Operator
+## ⚖️ Why Unified Assistant + Composable Autonomy Beats Rival Apps
 
-Lollms provides two distinct ways to work. Choose the one that fits your current needs:
+Rival AI editors (Cursor, Windsurf, Copilot) force a binary split between a passive chat box and an opaque "Agent Mode" that burns tokens, mutates unseen files, and gets stuck in doom loops. **Lollms VS Coder** eliminates that split:
 
-### 💬 Discussion Mode (The Consultant)
-**Best For**: Brainstorming, code explanations, and guided refactoring.
-*   **Workflow**: You are the pilot. The AI provides code blocks, and you decide when to click **Apply**.
-*   **Vision**: Limited to the files you explicitly add to the context.
-
-### 🤖 Agent Mode (The Operator)
-**Best For**: Complex, autonomous missions and "manifesting" features.
-*   **Workflow**: You are the manager. The AI creates a plan in the **Plan Zone**, executes tools (Terminal, Filesystem), and uses the **Guardian Protocol** to self-heal errors it encounters.
-*   **Vision**: Unlimited. The agent can use discovery tools to "reach out" and read any file in your project as needed.
-
-| Feature | Discussion Mode | Agent Mode |
-| :--- | :--- | :--- |
-| **Logic** | Chat (Ask/Answer) | ReAct (Reason/Act/Observe) |
-| **Autonomy** | Passive | **Full Autonomy** |
-| **Verification** | Manual Review | **Guardian (Auto-Audit)** |
-| **UI** | Chat Bubbles | **Live Plan Timeline** |
+1. **One Unified Assistant, 5 Independent Autonomy Switches**: Toggle **Librarian**, **Auto-Apply**, **Auto-Scouting**, **Code Execution**, and **Explicit End Tag** independently. You can run 100% manual review, 100% autonomous multi-turn execution, or any hybrid in between.
+2. **Strict Grounding & Context Budget Protection**: The AI is forbidden from modifying files not loaded in `[C]`. When context grows large, Lollms automatically compacts history, shrinks cold files to structure/symbols, or splits work into sequential phases.
+3. **File Repair Studio (Guardian)**: Diagnostic/linter errors route to the dedicated **File Repair Studio** with per-file splitting, `show_tree`/`grep`/`peek_files` scouting, and interactive diff review.
+4. **Total Sovereignty & Zero Telemetry**: Run 100% locally (Ollama, LoLLMs, llama.cpp) or with your own cloud keys—no vendor lock-in, no telemetry, and full `.lollms` workspace transparency.
 
 ---
 
@@ -191,19 +181,20 @@ The **Lollms Chat** is your central hub for interacting with the AI.
 
 ## 🛠️ Discussion Tools & Thinking Mode
 
-### 🧞 Summoning the Genie (Agent Mode)
-Simply toggle the **Agent** badge in your chat. The AI is no longer just talking to you; it is an operator with hands. It can:
-- **Search the Web** for the latest documentation.
-- **Read & Write** files in your workspace.
-- **Execute Commands** in your terminal to test its own work.
+### ⚡ Dialing In Autonomy (HUD Automation Menu)
+Click the **⚡ Auto / 🛠️ Manual Mode** badge in the HUD to toggle any combination of:
+- **📚 Call Librarian First** for multi-phase architectural scouting.
+- **📝 Auto-Apply Patches** for hands-free disk updates.
+- **🔍 Auto-Execute Scouting** for autonomous `grep`, `show_symbol`, `load_structure`, and `sparql` lookups.
+- **💻 Allow Code Issuing / ⚡ Auto-Execute Code** for automated test/script verification.
 
 ### 🧠 Activate Thinking Mode
 For complex tasks that require deep logic, enable **Thinking Mode**.
 1.  Open **Discussion Settings (⚙️)**.
 2.  Select your reasoning budget and watch the AI contemplate the best path before writing a single line.
 
-### 🧬 Evolving Intelligence (The Memory Layer)
-Lollms introduces a human-like memory architecture to ensure the Genie gets smarter with every interaction without bloating your context.
+### 🧬 Memory Tiers (Persistent Project DNA)
+Toggle **🧬 Memory Tiers** in the HUD **Tools** menu to enable tiered project memory. When active, the Assistant automatically recalls relevant project facts and saves important architectural discoveries or bug lessons for future sessions using `<project_memory>` tags.
 
 - **Dual-Layer Context**: 
   - **Limbic System**: Recent successes and critical failures are injected directly into every prompt for immediate recall.
@@ -262,19 +253,17 @@ Lollms VS Coder supercharges your `.ipynb` notebooks with context-aware AI tools
 
 ---
 
-## 🤖 Agent Tools
+## 🛠️ Assistant Scouting & Execution Tags
 
-When in **Agent Mode**, the AI can autonomously use tools to complete complex objectives:
+With composable autonomy enabled, the Assistant can use structured XML tags to scout, mutate, and verify your codebase:
 
-| Tool Category | Tools |
+| Category | Tags |
 | :--- | :--- |
-| **File Operations** | `read_file`, `generate_code`, `delete_file`, `move_file` |
-| **Execution** | `execute_command`, `run_file`, `run_tests_and_fix` |
-| **Architecture** | `update_code_graph`, `read_code_graph` |
-| **Knowledge** | `store_knowledge` (RLM), `extract_project_dna` |
-| **Research** | `search_web`, `search_arxiv`, `search_wikipedia`, `scrape_website` |
-| **Communication** | `moltbook_action` (Agent Social Network), `submit_response` |
-| **Planning** | `edit_plan` (Self-Correction), `wait` |
+| **Context & Scouting** | `<show_tree />`, `<grep>`, `<peek_files>`, `<show_symbol>`, `<load_structure>`, `<manage_symbols>`, `<unmute_files>`, `<mute_files>` |
+| **File Mutations** | `<file path="..." action="write\|patch\|update_symbol\|delete_code">`, `<delete_files>` |
+| **Execution & Testing** | `<execute_code lang="bash\|python\|node">`, `<run_tests>` |
+| **Architecture & Knowledge** | `<sparql>`, `<query_architecture>`, `<mission_briefing>`, `<record_insight>` |
+| **User Interaction** | `<lollms_form>`, `<user_instruction>` |
 
 ---
 

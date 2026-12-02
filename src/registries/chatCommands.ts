@@ -186,6 +186,7 @@ export async function registerChatCommands(context: vscode.ExtensionContext, ser
         discussion.personalityId = params.personalityId;
         if (params.model) {
             discussion.model = params.model;
+            await services.discussionManager.context.globalState.update('lollms_last_used_model', params.model);
         }
 
         // Apply muted files if passed (e.g. from Governor or Wizard)
@@ -402,42 +403,7 @@ export async function registerChatCommands(context: vscode.ExtensionContext, ser
     }));
 
     context.subscriptions.push(vscode.commands.registerCommand('lollms-vs-coder.newAgentDiscussion', async (item?: DiscussionGroupItem) => {
-        const groupId = item instanceof DiscussionGroupItem ? item.group.id : null;
-        const discussion = services.discussionManager.createNewDiscussion(groupId);
-
-        // --- FORCE AGENT MODE ---
-        if (discussion.capabilities) {
-            discussion.capabilities.agentMode = true;
-        }
-
-        await services.discussionManager.saveDiscussion(discussion);
-
-        const panel = ChatPanel.createOrShow(services, discussion.id);
-
-        const agent = new AgentManager(
-            panel, services.lollmsAPI, services.contextManager, services.gitIntegration, 
-            services.discussionManager, services.extensionUri, services.codeGraphManager, services.skillsManager,
-            services.toolManager,
-            services.rlmDb
-        );
-        agent.projectMemoryManager = services.projectMemoryManager;
-        agent.personalityManager = services.personalityManager;
-        agent.setProcessManager(services.processManager);
-
-        // --- FIXED: ORDER OF OPERATIONS ---
-        panel.setAgentManager(agent);
-        // Explicitly set active AFTER linking to panel to ensure updateAgentMode fires
-        (agent as any).isActive = true; 
-        panel.setProcessManager(services.processManager);
-        panel.setContextManager(services.contextManager);
-        panel.setPersonalityManager(services.personalityManager);
-        panel.setHerdManager(services.herdManager);
-
-        // Offload document loading to a non-blocking macrotask so the panel renders instantly
-        setTimeout(async () => {
-            await panel.loadDiscussion();
-            services.treeProviders.discussion?.refresh();
-        }, 5);
+        await vscode.commands.executeCommand('lollms-vs-coder.newDiscussion', item);
     }));
     
     context.subscriptions.push(vscode.commands.registerCommand('lollms-vs-coder.newTempDiscussion', async () => {

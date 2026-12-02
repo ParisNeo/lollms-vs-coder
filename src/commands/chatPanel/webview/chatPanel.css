@@ -14,7 +14,7 @@ body {
     margin: 0;
     background-color: var(--vscode-editor-background);
     color: var(--vscode-editor-foreground);
-    overflow: hidden;
+    overflow: clip;
     height: 100vh;
 }
 
@@ -114,14 +114,14 @@ body {
     line-height: 1.4;
 }
 
-.chat-container { height: 100%; display: flex; flex-direction: row; position: relative; overflow: hidden; }
+.chat-container { height: 100%; display: flex; flex-direction: row; position: relative; overflow: clip; }
 
 .chat-content-wrapper {
     display: flex;
     flex-direction: row;
     height: 100vh;
     width: 100vw;
-    overflow: hidden;
+    overflow: clip;
     position: relative;
     background-color: var(--vscode-editor-background);
 }
@@ -134,7 +134,7 @@ body {
     min-width: 0;
     height: 100%;
     position: relative;
-    overflow: hidden;
+    overflow: clip;
 }
 
 .pinned-dashboard {
@@ -396,6 +396,7 @@ body.agent-mode-active.has-active-plan #plan-resizer {
     flex: 1 1 auto; /* Fill vertical space in the main column */
     overflow-y: auto;
     overflow-x: hidden;
+    overflow-anchor: none;
     padding: 0; 
     display: flex;
     flex-direction: column;
@@ -648,6 +649,26 @@ body.agent-mode-active .assistant-only-control {
 body.agent-mode-active .chat-container {
     border: 1px solid rgba(214, 122, 13, 0.3);
     box-shadow: inset 0 0 30px rgba(214, 122, 13, 0.05);
+}
+
+/* ☠️ DANGER ZONE: ALLOW ALL (FULL MACHINE CONTROL) */
+body.agent-danger-zone {
+    background-image: radial-gradient(circle at top right, rgba(229, 20, 0, 0.14), transparent 55%) !important;
+}
+
+body.agent-danger-zone .chat-container {
+    border: 2px solid rgba(229, 20, 0, 0.7) !important;
+    box-shadow: inset 0 0 40px rgba(229, 20, 0, 0.16) !important;
+}
+
+body.agent-danger-zone #context-container {
+    border-color: rgba(229, 20, 0, 0.65) !important;
+    background: linear-gradient(180deg, rgba(229, 20, 0, 0.12) 0%, var(--vscode-editorWidget-background) 100%) !important;
+}
+
+body.agent-danger-zone .input-area-wrapper {
+    border-top: 1.5px solid rgba(229, 20, 0, 0.55) !important;
+    background: linear-gradient(0deg, rgba(229, 20, 0, 0.08) 0%, var(--vscode-sideBar-background) 100%) !important;
 }
 
 /* 🧬 THE GENIE ORB (High Fidelity) */

@@ -149,6 +149,19 @@ private _cachedTreeString: string | null = null;
     return false;
   }
 
+  public getFileActivityTimestamp(filePath: string): number {
+    if (!filePath) return 0;
+    const normalized = this.normalize(filePath).trim().replace(/^\.?\/+/, '').toLowerCase();
+    let latest = 0;
+    for (const [key, time] of this._recentlyAddedFiles.entries()) {
+      const cleanK = key.toLowerCase();
+      if (cleanK === normalized || cleanK.endsWith('/' + normalized) || normalized.endsWith('/' + cleanK) || path.basename(cleanK) === path.basename(normalized)) {
+        if (time > latest) latest = time;
+      }
+    }
+    return latest;
+  }
+
   // ─────────────────────────────────────────────────────────────
   // CACHE MANAGEMENT
   // ─────────────────────────────────────────────────────────────
@@ -367,12 +380,13 @@ private _cachedTreeString: string | null = null;
   }
 
   public async peekFiles(
-    files: (string | { path: string; lines?: number; words?: number; offset?: number; from?: 'top' | 'bottom'; regex?: string })[]
-  ): Promise<{ path: string; content: string; error?: string }[]> {
-    const results: { path: string; content: string; error?: string }[] = [];
+    files: (string | { path: string; lines?: number; words?: number; offset?: number; from?: 'top' | 'bottom'; regex?: string; context?: number; anchor?: string; sha?: string; acceptNew?: boolean })[]
+  ): Promise<{ path: string; content: string; sha?: string; error?: string }[]> {
+    const crypto = require('crypto');
+    const results: { path: string; content: string; sha?: string; error?: string }[] = [];
     for (const item of files) {
       const p = typeof item === 'string' ? item : item.path;
-      const opts: { path?: string; lines?: number; words?: number; offset?: number; from?: 'top' | 'bottom'; regex?: string } = typeof item === 'object' ? item : {};
+      const opts: { path?: string; lines?: number; words?: number; offset?: number; from?: 'top' | 'bottom'; regex?: string; context?: number; anchor?: string; sha?: string; acceptNew?: boolean } = typeof item === 'object' ? item : {};
       const clean = p.replace(/\\/g, '/').replace(/^\.?\//, '').trim();
       const resolution = await this.resolveWorkspaceFromPath(clean);
       if (!resolution) {
@@ -382,18 +396,31 @@ private _cachedTreeString: string | null = null;
       try {
         const bytes = await vscode.workspace.fs.readFile(resolution.uri);
         const fullText = Buffer.from(bytes).toString('utf8');
+        const sha = crypto.createHash('md5').update(fullText).digest('hex').substring(0, 8);
+
+        if (opts.sha && opts.sha !== sha && !opts.acceptNew) {
+          results.push({
+            path: clean,
+            content: "",
+            sha,
+            error: `Stale SHA: '${clean}' changed on disk (expected sha=${opts.sha}, current sha=${sha}). Re-derive anchor or pass accept_new="true".`
+          });
+          continue;
+        }
+
         let processedText = fullText;
 
-        // 1. Regex search slice
+        // 1. Regex search slice with configurable context lines
         if (opts.regex) {
           try {
             const re = new RegExp(opts.regex, 'gim');
             const lines = fullText.split('\n');
+            const ctx = Math.max(0, Math.min(20, opts.context ?? 3));
             const matchedRanges: Set<number> = new Set();
             lines.forEach((line, idx) => {
               if (re.test(line)) {
-                const start = Math.max(0, idx - 5);
-                const end = Math.min(lines.length - 1, idx + 5);
+                const start = Math.max(0, idx - ctx);
+                const end = Math.min(lines.length - 1, idx + ctx);
                 for (let r = start; r <= end; r++) matchedRanges.add(r);
               }
               re.lastIndex = 0;
@@ -408,8 +435,19 @@ private _cachedTreeString: string | null = null;
           } catch (e: any) {
             processedText = `(Regex error: ${e.message})`;
           }
+        } else if (opts.anchor) {
+          // 2. Anchor-based jump: find anchor string and read N lines from there
+          const allLines = fullText.split('\n');
+          const anchorIdx = allLines.findIndex(l => l.includes(opts.anchor!));
+          if (anchorIdx === -1) {
+            processedText = `(Anchor not found: "${opts.anchor}")`;
+          } else {
+            const count = opts.lines || 60;
+            const slice = allLines.slice(anchorIdx, anchorIdx + count);
+            processedText = slice.map((l, idx) => `${anchorIdx + idx + 1}: ${l}`).join('\n');
+          }
         } else if (opts.lines !== undefined || opts.offset !== undefined) {
-          // 2. Line-based slicing with offset and direction
+          // 3. Line-based slicing with offset and direction
           const allLines = fullText.split('\n');
           const fromBottom = opts.from === 'bottom';
           let start = 0;
@@ -419,13 +457,13 @@ private _cachedTreeString: string | null = null;
             const offset = opts.offset || 0;
             start = Math.max(0, allLines.length - offset - count);
             const end = Math.max(0, allLines.length - offset);
-            processedText = allLines.slice(start, end).join('\n');
+            processedText = allLines.slice(start, end).map((l, idx) => `${start + idx + 1}: ${l}`).join('\n');
           } else {
             start = Math.max(0, opts.offset || 0);
-            processedText = allLines.slice(start, start + count).join('\n');
+            processedText = allLines.slice(start, start + count).map((l, idx) => `${start + idx + 1}: ${l}`).join('\n');
           }
         } else if (opts.words !== undefined) {
-          // 3. Word-based slicing
+          // 4. Word-based slicing
           const words = fullText.split(/\s+/);
           const fromBottom = opts.from === 'bottom';
           const count = opts.words;
@@ -438,11 +476,11 @@ private _cachedTreeString: string | null = null;
         } else {
           // Default: cap preview at 3500 chars if not specified
           if (processedText.length > 3500) {
-            processedText = processedText.substring(0, 3500) + '\n... [Preview capped. Specify lines, words, or regex for deeper inspection]';
+            processedText = processedText.substring(0, 3500) + '\n... [Preview capped. Specify lines, words, anchor, or regex for deeper inspection]';
           }
         }
 
-        results.push({ path: clean, content: processedText });
+        results.push({ path: clean, content: processedText, sha });
       } catch (err: any) {
         results.push({ path: clean, content: "", error: err.message });
       }
@@ -2247,33 +2285,42 @@ private _cachedTreeString: string | null = null;
       return definitions;
     }
 
-    let symbolCodes = "";
+    let defLines = definitions.split('\n');
+    const unplacedCodes: string[] = [];
+
     try {
       const document = await vscode.workspace.openTextDocument(fileUri);
-      const { showSymbolTool } = require('./tools/builtins/showSymbol');
-      const env = {
-        contextManager: this,
-        lollmsApi: this.lollmsAPI,
-        workspaceRoot: vscode.workspace.workspaceFolders?.[0],
-        currentPlan: null
-      };
+      const docSymbols = await vscode.commands.executeCommand<vscode.DocumentSymbol[]>('vscode.executeDocumentSymbolProvider', fileUri);
+      const { extractSymbolFromDocument } = require('./tools/builtins/showSymbol');
 
       for (const symName of requestedSymbols) {
         const cleanSym = symName.trim();
         if (!cleanSym) continue;
-        const res = await showSymbolTool.execute({ file: document.uri.fsPath, symbol: cleanSym }, env as any, new AbortController().signal);
-        if (res.success) {
-          symbolCodes += `\n${res.output}\n`;
+        const parts = cleanSym.split(/[:.]/).map((p: string) => p.trim()).filter(Boolean);
+        if (parts.length === 0) continue;
+
+        const res = await extractSymbolFromDocument(document, parts, docSymbols);
+        if (res.found && res.code) {
+          const leaf = parts[parts.length - 1];
+          const escapedLeaf = leaf.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const defLineRe = new RegExp(`^\\s*(?:class|method|function|constructor|interface|enum|struct|property|variable|constant|symbol)\\s+${escapedLeaf}(?:\\b|:|\\()`, 'i');
+          const matchIdx = defLines.findIndex(l => defLineRe.test(l));
+          if (matchIdx !== -1) {
+            defLines[matchIdx] = res.code;
+          } else {
+            unplacedCodes.push(res.code);
+          }
         }
       }
     } catch (e: any) {
       Logger.warn(`Failed to extract symbols: ${e.message}`);
     }
 
-    if (symbolCodes.trim()) {
-      return `${definitions}\n\n### 🔍 IMPLEMENTATION CODE FOR SPECIFIC SYMBOLS:\n${symbolCodes.trim()}`;
+    const updatedDefs = defLines.join('\n');
+    if (unplacedCodes.length > 0) {
+      return `${updatedDefs}\n\n${unplacedCodes.join('\n\n')}`;
     }
-    return definitions;
+    return updatedDefs;
   }
 
   public async getWorkspaceFilePaths(selectedFolders?: string[]): Promise<string[]> {
@@ -3868,10 +3915,10 @@ Example output:
         : `*No specialized skills currently active.*`;
       const logHtml = actionLog.map(l => `<div class="agent-log-item">${l}</div>`).join('');
       const logSection = actionLog.length > 0
-        ? `<details ${finished ? '' : 'open'}><summary>📜 Discovery Log</summary><div class="agent-log-container">${logHtml}</div></details>`
+        ? `<details ${finished ? '' : 'open'}><summary>📜 Discovery Log</summary><div class="agent-log-container">\n${logHtml}\n</div></details>\n\n`
         : '';
       const scratchpadHtml = cumulativeBrain
-        ? `<div class="plan-scratchpad" style="margin-top:10px;"><details open><summary class="scratchpad-header">🧠 ${isBuilder ? 'Builder' : 'Librarian'} Reasoning</summary><div class="scratchpad-content">${cumulativeBrain}</div></details></div>`
+        ? `<div class="plan-scratchpad" style="margin-top:10px;"><details open><summary class="scratchpad-header">🧠 ${isBuilder ? 'Builder' : 'Librarian'} Reasoning</summary><div class="scratchpad-content">\n${cumulativeBrain}\n</div></details></div>\n\n`
         : '';
       const spinnerHtml = finished
         ? `<div class="status-line"><span class="codicon codicon-check" style="color:var(--vscode-charts-green)"></span> <span>${isBuilder ? 'Implementation Complete' : 'Library Optimized'}</span></div>`
@@ -4027,10 +4074,10 @@ You have full access to zero-API-key research engines (prefer keyless providers 
     const renderUpdate = (status: string, finished: boolean = false) => {
       const logHtml = actionLog.map(l => `<div class="agent-log-item" style="font-size:0.85em; margin-bottom:2px;">${l}</div>`).join('');
       const logSection = actionLog.length > 0
-        ? `<details ${finished ? '' : 'open'} style="margin-top:10px;"><summary>🌍 Research Activity</summary><div class="agent-log-container" style="padding:8px;background:var(--vscode-editor-inactiveSelectionBackground);border-radius:4px;max-height:150px;overflow-y:auto;">${logHtml}</div></details>`
+        ? `<details ${finished ? '' : 'open'} style="margin-top:10px;"><summary>🌍 Research Activity</summary><div class="agent-log-container" style="padding:8px;background:var(--vscode-editor-inactiveSelectionBackground);border-radius:4px;max-height:150px;overflow-y:auto;">\n${logHtml}\n</div></details>\n\n`
         : '';
       const foundHtml = foundResults.length > 0
-        ? `<details open style="margin-top:10px;"><summary>🔍 Found Links (${foundResults.length})</summary><div style="padding:8px;border:1px solid var(--vscode-widget-border);border-radius:4px;">${foundResults.map(r => `<div style="font-size:0.9em;margin-bottom:4px;"><span style="opacity:0.7;font-size:0.8em;width:80px;display:inline-block;">[${r.provider}]</span><a href="${r.url}">${r.url}</a></div>`).join('')}</div></details>`
+        ? `<details open style="margin-top:10px;"><summary>🔍 Found Links (${foundResults.length})</summary><div style="padding:8px;border:1px solid var(--vscode-widget-border);border-radius:4px;">${foundResults.map(r => `<div style="font-size:0.9em;margin-bottom:4px;"><span style="opacity:0.7;font-size:0.8em;width:80px;display:inline-block;">[${r.provider}]</span><a href="${r.url}">\n${r.url}\n</a></div>`).join('')}\n</div></details>\n\n`
         : '';
       const sourcesHtml = addedSources.length > 0
         ? `<details open style="margin-top:10px;"><summary>📚 <strong>Added to Context (${addedSources.length})</strong></summary><ul class="file-list-tree" style="list-style:none;padding-left:5px;">${addedSources.map(s => `<li>📑 <span style="font-weight:600;">${s.title}</span><br><span style="font-size:0.8em;opacity:0.7;">${s.url}</span></li>`).join('')}</ul></details>`

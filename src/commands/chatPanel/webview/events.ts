@@ -2,7 +2,7 @@ import { dom, vscode, state } from './dom.js';
 import { performSearch, navigateSearch, clearSearch } from './search.js';
 import { insertNewMessageEditor } from './messageRenderer.js';
 import { setGeneratingState, updateBadges, openImageEditor, renderPendingImages, renderWorkspaceMatrix, openRawCodeModal, setCalculatingTokens } from './ui.js';
-import { isScrolledToBottom, parseAiderHunks, createFilePatternMatcher } from "./utils.js";
+import { isScrolledToBottom, scrollMessagesToBottom, parseAiderHunks, createFilePatternMatcher } from "./utils.js";
 
 export function initEventHandlers() {
     console.log("[DEBUG:Events] Initializing handlers...");
@@ -259,29 +259,78 @@ window.addEventListener('paste', (e: ClipboardEvent) => {
     // Expose globally so messageRenderer can use it
     (window as any).wrapText = wrapText;
 
-    document.querySelectorAll('.toolbar-tool').forEach(btn => {
-        btn.addEventListener('click', (e) => {
-            const btnEl = btn as HTMLElement;
-            if (btnEl.id === 'jump-to-context-btn') {
-                const container = document.getElementById('chat-messages-container');
-                const dashboard = document.getElementById('fused-context-dashboard');
-                if (dashboard && container) {
-                    // Smoothly scroll the chat container to the top
-                    container.parentElement?.scrollTo({ top: 0, behavior: 'smooth' });
+    const insertXmlTagTemplate = (tagKey: string, target?: HTMLTextAreaElement) => {
+        const input = target || dom.messageInput;
+        if (!input || !tagKey) return;
 
-                    // Visual feedback
-                    dashboard.style.transition = "outline 0.3s ease";
-                    dashboard.style.outline = "2px solid var(--vscode-focusBorder)";
-                    setTimeout(() => dashboard.style.outline = "none", 800);
-                }
-                return;
+        const templates: Record<string, { before: string; placeholder: string; after: string }> = {
+            add_files: { before: '<add_files_to_context>\n', placeholder: 'path/to/file.ext', after: '\n</add_files_to_context>\n' },
+            remove_files: { before: '<remove_files_from_context>\n', placeholder: 'path/to/file.ext', after: '\n</remove_files_from_context>\n' },
+            mute_files: { before: '<mute_files>\n', placeholder: 'path/to/file.ext', after: '\n</mute_files>\n' },
+            unmute_files: { before: '<unmute_files>\n', placeholder: 'path/to/file.ext', after: '\n</unmute_files>\n' },
+            load_structure: { before: '<load_structure>\n', placeholder: 'path/to/file.ext', after: '\n</load_structure>\n' },
+            show_symbol: { before: '<show_symbol target="', placeholder: 'path/to/file.ext:SymbolName', after: '" />' },
+            grep: { before: '<grep pattern="', placeholder: 'search_pattern', after: '" />' },
+            read_full_file: { before: '<read_full_file path="', placeholder: 'path/to/file.ext', after: '" />' },
+            execute_code: { before: '<execute_code lang="bash">\n', placeholder: 'echo "hello"', after: '\n</execute_code>\n' },
+            file_write: { before: '<file path="', placeholder: 'path/to/file.ext', after: '" action="write">\n\n<' + '/file>\n' },
+            file_patch: {
+                before: '<file path="',
+                placeholder: 'path/to/file.ext',
+                after: '" action="patch">\n' + '<'.repeat(7) + ' SEARCH\n\n' + '='.repeat(7) + '\n\n' + '>'.repeat(7) + ' REPLACE\n<' + '/file>\n'
+            },
+            run_tests: { before: '<run_tests targets="', placeholder: 'tests/', after: '" />' },
+            sparql: { before: '<sparql>\n', placeholder: 'SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 20', after: '\n</sparql>\n' }
+        };
+
+        const tpl = templates[tagKey];
+        if (!tpl) return;
+
+        const start = input.selectionStart ?? input.value.length;
+        const end = input.selectionEnd ?? input.value.length;
+        const selected = input.value.substring(start, end);
+        const replacement = selected || tpl.placeholder;
+        const inserted = tpl.before + replacement + tpl.after;
+
+        input.value = input.value.substring(0, start) + inserted + input.value.substring(end);
+        input.focus();
+        const selStart = start + tpl.before.length;
+        const selEnd = selStart + replacement.length;
+        input.setSelectionRange(selStart, selEnd);
+        input.dispatchEvent(new Event('input'));
+    };
+
+    const tagInsertSelect = document.getElementById('toolbar-tag-insert-select') as HTMLSelectElement | null;
+    if (tagInsertSelect) {
+        tagInsertSelect.addEventListener('change', () => {
+            const val = tagInsertSelect.value;
+            if (val) {
+                insertXmlTagTemplate(val, dom.messageInput);
+                tagInsertSelect.value = '';
             }
-            const type = btnEl.dataset.wrapType;
-            if (type) wrapText(type);
+        });
+    }
+
+    document.querySelectorAll('.rich-input-toolbar .toolbar-tool[data-wrap-type]').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+            e.preventDefault();
+            const type = (btn as HTMLElement).dataset.wrapType;
+            if (type) {
+                wrapText(type, dom.messageInput);
+            }
         });
     });
 
-
+    const jumpToContextBtn = document.getElementById('jump-to-context-btn');
+    if (jumpToContextBtn) {
+        jumpToContextBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            const hud = document.getElementById('context-container');
+            if (hud) {
+                hud.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }
+        });
+    }
 
     // --- GLOBAL DRAG & DROP HANDLERS ---
     const chatContainer = document.querySelector('.chat-container') as HTMLElement;
@@ -428,6 +477,7 @@ window.addEventListener('paste', (e: ClipboardEvent) => {
             dom.moreActionsMenu.classList.remove('visible');
         });
     };
+
 
     if (dom.agentToolsButton) {
         dom.agentToolsButton.addEventListener('click', () => {
@@ -950,17 +1000,7 @@ window.addEventListener('paste', (e: ClipboardEvent) => {
         if (el) el.addEventListener('change', handler);
     };
 
-    // Mutually Exclusive Modes (Radios)
-    const handleModeRadioChange = (e: Event) => {
-        const selected = (e.target as HTMLInputElement).value;
-        const partial: any = { agentMode: selected === 'agent', dynamicMode: false };
-        vscode.postMessage({ command: 'updateDiscussionCapabilitiesPartial', partial });
-    };
 
-    ['modeAssistantRadio', 'modeAgentRadio'].forEach(id => {
-        const el = document.getElementById(id);
-        if (el) el.addEventListener('change', handleModeRadioChange);
-    });
 
     // Auxiliary Protocols (Checkboxes)
     const bindProtoCheck = (id: string, capabilityKey: string) => {
@@ -1116,12 +1156,7 @@ window.addEventListener('paste', (e: ClipboardEvent) => {
     if (dom.scrollToBottomBtn) {
         dom.scrollToBottomBtn.onclick = (e) => {
             e.stopPropagation();
-            if (dom.messagesDiv) {
-                dom.messagesDiv.scrollTo({
-                    top: dom.messagesDiv.scrollHeight,
-                    behavior: 'smooth'
-                });
-            }
+            scrollMessagesToBottom(dom.messagesDiv, true);
         };
     }
 
@@ -1172,6 +1207,62 @@ window.addEventListener('paste', (e: ClipboardEvent) => {
 
         dom.agentSettingsModal.classList.remove('visible');
     });
+
+    // Discussion Settings Tabs & Search
+    const dsTabBtns = document.querySelectorAll('.ds-tab-btn');
+    const dsTabContents = document.querySelectorAll('.ds-tab-content');
+    const dsSearchInput = document.getElementById('ds-search-input') as HTMLInputElement | null;
+    const dsSearchClear = document.getElementById('ds-search-clear') as HTMLElement | null;
+
+    const applyDsActiveTab = (tabId: string) => {
+        dsTabBtns.forEach(b => b.classList.toggle('active', (b as HTMLElement).dataset.dsTab === tabId));
+        dsTabContents.forEach(c => {
+            const el = c as HTMLElement;
+            el.style.display = el.id === tabId ? 'block' : 'none';
+        });
+        document.querySelectorAll('#ds-modal-body .modal-section').forEach(s => {
+            (s as HTMLElement).style.display = '';
+        });
+    };
+
+    dsTabBtns.forEach(btn => {
+        btn.addEventListener('click', () => {
+            const tabId = (btn as HTMLElement).dataset.dsTab || 'tab-ds-ai';
+            if (dsSearchInput && dsSearchInput.value.trim()) {
+                dsSearchInput.value = '';
+                if (dsSearchClear) dsSearchClear.style.display = 'none';
+            }
+            applyDsActiveTab(tabId);
+        });
+    });
+
+    const filterDsSettings = (query: string) => {
+        const q = query.trim().toLowerCase();
+        if (dsSearchClear) dsSearchClear.style.display = q ? 'inline-flex' : 'none';
+        if (!q) {
+            const activeBtn = document.querySelector('.ds-tab-btn.active') as HTMLElement | null;
+            applyDsActiveTab(activeBtn?.dataset.dsTab || 'tab-ds-ai');
+            return;
+        }
+        dsTabContents.forEach(c => {
+            (c as HTMLElement).style.display = 'block';
+        });
+        document.querySelectorAll('#ds-modal-body .modal-section').forEach(sec => {
+            const el = sec as HTMLElement;
+            const text = (el.textContent || '').toLowerCase();
+            el.style.display = text.includes(q) ? '' : 'none';
+        });
+    };
+
+    if (dsSearchInput) {
+        dsSearchInput.addEventListener('input', () => filterDsSettings(dsSearchInput.value));
+    }
+    if (dsSearchClear) {
+        dsSearchClear.addEventListener('click', () => {
+            if (dsSearchInput) dsSearchInput.value = '';
+            filterDsSettings('');
+        });
+    }
 
     if (dom.closeDiscussionToolsModal) dom.closeDiscussionToolsModal.addEventListener('click', () => {
         dom.discussionToolsModal.classList.remove('visible');
@@ -1311,6 +1402,8 @@ window.addEventListener('paste', (e: ClipboardEvent) => {
             const enableMaxTokensInput = document.getElementById('cap-enableMaxTokens') as HTMLInputElement;
             const isMaxTokensEnabled = enableMaxTokensInput ? enableMaxTokensInput.checked : false;
 
+            const selectedProfileId = (document.getElementById('modal-default-profile-select') as HTMLSelectElement)?.value || state.capabilities?.responseProfileId || 'balanced';
+
             const reasoningEffortInput = document.getElementById('cap-reasoningEffort') as HTMLSelectElement;
             const selectedReasoningEffort = reasoningEffortInput ? reasoningEffortInput.value : 'low';
 
@@ -1359,6 +1452,8 @@ window.addEventListener('paste', (e: ClipboardEvent) => {
                 clipboardInsertRole: dom.capClipboardRole?.value || 'user',
                 monitoredLogPaths: (document.getElementById('cap-monitoredLogPaths') as HTMLInputElement)?.value.split('\n').map(p => p.trim()).filter(p => p),
                 autoFix: dom.capAutoFix?.checked ?? true,
+                autoBranch: dom.capAutoBranch?.checked ?? false,
+                maxFixRetries: Math.max(1, parseInt((document.getElementById('cap-maxFixRetries') as HTMLInputElement)?.value || '5', 10) || 5),
                 addPedagogicalInstruction: dom.capAddPedagogicalInstruction?.checked ?? false,
                 forceFullCodePath: dom.capForceFullCodePath?.checked ?? false,
                 fileRename: dom.capFileRename?.checked ?? true,

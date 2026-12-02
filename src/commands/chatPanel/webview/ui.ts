@@ -2097,56 +2097,47 @@ export class BadgesPresenter {
         </div>`;
     }
 
-    public static renderOperationalModeBadge(activeModeClass: string, activeModeColor: string, activeModeLabel: string, activeModeTitle: string): string {
-        const customStyle = (activeModeClass !== 'inactive') ? `style="background-color: ${activeModeColor}; color: white; border-color: ${activeModeColor};"` : '';
-        return `
-        <div class="badge-wrapper">
-            <span class="mode-badge ${activeModeClass} clickable mode-dropdown-trigger" ${customStyle} title="${activeModeTitle} Click to switch modes.">
-                <span class="badge-label">${activeModeLabel}</span>
-                <span class="codicon codicon-chevron-down" style="font-size: 9px; opacity: 0.8; margin-left: 2px;"></span>
-            </span>
-            <div id="mode-dropdown-menu" class="custom-menu hidden"></div>
-        </div>`;
-    }
 
-    public static renderAgentProfileBadge(currentProfileName: string): string {
-        return `
-        <div class="badge-wrapper" style="position: relative;">
-            <span class="mode-badge active clickable genie-profile-trigger" style="background-color: var(--vscode-charts-orange); color: white;" title="Agent Mission Profile: ${currentProfileName}. Click to change protocol.">
-                <span class="codicon codicon-target"></span> <span class="badge-label">${currentProfileName}</span>
-            </span>
-            <div class="custom-menu" id="genie-profile-menu"></div>
-        </div>`;
-    }
 
-    public static renderAgentSecurityBadge(level: 'strict' | 'guarded' | 'relaxed', mutationCount: number = 0): string {
+    public static renderAgentSecurityBadge(
+        level: 'strict' | 'guarded' | 'relaxed',
+        mutationCount: number = 0,
+        allowAll: boolean = false,
+        authorizedCount: number = 0
+    ): string {
         const meta: Record<string, { label: string; color: string; title: string }> = {
             strict: {
                 label: 'Strict Guard',
                 color: 'var(--vscode-charts-purple, #9b59b6)',
-                title: 'Agent Security: STRICT (Confirms all shell commands, deletes, moves, overwrites, and >35% shrinks)'
+                title: 'Agent Security: STRICT'
             },
             guarded: {
                 label: 'Guarded',
                 color: 'var(--vscode-charts-green, #2ea043)',
-                title: 'Agent Security: GUARDED (Blocks catastrophic commands & protected files; snapshots writes; confirms risky deletes/shrinks)'
+                title: 'Agent Security: GUARDED'
             },
             relaxed: {
                 label: 'Relaxed',
                 color: 'var(--vscode-charts-orange, #d67a0d)',
-                title: 'Agent Security: RELAXED (Enforces catastrophic hard-blocks, protected paths & snapshots; allows normal edits/runs)'
+                title: 'Agent Security: RELAXED'
             }
         };
         const cur = meta[level] || meta.guarded;
-        const mutSuffix = mutationCount > 0 ? ` · ${mutationCount}` : '';
+        const badgeColor = allowAll ? 'var(--vscode-charts-red, #e51400)' : cur.color;
+        const label = allowAll
+            ? '☠️ FULL ACCESS'
+            : `${cur.label}${authorizedCount > 0 ? ` (+${authorizedCount})` : ''}${mutationCount > 0 ? ` · ${mutationCount}` : ''}`;
+        const title = allowAll
+            ? 'DANGER ZONE: Allow All is ON — LLM has full control of the machine without asking!'
+            : `${cur.title}. Click to configure guard families & authorizations.`;
         return `
         <div class="badge-wrapper" style="position: relative;">
-            <span id="hud-agent-security-badge" class="mode-badge active clickable" style="background-color: ${cur.color}; color: white; border-color: ${cur.color};" title="${cur.title}. Click to configure or rollback.">
-                <span class="codicon codicon-shield"></span>
-                <span class="badge-label">${cur.label}${mutSuffix}</span>
+            <span id="hud-agent-security-badge" class="mode-badge active clickable" style="background-color: ${badgeColor}; color: white; border-color: ${badgeColor};" title="${title}">
+                <span class="codicon ${allowAll ? 'codicon-warning' : 'codicon-shield'}"></span>
+                <span class="badge-label">${label}</span>
                 <span class="codicon codicon-chevron-down" style="font-size: 9px; opacity: 0.85; margin-left: 2px;"></span>
             </span>
-            <div id="agent-security-menu" class="custom-menu hidden" style="min-width: 255px;"></div>
+            <div id="agent-security-menu" class="custom-menu hidden" style="min-width: 300px; max-height: 480px; overflow-y: auto;"></div>
         </div>`;
     }
 
@@ -2380,29 +2371,32 @@ export class BadgesBinder {
         if (!badge || !menu) return;
 
         const isAgent = caps.agentMode === true;
-        const allOptionsList = [
-            { label: '🧠 Thinking Mode', icon: 'codicon-circuit-board', key: 'thinkingMode', assistantOnly: false },
+        const toolsList = [
             { label: '📚 Librarian Mode', icon: 'codicon-library', key: 'librarianMode', assistantOnly: true },
             { label: '⚡ Auto Mode', icon: 'codicon-zap', key: 'autoExecuteTools', assistantOnly: true },
             { label: '📊 SPARQL Engine', icon: 'codicon-graph', key: 'sparqlEnabled', assistantOnly: false },
             { label: '🔍 GREP Indexer', icon: 'codicon-search', key: 'grepEnabled', assistantOnly: false },
+            { label: '👁️ Peek Files', icon: 'codicon-eye', key: 'peekEnabled', assistantOnly: false },
             { label: '🌍 Web Research', icon: 'codicon-globe', key: 'webSearch', assistantOnly: false },
-            { label: '🧬 Project DNA', icon: 'codicon-chip', key: 'projectMemoryEnabled', assistantOnly: false },
-            { label: '💡 Skills Library', icon: 'codicon-lightbulb', key: 'autoSkillMode', assistantOnly: false },
+            { label: '🧬 Memory Tiers', icon: 'codicon-chip', key: 'projectMemoryEnabled', assistantOnly: false },
+            { label: '💡 Skills Library', icon: 'codicon-lightbulb', key: 'autoSkillMode', assistantOnly: false }
+        ].filter(o => !isAgent || !o.assistantOnly);
+
+        const protocolsList = [
             { label: '🐞 Debug Protocol', icon: 'codicon-bug', key: 'debugMode', assistantOnly: false },
             { label: '🛡️ Verifier Protocol', icon: 'codicon-shield', key: 'verifierMode', assistantOnly: false },
             { label: '🧪 Test Protocol', icon: 'codicon-beaker', key: 'testMode', assistantOnly: false },
             { label: '📖 Docs Protocol', icon: 'codicon-book', key: 'documentationMode', assistantOnly: false },
             { label: '🐙 Git Integration', icon: 'codicon-git-branch', key: 'gitAutoWorkflow', assistantOnly: false },
             { label: '🐂 Multi-Agent (Herd)', icon: 'codicon-organization', key: 'herdMode', assistantOnly: true }
-        ];
-        const optionsList = isAgent ? allOptionsList.filter(o => !o.assistantOnly) : allOptionsList;
+        ].filter(o => !isAgent || !o.assistantOnly);
 
-        menu.innerHTML = optionsList.map(opt => {
+        const renderOptRow = (opt: { label: string; icon: string; key: string }) => {
             const checked = opt.key === 'librarianMode' ? caps.fastMode === false :
                             opt.key === 'autoExecuteTools' ? caps.autoExecuteTools === true :
                             opt.key === 'sparqlEnabled' ? caps.sparqlEnabled !== false :
                             opt.key === 'grepEnabled' ? caps.grepEnabled !== false :
+                            opt.key === 'peekEnabled' ? caps.peekEnabled === true :
                             opt.key === 'projectMemoryEnabled' ? caps.projectMemoryEnabled !== false :
                             !!(caps as any)[opt.key];
 
@@ -2417,7 +2411,15 @@ export class BadgesBinder {
                     <span class="slider" style="border-radius: 16px;"></span>
                 </label>
             </div>`;
-        }).join('');
+        };
+
+        menu.innerHTML = `
+            <div style="font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.5px; opacity: 0.6; padding: 2px 6px;">🛠️ Tools</div>
+            ${toolsList.map(renderOptRow).join('')}
+            <div style="height: 1px; background: var(--vscode-menu-separatorBackground); margin: 4px 0;"></div>
+            <div style="font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.5px; opacity: 0.6; padding: 2px 6px;">🛡️ Protocols</div>
+            ${protocolsList.map(renderOptRow).join('')}
+        `;
 
         // Clicking the whole row toggles the checkbox
         menu.querySelectorAll('.hud-opt-row').forEach((row: any) => {
@@ -2480,6 +2482,10 @@ export class BadgesBinder {
                 const partialUpdate: any = { [key]: isChecked };
                 if (state.capabilities) {
                     (state.capabilities as any)[key] = isChecked;
+                    if (key === 'verifierMode' && isChecked) {
+                        state.capabilities.allowCodeExecution = true;
+                        partialUpdate.allowCodeExecution = true;
+                    }
                     if (key === 'allowCodeExecution' && !isChecked) {
                         state.capabilities.autoExecuteCode = false;
                         partialUpdate.autoExecuteCode = false;
@@ -2497,7 +2503,7 @@ export class BadgesBinder {
                     command: 'updateDiscussionCapabilitiesPartial',
                     partial: partialUpdate
                 });
-                if (key === 'allowCodeExecution') {
+                if (key === 'allowCodeExecution' || key === 'verifierMode') {
                     updateBadges();
                 }
             };
@@ -2523,81 +2529,28 @@ export class BadgesBinder {
         };
     }
 
-    public static bindOperationalModeMenu(wrapper: HTMLElement, isAssistant: boolean, isDynamic: boolean, isAgent: boolean) {
-        const badge = wrapper.querySelector('.mode-dropdown-trigger') as HTMLElement;
-        const menu = wrapper.querySelector('#mode-dropdown-menu') as HTMLElement;
-        if (!badge || !menu) return;
 
-        menu.innerHTML = `
-            <div class="custom-menu-item mode-opt" data-mode="assistant"><span class="codicon ${!isAgent ? 'codicon-check' : 'codicon-account'}"></span> 👤 Assistant (3-Stage Workflow)</div>
-            <div class="custom-menu-item mode-opt" data-mode="agent"><span class="codicon ${isAgent ? 'codicon-check' : 'codicon-robot'}"></span> 🤖 Agent (Autonomous)</div>
-        `;
-
-        menu.querySelectorAll('.mode-opt').forEach((item: any) => {
-            item.onclick = (e: MouseEvent) => {
-                e.preventDefault();
-                e.stopPropagation();
-                const mode = item.dataset.mode;
-                const partialUpdate = { agentMode: mode === 'agent', dynamicMode: false };
-
-                vscode.postMessage({ 
-                    command: 'updateDiscussionCapabilitiesPartial', 
-                    partial: partialUpdate 
-                });
-                menu.classList.remove('visible');
-            };
-        });
-
-        badge.onclick = (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            const isOpening = !menu.classList.contains('visible');
-            document.querySelectorAll('.custom-menu').forEach(m => m.classList.remove('visible'));
-            if (isOpening) {
-                adjustMenuPosition(badge, menu);
-                menu.classList.add('visible');
-            }
-        };
-    }
-
-    public static bindAgentProfileMenu(wrapper: HTMLElement, profiles: any[], currentId: string) {
-        const badge = wrapper.querySelector('.genie-profile-trigger') as HTMLElement;
-        const menu = wrapper.querySelector('#genie-profile-menu') as HTMLElement;
-        if (!badge || !menu) return;
-
-        menu.innerHTML = profiles.map(p => {
-            const isSel = p.id === currentId;
-            const icon = isSel ? 'codicon-check' : 'codicon-symbol-property';
-            const extraStyle = isSel ? 'style="font-weight: bold; color: var(--vscode-textLink-foreground);"' : '';
-            return `<div class="custom-menu-item profile-opt" data-id="${p.id}" ${extraStyle}><span class="codicon ${icon}"></span> ${p.name}</div>`;
-        }).join('');
-
-        menu.querySelectorAll('.profile-opt').forEach((item: any) => {
-            item.onclick = (e: MouseEvent) => {
-                e.stopPropagation();
-                vscode.postMessage({ 
-                    command: 'updateDiscussionCapabilitiesPartial', 
-                    partial: { activeAgentProfileId: item.dataset.id } 
-                });
-                menu.classList.remove('visible');
-            };
-        });
-
-        badge.onclick = (e) => {
-            e.stopPropagation();
-            const isOpening = !menu.classList.contains('visible');
-            document.querySelectorAll('.custom-menu').forEach(m => m.classList.remove('visible'));
-            if (isOpening) {
-                adjustMenuPosition(badge, menu);
-                menu.classList.add('visible');
-            }
-        };
-    }
 
     public static bindAgentSecurityMenu(wrapper: HTMLElement, currentLevel: 'strict' | 'guarded' | 'relaxed', mutationCount: number) {
         const badge = wrapper.querySelector('#hud-agent-security-badge') as HTMLElement;
         const menu = wrapper.querySelector('#agent-security-menu') as HTMLElement;
         if (!badge || !menu) return;
+
+        const caps: any = state.capabilities || {};
+        const allowAll = caps.agentAllowAll === true;
+        const unauthorizedAction: 'ask' | 'refuse' = caps.agentUnauthorizedAction === 'refuse' ? 'refuse' : 'ask';
+        const authorizedFamilies: string[] = Array.isArray(caps.agentAuthorizedFamilies) ? caps.agentAuthorizedFamilies : [];
+
+        const families: Array<{ id: string; label: string; desc: string }> = [
+            { id: 'workspace_escape', label: 'Workspace Escape', desc: 'Paths outside workspace (.., ~, $HOME)' },
+            { id: 'network_access', label: 'Network & Web', desc: 'External HTTP/socket, curl, wget, installs' },
+            { id: 'destructive_fs', label: 'Destructive FS', desc: 'rm, del, rmdir, shutil.rmtree, unlink' },
+            { id: 'git_destructive', label: 'Git Destructive', desc: 'push -f, reset --hard, clean -fd, .git/' },
+            { id: 'process_spawn', label: 'Process Spawn', desc: 'Subprocesses from scripts (subprocess, exec)' },
+            { id: 'secrets_env', label: 'Secrets & Env', desc: 'Reading .env, SSH/AWS keys, os.environ' },
+            { id: 'dynamic_obfuscated', label: 'Dynamic / Obfuscated', desc: 'Base64 decode+exec, iex, new Function()' },
+            { id: 'system_admin', label: 'System & Internal', desc: 'Disk format, fork bombs, .lollms state' }
+        ];
 
         const levels: Array<{ id: 'strict' | 'guarded' | 'relaxed'; label: string; desc: string }> = [
             { id: 'strict', label: '🛡️ Strict Guard', desc: 'Confirm commands, deletes, moves & overwrites' },
@@ -2606,16 +2559,49 @@ export class BadgesBinder {
         ];
 
         menu.innerHTML = `
-            <div style="padding: 5px 12px; font-size: 9.5px; font-weight: 800; text-transform: uppercase; opacity: 0.65; border-bottom: 1px solid var(--vscode-menu-separatorBackground);">
-                Agent Security Shield
+            <div style="padding: 6px 12px; font-size: 9.5px; font-weight: 800; text-transform: uppercase; opacity: 0.7; border-bottom: 1px solid var(--vscode-menu-separatorBackground);">
+                Execution &amp; Security Guards
             </div>
+            <div class="custom-menu-item sec-allow-all-row" style="justify-content: space-between; gap: 10px; background: ${allowAll ? 'rgba(229, 20, 0, 0.2)' : 'transparent'}; border-bottom: 1px solid var(--vscode-menu-separatorBackground);">
+                <div style="display:flex; flex-direction:column; gap:1px;">
+                    <span style="font-weight: 800; color: ${allowAll ? 'var(--vscode-charts-red, #e51400)' : 'inherit'};">☠️ Allow All (Danger Zone)</span>
+                    <span style="font-size: 9.5px; opacity: 0.75;">Full machine control without asking</span>
+                </div>
+                <label class="switch" style="width:28px; height:16px; margin:0; flex-shrink:0;">
+                    <input type="checkbox" id="sec-allow-all-toggle" ${allowAll ? 'checked' : ''}>
+                    <span class="slider" style="border-radius:16px;"></span>
+                </label>
+            </div>
+            <div class="custom-menu-item sec-unauth-policy-row" style="justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--vscode-menu-separatorBackground);">
+                <div style="display:flex; flex-direction:column; gap:1px;">
+                    <span style="font-weight: 700;">Non-Authorized Families</span>
+                    <span style="font-size: 9.5px; opacity: 0.75;">${unauthorizedAction === 'refuse' ? 'Refuse automatically' : 'Ask user for confirmation'}</span>
+                </div>
+                <button type="button" id="sec-unauth-policy-btn" class="code-action-btn secondary-btn" style="height:22px; font-size:10px; padding:0 8px;">
+                    ${unauthorizedAction === 'refuse' ? '🚫 Refuse Auto' : '❓ Ask User'}
+                </button>
+            </div>
+            <div style="padding: 5px 12px 2px 12px; font-size: 9.5px; font-weight: 800; text-transform: uppercase; opacity: 0.65;">
+                Authorized Families (No Prompt)
+            </div>
+            ${families.map(f => {
+                const checked = allowAll || authorizedFamilies.includes(f.id);
+                return `
+                <div class="custom-menu-item sec-family-row" data-family="${f.id}" style="justify-content: space-between; gap: 8px; padding: 4px 12px; ${allowAll ? 'opacity:0.65;' : ''}">
+                    <div style="display:flex; flex-direction:column; min-width:0;">
+                        <span style="font-size: 11px; font-weight: 600;">${f.label}</span>
+                        <span style="font-size: 9px; opacity: 0.65; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${f.desc}</span>
+                    </div>
+                    <input type="checkbox" class="sec-family-check" data-family="${f.id}" ${checked ? 'checked' : ''} ${allowAll ? 'disabled' : ''} style="margin:0; cursor:pointer;">
+                </div>`;
+            }).join('')}
+            <div style="height: 1px; background: var(--vscode-menu-separatorBackground); margin: 4px 0;"></div>
             ${levels.map(l => `
                 <div class="custom-menu-item sec-level-opt" data-level="${l.id}" style="flex-direction: column; align-items: flex-start; gap: 2px; ${l.id === currentLevel ? 'font-weight:bold; background: var(--vscode-list-activeSelectionBackground);' : ''}">
                     <div style="display:flex; align-items:center; gap:6px; width:100%;">
                         <span class="codicon ${l.id === currentLevel ? 'codicon-check' : 'codicon-circle-outline'}"></span>
                         <span>${l.label}</span>
                     </div>
-                    <div style="font-size: 9.5px; opacity: 0.7; padding-left: 22px;">${l.desc}</div>
                 </div>
             `).join('')}
             <div style="height: 1px; background: var(--vscode-menu-separatorBackground); margin: 4px 0;"></div>
@@ -2636,6 +2622,68 @@ export class BadgesBinder {
                 <span>View Security Audit Log</span>
             </div>
         `;
+
+        menu.onclick = (e) => e.stopPropagation();
+
+        const allowAllCb = menu.querySelector('#sec-allow-all-toggle') as HTMLInputElement | null;
+        if (allowAllCb) {
+            allowAllCb.onchange = (e) => {
+                e.stopPropagation();
+                const nextAllowAll = allowAllCb.checked;
+                if (state.capabilities) state.capabilities.agentAllowAll = nextAllowAll;
+                vscode.postMessage({
+                    command: 'updateDiscussionCapabilitiesPartial',
+                    partial: { agentAllowAll: nextAllowAll }
+                });
+                updateBadges();
+            };
+        }
+
+        const unauthBtn = menu.querySelector('#sec-unauth-policy-btn') as HTMLElement | null;
+        if (unauthBtn) {
+            unauthBtn.onclick = (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                const nextPolicy = unauthorizedAction === 'refuse' ? 'ask' : 'refuse';
+                if (state.capabilities) state.capabilities.agentUnauthorizedAction = nextPolicy;
+                vscode.postMessage({
+                    command: 'updateDiscussionCapabilitiesPartial',
+                    partial: { agentUnauthorizedAction: nextPolicy }
+                });
+                updateBadges();
+            };
+        }
+
+        menu.querySelectorAll('.sec-family-row').forEach((row: any) => {
+            row.onclick = (e: MouseEvent) => {
+                if ((e.target as HTMLElement).tagName === 'INPUT') return;
+                e.preventDefault();
+                e.stopPropagation();
+                const cb = row.querySelector('.sec-family-check') as HTMLInputElement | null;
+                if (cb && !cb.disabled) {
+                    cb.checked = !cb.checked;
+                    cb.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+            };
+        });
+
+        menu.querySelectorAll('.sec-family-check').forEach((cb: any) => {
+            cb.onchange = (e: Event) => {
+                e.stopPropagation();
+                const fam = cb.dataset.family;
+                if (!fam) return;
+                const current = new Set<string>(Array.isArray(state.capabilities?.agentAuthorizedFamilies) ? state.capabilities!.agentAuthorizedFamilies! : []);
+                if (cb.checked) current.add(fam);
+                else current.delete(fam);
+                const nextList = Array.from(current);
+                if (state.capabilities) state.capabilities.agentAuthorizedFamilies = nextList;
+                vscode.postMessage({
+                    command: 'updateDiscussionCapabilitiesPartial',
+                    partial: { agentAuthorizedFamilies: nextList }
+                });
+                updateBadges();
+            };
+        });
 
         menu.querySelectorAll('.sec-level-opt').forEach((item: any) => {
             item.onclick = (e: MouseEvent) => {
@@ -2815,8 +2863,8 @@ export function updateBadges() {
 
     container.innerHTML = '';
 
-    const isAgentActive = caps.agentMode === true;
-    document.body.classList.toggle('agent-mode-active', isAgentActive);
+    document.body.classList.remove('agent-mode-active');
+    document.body.classList.toggle('agent-danger-zone', caps.agentAllowAll === true);
 
     // EMBEDDED AGENT MODE: the HUD is NEVER hidden in any mode.
     // Agent mode is a behavioral capability flag only — the fused context dashboard,
@@ -2875,30 +2923,10 @@ export function updateBadges() {
 
 
 
-    // --- OPERATIONAL MODE BADGE (Assistant / Agent) INSIDE PRIMARY INFRA GROUP ---
-    const isAgent = caps.agentMode === true;
-    const isAssistant = !isAgent;
+    const isAgent = false;
 
-    let activeModeLabel = '👤 Assistant';
-    let activeModeColor = 'var(--vscode-charts-blue)';
-    let activeModeTitle = 'Assistant Mode: Autonomous Discovery -> Plan & Acknowledgment -> Verified Implementation.';
-    let activeModeClass = 'active';
-
-    if (isAgent) {
-        activeModeLabel = '🤖 Agent';
-        activeModeColor = 'var(--vscode-charts-red)';
-        activeModeTitle = 'Agent Mode: Autonomous execution ReAct loop.';
-        activeModeClass = 'active agent';
-    }
-
-    const modeDiv = document.createElement('div');
-    modeDiv.innerHTML = BadgesPresenter.renderOperationalModeBadge(activeModeClass, activeModeColor, activeModeLabel, activeModeTitle);
-    const operationalModeWrapper = modeDiv.firstElementChild as HTMLElement;
-    BadgesBinder.bindOperationalModeMenu(operationalModeWrapper, isAssistant, false, isAgent);
-    infraGroup.appendChild(operationalModeWrapper);
-
-    // --- ⚡ COMPOSABLE AUTOMATION & CODE ISSUING (Assistant Mode ONLY) ---
-    if (!isAgent) {
+    // --- ⚡ COMPOSABLE AUTOMATION & CODE ISSUING ---
+    {
         const allowCodeExecution = caps.allowCodeExecution === true;
         const callLibrarian = caps.useLibrarian === true;
         const autoApply = caps.autoApply === true;
@@ -3161,24 +3189,13 @@ export function updateBadges() {
         infraGroup.appendChild(autoWrapper);
     }
 
-    // --- AGENT SPECIFIC PROFILE & SECURITY SHIELD BADGES ---
-    if (isAgent) {
-        if (state.agentProfiles && state.agentProfiles.length > 0) {
-            const currentProfileId = caps.activeAgentProfileId || 'software_architect';
-            const currentProfile = state.agentProfiles.find(p => p.id === currentProfileId) || state.agentProfiles[0];
-            if (currentProfile) {
-                const pDiv = document.createElement('div');
-                pDiv.innerHTML = BadgesPresenter.renderAgentProfileBadge(currentProfile.name);
-                const profileWrapper = pDiv.firstElementChild as HTMLElement;
-                BadgesBinder.bindAgentProfileMenu(profileWrapper, state.agentProfiles, currentProfileId);
-                container.appendChild(profileWrapper);
-            }
-        }
-
+    if (caps.allowCodeExecution === true || caps.agentAllowAll === true) {
         const secLevel: 'strict' | 'guarded' | 'relaxed' = caps.agentSecurityLevel || 'guarded';
         const mutationCount: number = Number(caps.agentMutationCount ?? (state as any).agentMutationCount ?? 0) || 0;
+        const allowAll = caps.agentAllowAll === true;
+        const authCount = Array.isArray(caps.agentAuthorizedFamilies) ? caps.agentAuthorizedFamilies.length : 0;
         const secDiv = document.createElement('div');
-        secDiv.innerHTML = BadgesPresenter.renderAgentSecurityBadge(secLevel, mutationCount);
+        secDiv.innerHTML = BadgesPresenter.renderAgentSecurityBadge(secLevel, mutationCount, allowAll, authCount);
         const secWrapper = secDiv.firstElementChild as HTMLElement;
         BadgesBinder.bindAgentSecurityMenu(secWrapper, secLevel, mutationCount);
         container.appendChild(secWrapper);
@@ -3187,12 +3204,12 @@ export function updateBadges() {
     // --- Auxiliary HUD Options Dropdown Hub (⚙️ 📊 🔍) ---
 
     const activeIcons: string[] = [];
-    if (caps.thinkingMode) activeIcons.push('🧠');
     if (!isAgent && caps.fastMode === false) activeIcons.push('📚');
     if (!isAgent && caps.allowCodeExecution === true) activeIcons.push('💻');
     if (!isAgent && (caps.autoExecuteTools === true || (caps as any).autoMode === true)) activeIcons.push('⚡');
     if (caps.sparqlEnabled !== false) activeIcons.push('📊');
     if (caps.grepEnabled !== false) activeIcons.push('🔍');
+    if (caps.peekEnabled === true) activeIcons.push('👁️');
     if (caps.webSearch === true) activeIcons.push('🌍');
     if (caps.projectMemoryEnabled !== false) activeIcons.push('🧬');
     if (caps.autoSkillMode === true) activeIcons.push('💡');
@@ -3233,12 +3250,12 @@ export function updateBadges() {
     if (autoToolsCapCheck) autoToolsCapCheck.checked = caps.autoExecuteTools === true;
 }
 
-export function syncAgentModeUI(isActive: boolean): void {
+export function syncAgentModeUI(_isActive: boolean): void {
     if (document.body) {
-        document.body.classList.toggle('agent-mode-active', isActive === true);
+        document.body.classList.remove('agent-mode-active');
     }
     if (state.capabilities) {
-        state.capabilities.agentMode = isActive === true;
+        state.capabilities.agentMode = false;
     }
     updateBadges();
     if (state.lastContextData) {
@@ -7373,19 +7390,20 @@ export function renderStructureSymbolsList() {
     listEl.innerHTML = filtered.map(sym => {
         const isActive = structureEditorState.activeSymbols.has(sym.name);
         const isSelected = structureEditorState.selectedSymbols.has(sym.name);
-        const escapedName = sanitizer.sanitize(sym.name);
+        const encodedName = encodeURIComponent(sym.name);
+        const displayName = sym.name ? sanitizer.sanitize(sym.name) : '<span style="opacity:0.6; font-style:italic;">(anonymous)</span>';
         const detailHtml = sym.detail ? `<span style="opacity:0.6; font-size:10px; margin-left:6px;">${sanitizer.sanitize(sym.detail)}</span>` : '';
 
         return `
-        <div class="structure-symbol-row" data-symbol="${escapedName}" style="display:flex; align-items:center; gap:8px; padding:6px 10px; border-radius:4px; border:1px solid var(--vscode-widget-border); background:${isActive ? 'rgba(46, 204, 113, 0.08)' : 'var(--vscode-editor-inactiveSelectionBackground)'}; border-left:3px solid ${isActive ? 'var(--vscode-charts-green)' : 'var(--vscode-widget-border)'};">
-            <input type="checkbox" class="structure-select-check" data-symbol="${escapedName}" ${isSelected ? 'checked' : ''} style="margin:0; cursor:pointer;">
+        <div class="structure-symbol-row" data-symbol="${encodedName}" style="display:flex; align-items:center; gap:8px; padding:6px 10px; border-radius:4px; border:1px solid var(--vscode-widget-border); background:${isActive ? 'rgba(46, 204, 113, 0.08)' : 'var(--vscode-editor-inactiveSelectionBackground)'}; border-left:3px solid ${isActive ? 'var(--vscode-charts-green)' : 'var(--vscode-widget-border)'};">
+            <input type="checkbox" class="structure-select-check" data-symbol="${encodedName}" ${isSelected ? 'checked' : ''} style="margin:0; cursor:pointer;">
             <span class="codicon ${kindIcon(sym.kind)}" style="color:${isActive ? 'var(--vscode-charts-green)' : 'var(--vscode-charts-blue)'}; flex-shrink:0;"></span>
             <div style="flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
-                <span style="font-weight:600; font-size:11.5px; ${!isActive ? 'opacity:0.75;' : ''}">${escapedName}</span>${detailHtml}
+                <span style="font-weight:600; font-size:11.5px; ${!isActive ? 'opacity:0.75;' : ''}">${displayName}</span>${detailHtml}
             </div>
             <span style="font-size:10px; opacity:0.6; font-family:var(--vscode-editor-font-family);">L${sym.startLine}-${sym.endLine}</span>
             <span class="file-token-badge ${isActive ? 'weight-light' : 'weight-muted'}" style="font-size:9.5px;">~${sym.tokens} tok</span>
-            <button type="button" class="code-action-btn ${isActive ? 'secondary-btn' : 'apply-btn'} structure-toggle-sym-btn" data-symbol="${escapedName}" style="height:22px; font-size:10px; padding:0 8px; min-width:74px; justify-content:center;">
+            <button type="button" class="code-action-btn ${isActive ? 'secondary-btn' : 'apply-btn'} structure-toggle-sym-btn" data-symbol="${encodedName}" style="height:22px; font-size:10px; padding:0 8px; min-width:74px; justify-content:center;">
                 <i class="codicon ${isActive ? 'codicon-eye-closed' : 'codicon-eye'}"></i> ${isActive ? 'Mute' : 'Unmute'}
             </button>
         </div>`;
@@ -7393,8 +7411,9 @@ export function renderStructureSymbolsList() {
 
     listEl.querySelectorAll('.structure-select-check').forEach((cb: any) => {
         cb.onchange = () => {
-            const sym = cb.dataset.symbol;
-            if (!sym) return;
+            const rawSym = cb.dataset.symbol;
+            if (rawSym === undefined) return;
+            const sym = decodeURIComponent(rawSym);
             if (cb.checked) structureEditorState.selectedSymbols.add(sym);
             else structureEditorState.selectedSymbols.delete(sym);
             renderStructureSymbolsList();
@@ -7404,8 +7423,9 @@ export function renderStructureSymbolsList() {
     listEl.querySelectorAll('.structure-toggle-sym-btn').forEach((btn: any) => {
         btn.onclick = (e: MouseEvent) => {
             e.stopPropagation();
-            const sym = btn.dataset.symbol;
-            if (!sym) return;
+            const rawSym = btn.dataset.symbol;
+            if (rawSym === undefined) return;
+            const sym = decodeURIComponent(rawSym);
             if (structureEditorState.activeSymbols.has(sym)) structureEditorState.activeSymbols.delete(sym);
             else structureEditorState.activeSymbols.add(sym);
             renderStructureSymbolsList();

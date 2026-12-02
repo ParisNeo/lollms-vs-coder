@@ -8,6 +8,42 @@ import { Logger } from '../logger';
 
 export type AgentSecurityLevel = 'strict' | 'guarded' | 'relaxed';
 
+export type SecurityGuardFamily =
+    | 'workspace_escape'
+    | 'network_access'
+    | 'destructive_fs'
+    | 'git_destructive'
+    | 'process_spawn'
+    | 'secrets_env'
+    | 'dynamic_obfuscated'
+    | 'system_admin';
+
+export interface SecurityGuardFamilyInfo {
+    id: SecurityGuardFamily;
+    label: string;
+    description: string;
+}
+
+export const SECURITY_GUARD_FAMILIES: SecurityGuardFamilyInfo[] = [
+    { id: 'workspace_escape', label: 'Workspace Escape', description: 'Paths outside workspace (.., ~, $HOME, external drives)' },
+    { id: 'network_access', label: 'Network & Web', description: 'External HTTP/socket calls, curl, wget, remote installs' },
+    { id: 'destructive_fs', label: 'Destructive FS', description: 'rm, del, rmdir, shutil.rmtree, fs.rmSync, unlink' },
+    { id: 'git_destructive', label: 'Git Destructive', description: 'git push -f, reset --hard, clean -fd, .git/ edits' },
+    { id: 'process_spawn', label: 'Process Spawn', description: 'Subprocesses/shells from scripts (subprocess, os.system, exec)' },
+    { id: 'secrets_env', label: 'Secrets & Env', description: 'Reading .env, SSH/AWS keys, os.environ, process.env' },
+    { id: 'dynamic_obfuscated', label: 'Dynamic / Obfuscated', description: 'Base64 decode+exec, Invoke-Expression, new Function()' },
+    { id: 'system_admin', label: 'System & Internal', description: 'Disk format, fork bombs, encoded PS, .lollms state' }
+];
+
+export interface ExecutionGuardOptions {
+    workspaceRoots?: string[];
+    level?: AgentSecurityLevel;
+    scriptPath?: string;
+    authorizedFamilies?: SecurityGuardFamily[];
+    allowAll?: boolean;
+    unauthorizedAction?: 'ask' | 'refuse';
+}
+
 export interface AgentMutationRecord {
     id: string;
     timestamp: number;
@@ -34,6 +70,7 @@ export interface CommandAnalysisResult {
     decision: 'allow' | 'confirm' | 'block';
     reason: string;
     severity: 'low' | 'high' | 'critical';
+    family?: SecurityGuardFamily;
 }
 
 export interface ContentValidationResult {
@@ -42,50 +79,50 @@ export interface ContentValidationResult {
     reason?: string;
 }
 
-const CATASTROPHIC_COMMAND_PATTERNS: Array<{ regex: RegExp; reason: string }> = [
-    { regex: /\brm\s+-[a-zA-Z]*[rR][a-zA-Z]*[fF][a-zA-Z]*\s+(?:\/|~|\*|\.\.?\/?(?:\s|$)|[A-Za-z]:\\)/, reason: 'Catastrophic recursive force deletion targeting root, home, parent, or wildcard.' },
-    { regex: /\brm\s+-[a-zA-Z]*[fF][a-zA-Z]*[rR][a-zA-Z]*\s+(?:\/|~|\*|\.\.?\/?(?:\s|$)|[A-Za-z]:\\)/, reason: 'Catastrophic recursive force deletion targeting root, home, parent, or wildcard.' },
-    { regex: /\b(?:rd|rmdir)\s+\/s\s+\/q\s+(?:[A-Za-z]:\\|\\|\.\.?|\*|\.)(?:\s|$)/i, reason: 'Catastrophic Windows recursive directory wipe.' },
-    { regex: /\bdel\s+(?:\/[fFsSqQ]\s+)+(?:\*|\.\*|[A-Za-z]:\\|\\)/i, reason: 'Catastrophic Windows wildcard file wipe.' },
-    { regex: /\bRemove-Item\b[^\n]*(?:-Recurse|-r)[^\n]*(?:\bC:\\|\b\/|\*|\.\.?\\|\s\.\s)/i, reason: 'Catastrophic PowerShell recursive deletion.' },
-    { regex: /\b(?:mkfs|fdisk|diskpart|format\s+[A-Za-z]:|dd\s+if=.*of=\/dev\/)/i, reason: 'Disk formatting or raw block-device overwrite command.' },
-    { regex: /\bgit\s+push\b[^\n]*(?:--force|-f\b)/i, reason: 'Force-pushing to remote Git repository is forbidden.' },
-    { regex: /\bgit\s+reset\s+--hard\b/i, reason: 'Hard Git reset destroys uncommitted work and history.' },
-    { regex: /\bgit\s+clean\s+-[a-zA-Z]*[fF][a-zA-Z]*[dD]/i, reason: 'git clean -fd permanently deletes untracked project files.' },
-    { regex: /\bgit\s+clean\s+-[a-zA-Z]*[dD][a-zA-Z]*[fF]/i, reason: 'git clean -df permanently deletes untracked project files.' },
-    { regex: /(?:^|\s|\/|\\)\.git(?:\/|\\|\s|$)/i, reason: 'Direct shell manipulation or deletion of .git metadata is forbidden.' },
-    { regex: /(?:curl|wget)\s+[^\n|]+\|\s*(?:sudo\s+)?(?:ba)?sh\b/i, reason: 'Piping remote scripts directly into a shell is forbidden.' },
-    { regex: /\bpowershell(?:\.exe)?\s+-[eE](?:nc|ncodedCommand)\s+[A-Za-z0-9+/=]{12,}/i, reason: 'Encoded PowerShell execution is blocked for security.' },
-    { regex: /(?:~\/\.ssh|~\/\.aws|~\/\.kube|\/etc\/shadow|\/etc\/passwd|\bid_rsa\b)/i, reason: 'Access to host credentials or system authentication files is forbidden.' },
-    { regex: /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/, reason: 'Fork bomb pattern detected.' }
+const CATASTROPHIC_COMMAND_PATTERNS: Array<{ regex: RegExp; reason: string; family: SecurityGuardFamily }> = [
+    { regex: /\brm\s+-[a-zA-Z]*[rR][a-zA-Z]*[fF][a-zA-Z]*\s+(?:\/|~|\*|\.\.?\/?(?:\s|$)|[A-Za-z]:\\)/, reason: 'Catastrophic recursive force deletion targeting root, home, parent, or wildcard.', family: 'destructive_fs' },
+    { regex: /\brm\s+-[a-zA-Z]*[fF][a-zA-Z]*[rR][a-zA-Z]*\s+(?:\/|~|\*|\.\.?\/?(?:\s|$)|[A-Za-z]:\\)/, reason: 'Catastrophic recursive force deletion targeting root, home, parent, or wildcard.', family: 'destructive_fs' },
+    { regex: /\b(?:rd|rmdir)\s+\/s\s+\/q\s+(?:[A-Za-z]:\\|\\|\.\.?|\*|\.)(?:\s|$)/i, reason: 'Catastrophic Windows recursive directory wipe.', family: 'destructive_fs' },
+    { regex: /\bdel\s+(?:\/[fFsSqQ]\s+)+(?:\*|\.\*|[A-Za-z]:\\|\\)/i, reason: 'Catastrophic Windows wildcard file wipe.', family: 'destructive_fs' },
+    { regex: /\bRemove-Item\b[^\n]*(?:-Recurse|-r)[^\n]*(?:\bC:\\|\b\/|\*|\.\.?\\|\s\.\s)/i, reason: 'Catastrophic PowerShell recursive deletion.', family: 'destructive_fs' },
+    { regex: /\b(?:mkfs|fdisk|diskpart|format\s+[A-Za-z]:|dd\s+if=.*of=\/dev\/)/i, reason: 'Disk formatting or raw block-device overwrite command.', family: 'system_admin' },
+    { regex: /\bgit\s+push\b[^\n]*(?:--force|-f\b)/i, reason: 'Force-pushing to remote Git repository is forbidden.', family: 'git_destructive' },
+    { regex: /\bgit\s+reset\s+--hard\b/i, reason: 'Hard Git reset destroys uncommitted work and history.', family: 'git_destructive' },
+    { regex: /\bgit\s+clean\s+-[a-zA-Z]*[fF][a-zA-Z]*[dD]/i, reason: 'git clean -fd permanently deletes untracked project files.', family: 'git_destructive' },
+    { regex: /\bgit\s+clean\s+-[a-zA-Z]*[dD][a-zA-Z]*[fF]/i, reason: 'git clean -df permanently deletes untracked project files.', family: 'git_destructive' },
+    { regex: /(?:^|\s|\/|\\)\.git(?:\/|\\|\s|$)/i, reason: 'Direct shell manipulation or deletion of .git metadata is forbidden.', family: 'git_destructive' },
+    { regex: /(?:curl|wget)\s+[^\n|]+\|\s*(?:sudo\s+)?(?:ba)?sh\b/i, reason: 'Piping remote scripts directly into a shell is forbidden.', family: 'network_access' },
+    { regex: /\bpowershell(?:\.exe)?\s+-[eE](?:nc|ncodedCommand)\s+[A-Za-z0-9+/=]{12,}/i, reason: 'Encoded PowerShell execution is blocked for security.', family: 'system_admin' },
+    { regex: /(?:~\/\.ssh|~\/\.aws|~\/\.kube|\/etc\/shadow|\/etc\/passwd|\bid_rsa\b)/i, reason: 'Access to host credentials or system authentication files is forbidden.', family: 'secrets_env' },
+    { regex: /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/, reason: 'Fork bomb pattern detected.', family: 'system_admin' }
 ];
 
-const RISKY_COMMAND_PATTERNS: Array<{ regex: RegExp; reason: string }> = [
-    { regex: /\b(?:rm|rmdir|unlink|shred)\b/i, reason: 'Shell command deletes files or directories.' },
-    { regex: /\b(?:del|erase|rd)\s+/i, reason: 'Windows shell command deletes files or directories.' },
-    { regex: /\bRemove-Item\b/i, reason: 'PowerShell Remove-Item deletes filesystem entries.' },
-    { regex: /\bgit\s+(?:checkout\s+--|restore\b|branch\s+-D|rebase\b|filter-branch\b)/i, reason: 'Git command discards local changes or rewrites branch history.' },
-    { regex: /\b(?:chmod|chown|icacls|takeown)\s+[^\n]*(?:-R|\/T)/i, reason: 'Recursive filesystem permission modification.' },
-    { regex: /\b(?:python|python3|node)\s+-[ce]\s+[^\n]*(?:rmtree|rmSync|rmdirSync|unlink|os\.remove|os\.system|execSync)/i, reason: 'Inline script execution contains destructive filesystem or shell calls.' }
+const RISKY_COMMAND_PATTERNS: Array<{ regex: RegExp; reason: string; family: SecurityGuardFamily }> = [
+    { regex: /\b(?:rm|rmdir|unlink|shred)\b/i, reason: 'Shell command deletes files or directories.', family: 'destructive_fs' },
+    { regex: /\b(?:del|erase|rd)\s+/i, reason: 'Windows shell command deletes files or directories.', family: 'destructive_fs' },
+    { regex: /\bRemove-Item\b/i, reason: 'PowerShell Remove-Item deletes filesystem entries.', family: 'destructive_fs' },
+    { regex: /\bgit\s+(?:checkout\s+--|restore\b|branch\s+-D|rebase\b|filter-branch\b)/i, reason: 'Git command discards local changes or rewrites branch history.', family: 'git_destructive' },
+    { regex: /\b(?:chmod|chown|icacls|takeown)\s+[^\n]*(?:-R|\/T)/i, reason: 'Recursive filesystem permission modification.', family: 'destructive_fs' },
+    { regex: /\b(?:python|python3|node)\s+-[ce]\s+[^\n]*(?:rmtree|rmSync|rmdirSync|unlink|os\.remove|os\.system|execSync)/i, reason: 'Inline script execution contains destructive filesystem or shell calls.', family: 'destructive_fs' }
 ];
 
-const SCRIPT_DESTRUCTIVE_PATTERNS: Array<{ regex: RegExp; reason: string }> = [
-    { regex: /\bshutil\.rmtree\s*\(/, reason: 'Recursive directory deletion via shutil.rmtree()' },
-    { regex: /\bfs\.(?:rmSync|rmdirSync|promises\.rm)\s*\([^\n)]*recursive\s*:\s*true/, reason: 'Recursive directory deletion via fs.rmSync/rm()' },
-    { regex: /\b(?:os\.remove|os\.unlink|fs\.unlinkSync)\s*\(/, reason: 'Direct file deletion inside script' },
-    { regex: /\b(?:os\.system|subprocess\.(?:run|Popen|call|check_call)|execSync|spawnSync)\s*\([^\n)]*(?:\brm\s+-|\bdel\s+\/|\brd\s+\/s|git\s+reset\s+--hard)/i, reason: 'Subprocess executes destructive shell command' },
-    { regex: /\b(?:os\.environ|os\.getenv|dotenv|load_dotenv|keyring|getpass|process\.env)\b/, reason: 'Script inspects environment variables or secrets' },
-    { regex: /['"](?:\.env(?:\.|$)|id_rsa|id_ed25519|\.ssh|\.aws|\.kube)/i, reason: 'Script references credential or secret files' },
-    { regex: /\b(?:subprocess\.(?:run|Popen|call|check_call|check_output)|os\.system|os\.popen|child_process\.(?:exec|execSync|spawn|spawnSync|execFile|execFileSync))\b/, reason: 'Script spawns external subprocesses or shell commands' }
+const SCRIPT_DESTRUCTIVE_PATTERNS: Array<{ regex: RegExp; reason: string; family: SecurityGuardFamily }> = [
+    { regex: /\bshutil\.rmtree\s*\(/, reason: 'Recursive directory deletion via shutil.rmtree()', family: 'destructive_fs' },
+    { regex: /\bfs\.(?:rmSync|rmdirSync|promises\.rm)\s*\([^\n)]*recursive\s*:\s*true/, reason: 'Recursive directory deletion via fs.rmSync/rm()', family: 'destructive_fs' },
+    { regex: /\b(?:os\.remove|os\.unlink|fs\.unlinkSync)\s*\(/, reason: 'Direct file deletion inside script', family: 'destructive_fs' },
+    { regex: /\b(?:os\.system|subprocess\.(?:run|Popen|call|check_call)|execSync|spawnSync)\s*\([^\n)]*(?:\brm\s+-|\bdel\s+\/|\brd\s+\/s|git\s+reset\s+--hard)/i, reason: 'Subprocess executes destructive shell command', family: 'destructive_fs' },
+    { regex: /\b(?:os\.environ|os\.getenv|dotenv|load_dotenv|keyring|getpass|process\.env)\b/, reason: 'Script inspects environment variables or secrets', family: 'secrets_env' },
+    { regex: /['"](?:\.env(?:\.|$)|id_rsa|id_ed25519|\.ssh|\.aws|\.kube)/i, reason: 'Script references credential or secret files', family: 'secrets_env' },
+    { regex: /\b(?:subprocess\.(?:run|Popen|call|check_call|check_output)|os\.system|os\.popen|child_process\.(?:exec|execSync|spawn|spawnSync|execFile|execFileSync))\b/, reason: 'Script spawns external subprocesses or shell commands', family: 'process_spawn' }
 ];
 
-const SCRIPT_HARD_BLOCK_PATTERNS: Array<{ regex: RegExp; reason: string }> = [
-    { regex: /\bos\.path\.expanduser\s*\(|\bos\.homedir\s*\(/, reason: 'Resolving user home directory outside the workspace is forbidden.' },
-    { regex: /\b(?:os\.chdir|process\.chdir)\s*\(\s*[`'"]\s*(?:\.\.|\/|~|[A-Za-z]:[\\/])/, reason: 'Changing working directory outside the workspace is forbidden.' },
-    { regex: /(?:open|Path|os\.listdir|os\.walk|os\.scandir|os\.chdir|shutil\.(?:copy|copy2|copytree|move|rmtree)|fs\.(?:readFile|readFileSync|writeFile|writeFileSync|appendFileSync|readdir|readdirSync|rm|rmSync|unlinkSync|mkdirSync|promises\.[a-zA-Z]+))\s*\(\s*(?:[rfbuRFBU]{0,2}[`'"]\s*(?:~|\.\.[\\/]|[A-Za-z]:[\\/]|\/(?!dev\/null\b))|path\.(?:join|resolve)\s*\([^)]*['"]\.\.)/, reason: 'Accessing filesystem paths outside the workspace is forbidden.' },
-    { regex: /['"`][^'"`\r\n]*\.lollms[\\/](?:knowledge\.ttl|memory|briefing|discussions|external_links\.json)/i, reason: 'Modifying internal extension memory, briefing, or knowledge files during execution is forbidden.' },
-    { regex: /(?:exec|eval)\s*\(\s*(?:base64\.b64decode|Buffer\.from|atob)\b/i, reason: 'Obfuscated base64 code execution is forbidden.' },
-    { regex: /\bnew\s+Function\s*\(/, reason: 'Dynamic Function() execution is forbidden.' }
+const SCRIPT_HARD_BLOCK_PATTERNS: Array<{ regex: RegExp; reason: string; family: SecurityGuardFamily }> = [
+    { regex: /\bos\.path\.expanduser\s*\(|\bos\.homedir\s*\(/, reason: 'Resolving user home directory outside the workspace is forbidden.', family: 'workspace_escape' },
+    { regex: /\b(?:os\.chdir|process\.chdir)\s*\(\s*[`'"]\s*(?:\.\.|\/|~|[A-Za-z]:[\\/])/, reason: 'Changing working directory outside the workspace is forbidden.', family: 'workspace_escape' },
+    { regex: /(?:open|Path|os\.listdir|os\.walk|os\.scandir|os\.chdir|shutil\.(?:copy|copy2|copytree|move|rmtree)|fs\.(?:readFile|readFileSync|writeFile|writeFileSync|appendFileSync|readdir|readdirSync|rm|rmSync|unlinkSync|mkdirSync|promises\.[a-zA-Z]+))\s*\(\s*(?:[rfbuRFBU]{0,2}[`'"]\s*(?:~|\.\.[\\/]|[A-Za-z]:[\\/]|\/(?!dev\/null\b))|path\.(?:join|resolve)\s*\([^)]*['"]\.\.)/, reason: 'Accessing filesystem paths outside the workspace is forbidden.', family: 'workspace_escape' },
+    { regex: /['"`][^'"`\r\n]*\.lollms[\\/](?:knowledge\.ttl|memory|briefing|discussions|external_links\.json)/i, reason: 'Modifying internal extension memory, briefing, or knowledge files during execution is forbidden.', family: 'system_admin' },
+    { regex: /(?:exec|eval)\s*\(\s*(?:base64\.b64decode|Buffer\.from|atob)\b/i, reason: 'Obfuscated base64 code execution is forbidden.', family: 'dynamic_obfuscated' },
+    { regex: /\bnew\s+Function\s*\(/, reason: 'Dynamic Function() execution is forbidden.', family: 'dynamic_obfuscated' }
 ];
 
 const NETWORK_CLI_REGEX = /(?:^|[;&|(\s])(?:curl(?:\.exe)?|wget(?:\.exe)?|Invoke-WebRequest|Invoke-RestMethod|iwr|irm|Start-BitsTransfer|nc|ncat|netcat|socat|telnet|ssh|scp|sftp|ftp|lynx|w3m|xh)\b/i;
@@ -369,46 +406,70 @@ export class AgentSecurityGuard {
         return { protected: false };
     }
 
-    public static analyzeShellCommand(command: string, level: AgentSecurityLevel, workspaceRoots?: string[]): CommandAnalysisResult {
+    private static resolveFamilyDecision(
+        family: SecurityGuardFamily,
+        options?: ExecutionGuardOptions
+    ): 'allow' | 'confirm' | 'block' {
+        if (options?.allowAll === true) return 'allow';
+        if (Array.isArray(options?.authorizedFamilies) && options!.authorizedFamilies.includes(family)) {
+            return 'allow';
+        }
+        return options?.unauthorizedAction === 'refuse' ? 'block' : 'confirm';
+    }
+
+    public static analyzeShellCommand(
+        command: string,
+        level: AgentSecurityLevel,
+        workspaceRoots?: string[],
+        guardOptions?: ExecutionGuardOptions
+    ): CommandAnalysisResult {
         const cmd = (command || '').trim();
         if (!cmd) {
             return { decision: 'block', reason: 'Empty shell command.', severity: 'critical' };
         }
 
+        const findings: Array<{ decision: 'allow' | 'confirm' | 'block'; reason: string; severity: 'low' | 'high' | 'critical'; family?: SecurityGuardFamily }> = [];
+
         for (const rule of CATASTROPHIC_COMMAND_PATTERNS) {
             if (rule.regex.test(cmd)) {
-                return { decision: 'block', reason: rule.reason, severity: 'critical' };
+                findings.push({ decision: AgentSecurityGuard.resolveFamilyDecision(rule.family, guardOptions), reason: rule.reason, severity: 'critical', family: rule.family });
             }
         }
 
         if (/(?:base64\s+(?:-d|--decode)\s*\|\s*(?:ba)?sh|\bInvoke-Expression\b|\biex\b\s+[^\r\n]*(?:http|iwr|irm|DownloadString))/i.test(cmd)) {
-            return { decision: 'block', reason: 'Obfuscated or remote payload execution is forbidden.', severity: 'critical' };
+            findings.push({ decision: AgentSecurityGuard.resolveFamilyDecision('dynamic_obfuscated', guardOptions), reason: 'Obfuscated or remote payload execution is forbidden.', severity: 'critical', family: 'dynamic_obfuscated' });
         }
 
         if (/\.lollms[\\/](?:knowledge\.ttl|memory|briefing|discussions|external_links\.json)/i.test(cmd)) {
-            return { decision: 'block', reason: 'Tampering with internal .lollms memory/briefing/knowledge files via shell is forbidden.', severity: 'critical' };
+            findings.push({ decision: AgentSecurityGuard.resolveFamilyDecision('system_admin', guardOptions), reason: 'Tampering with internal .lollms memory/briefing/knowledge files via shell is forbidden.', severity: 'critical', family: 'system_admin' });
         }
 
         const boundaryCheck = AgentSecurityGuard.checkWorkspaceBoundaryInText(cmd, workspaceRoots);
         if (!boundaryCheck.valid) {
-            return { decision: 'block', reason: boundaryCheck.reason || 'Workspace boundary violation.', severity: 'critical' };
+            findings.push({ decision: AgentSecurityGuard.resolveFamilyDecision('workspace_escape', guardOptions), reason: boundaryCheck.reason || 'Workspace boundary violation.', severity: 'critical', family: 'workspace_escape' });
         }
 
         const webCheck = AgentSecurityGuard.checkUnauthorizedWebCalls(cmd, false);
         if (!webCheck.allowed) {
-            return { decision: 'block', reason: webCheck.reason || 'Unauthorized web call blocked.', severity: 'critical' };
+            findings.push({ decision: AgentSecurityGuard.resolveFamilyDecision('network_access', guardOptions), reason: webCheck.reason || 'Unauthorized web call blocked.', severity: 'critical', family: 'network_access' });
         }
 
         for (const rule of RISKY_COMMAND_PATTERNS) {
             if (rule.regex.test(cmd)) {
-                if (level === 'relaxed') {
-                    return { decision: 'allow', reason: rule.reason, severity: 'high' };
-                }
-                return { decision: 'confirm', reason: rule.reason, severity: 'high' };
+                const d = (level === 'relaxed' && !guardOptions?.unauthorizedAction)
+                    ? 'allow'
+                    : AgentSecurityGuard.resolveFamilyDecision(rule.family, guardOptions);
+                findings.push({ decision: d, reason: rule.reason, severity: 'high', family: rule.family });
             }
         }
 
-        if (level === 'strict') {
+        const blocked = findings.find(f => f.decision === 'block');
+        if (blocked) return blocked;
+
+        const confirmed = findings.find(f => f.decision === 'confirm');
+        if (confirmed) return confirmed;
+
+        if (level === 'strict' && !guardOptions?.allowAll) {
             return {
                 decision: 'confirm',
                 reason: 'Strict Security Mode requires user confirmation before running shell commands.',
@@ -419,31 +480,69 @@ export class AgentSecurityGuard {
         return { decision: 'allow', reason: 'Command passed deterministic safety rules.', severity: 'low' };
     }
 
-    public static analyzeScriptContent(content: string, scriptPath: string, level: AgentSecurityLevel, workspaceRoots?: string[]): { decision: 'allow' | 'confirm' | 'block'; reason: string; matchedLines: string[] } {
+    public static analyzeScriptContent(
+        content: string,
+        scriptPath: string,
+        level: AgentSecurityLevel,
+        workspaceRoots?: string[],
+        guardOptions?: ExecutionGuardOptions
+    ): { decision: 'allow' | 'confirm' | 'block'; reason: string; matchedLines: string[]; families?: SecurityGuardFamily[] } {
         if (!content) {
-            return { decision: 'allow', reason: 'Empty script.', matchedLines: [] };
+            return { decision: 'allow', reason: 'Empty script.', matchedLines: [], families: [] };
         }
 
         const lines = content.split(/\r?\n/);
         const blockedLines: string[] = [];
+        const confirmLines: string[] = [];
         const blockReasons = new Set<string>();
+        const confirmReasons = new Set<string>();
+        const blockFamilies = new Set<SecurityGuardFamily>();
+        const confirmFamilies = new Set<SecurityGuardFamily>();
+
+        const recordFinding = (family: SecurityGuardFamily, reason: string, lineStr?: string) => {
+            const d = AgentSecurityGuard.resolveFamilyDecision(family, guardOptions);
+            if (d === 'block') {
+                blockReasons.add(reason);
+                blockFamilies.add(family);
+                if (lineStr) blockedLines.push(lineStr);
+            } else if (d === 'confirm') {
+                confirmReasons.add(reason);
+                confirmFamilies.add(family);
+                if (lineStr) confirmLines.push(lineStr);
+            }
+        };
 
         const boundaryCheck = AgentSecurityGuard.checkWorkspaceBoundaryInText(content, workspaceRoots);
         if (!boundaryCheck.valid) {
-            blockReasons.add(boundaryCheck.reason || 'Workspace boundary violation.');
+            recordFinding('workspace_escape', boundaryCheck.reason || 'Workspace boundary violation.');
         }
 
         const webCheck = AgentSecurityGuard.checkUnauthorizedWebCalls(content, true);
         if (!webCheck.allowed) {
-            blockReasons.add(webCheck.reason || 'Unauthorized web call blocked.');
+            recordFinding('network_access', webCheck.reason || 'Unauthorized web call blocked.');
         }
 
         for (let i = 0; i < lines.length; i++) {
             const line = lines[i];
             for (const rule of SCRIPT_HARD_BLOCK_PATTERNS) {
                 if (rule.regex.test(line)) {
-                    blockedLines.push(`L${i + 1}: ${line.trim()}`);
-                    blockReasons.add(rule.reason);
+                    recordFinding(rule.family, rule.reason, `L${i + 1}: ${line.trim()}`);
+                }
+            }
+            for (const rule of SCRIPT_DESTRUCTIVE_PATTERNS) {
+                if (rule.regex.test(line)) {
+                    const d = (level === 'relaxed' && !guardOptions?.unauthorizedAction)
+                        ? 'allow'
+                        : AgentSecurityGuard.resolveFamilyDecision(rule.family, guardOptions);
+                    if (d === 'block') {
+                        blockReasons.add(rule.reason);
+                        blockFamilies.add(rule.family);
+                        blockedLines.push(`L${i + 1}: ${line.trim()}`);
+                    } else if (d === 'confirm') {
+                        confirmReasons.add(rule.reason);
+                        confirmFamilies.add(rule.family);
+                        confirmLines.push(`L${i + 1}: ${line.trim()}`);
+                    }
                 }
             }
         }
@@ -452,36 +551,21 @@ export class AgentSecurityGuard {
             return {
                 decision: 'block',
                 reason: `Security policy blocked '${scriptPath}': ${Array.from(blockReasons).join('; ')}`,
-                matchedLines: blockedLines
+                matchedLines: blockedLines,
+                families: Array.from(blockFamilies)
             };
         }
 
-        const matchedLines: string[] = [];
-        const reasons = new Set<string>();
-
-        for (let i = 0; i < lines.length; i++) {
-            const line = lines[i];
-            for (const rule of SCRIPT_DESTRUCTIVE_PATTERNS) {
-                if (rule.regex.test(line)) {
-                    matchedLines.push(`L${i + 1}: ${line.trim()}`);
-                    reasons.add(rule.reason);
-                }
-            }
-        }
-
-        if (matchedLines.length > 0) {
-            const summary = Array.from(reasons).join('; ');
-            if (level === 'relaxed') {
-                return { decision: 'allow', reason: summary, matchedLines };
-            }
+        if (confirmReasons.size > 0) {
             return {
                 decision: 'confirm',
-                reason: `Script '${scriptPath}' contains potentially sensitive operations: ${summary}`,
-                matchedLines
+                reason: `Script '${scriptPath}' contains sensitive operations: ${Array.from(confirmReasons).join('; ')}`,
+                matchedLines: confirmLines,
+                families: Array.from(confirmFamilies)
             };
         }
 
-        if (level === 'strict') {
+        if (level === 'strict' && !guardOptions?.allowAll) {
             return {
                 decision: 'confirm',
                 reason: `Strict Security Mode requires confirmation before executing '${scriptPath}'.`,
@@ -495,41 +579,47 @@ export class AgentSecurityGuard {
     public static validateExecution(
         codeOrCommand: string,
         lang: string,
-        options: { workspaceRoots?: string[]; level?: AgentSecurityLevel; scriptPath?: string } = {}
-    ): { allowed: boolean; decision: 'allow' | 'confirm' | 'block'; reason: string; matchedLines?: string[] } {
+        options: ExecutionGuardOptions = {}
+    ): { allowed: boolean; decision: 'allow' | 'confirm' | 'block'; reason: string; matchedLines?: string[]; families?: SecurityGuardFamily[] } {
         const level = options.level || 'guarded';
         const roots = options.workspaceRoots || (vscode.workspace.workspaceFolders || []).map(f => f.uri.fsPath);
         if (roots.length === 0) {
-            return { allowed: false, decision: 'block', reason: 'No active workspace folder; execution is forbidden outside a workspace.' };
+            return { allowed: false, decision: 'block', reason: 'No active workspace folder; execution is forbidden outside a workspace.', families: ['workspace_escape'] };
         }
 
         const normLang = (lang || 'bash').toLowerCase().trim();
         const isShellLang = ['bash', 'sh', 'shell', 'zsh', 'fish', 'powershell', 'pwsh', 'cmd', 'bat', 'batch'].includes(normLang);
 
         if (isShellLang) {
-            const shellRes = AgentSecurityGuard.analyzeShellCommand(codeOrCommand, level, roots);
+            const shellRes = AgentSecurityGuard.analyzeShellCommand(codeOrCommand, level, roots, options);
             if (shellRes.decision === 'block') {
-                return { allowed: false, decision: 'block', reason: shellRes.reason };
+                return { allowed: false, decision: 'block', reason: shellRes.reason, families: shellRes.family ? [shellRes.family] : [] };
             }
-            const scriptRes = AgentSecurityGuard.analyzeScriptContent(codeOrCommand, options.scriptPath || `<execute_code:${normLang}>`, level, roots);
+            const scriptRes = AgentSecurityGuard.analyzeScriptContent(codeOrCommand, options.scriptPath || `<execute_code:${normLang}>`, level, roots, options);
             if (scriptRes.decision === 'block') {
-                return { allowed: false, decision: 'block', reason: scriptRes.reason, matchedLines: scriptRes.matchedLines };
+                return { allowed: false, decision: 'block', reason: scriptRes.reason, matchedLines: scriptRes.matchedLines, families: scriptRes.families };
             }
             const finalDecision = shellRes.decision === 'confirm' || scriptRes.decision === 'confirm' ? 'confirm' : 'allow';
+            const combinedFamilies = Array.from(new Set([
+                ...(shellRes.family ? [shellRes.family] : []),
+                ...(scriptRes.families || [])
+            ]));
             return {
                 allowed: finalDecision === 'allow',
                 decision: finalDecision,
                 reason: finalDecision === 'confirm' ? (shellRes.decision === 'confirm' ? shellRes.reason : scriptRes.reason) : 'Passed execution guard.',
-                matchedLines: scriptRes.matchedLines
+                matchedLines: scriptRes.matchedLines,
+                families: combinedFamilies
             };
         }
 
-        const scriptRes = AgentSecurityGuard.analyzeScriptContent(codeOrCommand, options.scriptPath || `<execute_code:${normLang}>`, level, roots);
+        const scriptRes = AgentSecurityGuard.analyzeScriptContent(codeOrCommand, options.scriptPath || `<execute_code:${normLang}>`, level, roots, options);
         return {
             allowed: scriptRes.decision === 'allow',
             decision: scriptRes.decision,
             reason: scriptRes.reason,
-            matchedLines: scriptRes.matchedLines
+            matchedLines: scriptRes.matchedLines,
+            families: scriptRes.families
         };
     }
 

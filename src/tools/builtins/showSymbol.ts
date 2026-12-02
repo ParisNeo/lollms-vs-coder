@@ -288,7 +288,7 @@ export const showSymbolTool: ToolDefinition = {
             required: false
         }
     ],
-    async execute(params: { target?: string; path?: string; symbol?: string; symbols?: string | string[]; file?: string }, env: ToolExecutionEnv, signal: AbortSignal): Promise<{ success: boolean; output: string; }> {
+    async execute(params: { target?: string; path?: string; symbol?: string; symbols?: string | string[]; file?: string; slice?: string }, env: ToolExecutionEnv, signal: AbortSignal): Promise<{ success: boolean; output: string; }> {
         const rawTarget = (params.target || params.path || params.file || "").trim();
         let filePath = "";
         const symbolsList: string[] = [];
@@ -375,6 +375,7 @@ export const showSymbolTool: ToolDefinition = {
 
         const validSymbols: string[] = [];
         const notFoundSymbols: string[] = [];
+        const extractedResults: Array<{ name: string; code: string; startLine: number }> = [];
 
         for (const rawSym of symbolsList) {
             const parts = rawSym.split(':').map(p => p.trim()).filter(Boolean);
@@ -382,6 +383,9 @@ export const showSymbolTool: ToolDefinition = {
             const res = await extractSymbolFromDocument(document, parts, docSymbols);
             if (res.found) {
                 validSymbols.push(rawSym);
+                if (res.code && res.range) {
+                    extractedResults.push({ name: rawSym, code: res.code, startLine: res.range.start.line + 1 });
+                }
             } else {
                 notFoundSymbols.push(rawSym);
             }
@@ -392,6 +396,32 @@ export const showSymbolTool: ToolDefinition = {
                 success: false,
                 output: `❌ No valid symbols found in '${filePath}'.\n${notFoundSymbols.map(s => `• '${s}' not found.`).join('\n')}`
             };
+        }
+
+        // If slice="head|body|start:end" is requested, return a bounded slice directly without expanding the whole symbol
+        if (params.slice && extractedResults.length > 0) {
+            const sliceSpec = params.slice.trim().toLowerCase();
+            const slicedBlocks = extractedResults.map(item => {
+                const symLines = item.code.split('\n');
+                let sliceStart = 0;
+                let sliceEnd = symLines.length;
+                if (sliceSpec === 'head') {
+                    sliceEnd = Math.min(symLines.length, 40);
+                } else if (sliceSpec === 'body') {
+                    sliceStart = Math.min(symLines.length, 1);
+                    sliceEnd = Math.min(symLines.length, 120);
+                } else if (/^\d+:\d+$/.test(sliceSpec)) {
+                    const [sStr, eStr] = sliceSpec.split(':');
+                    sliceStart = Math.max(0, parseInt(sStr, 10) - 1);
+                    sliceEnd = Math.min(symLines.length, parseInt(eStr, 10));
+                }
+                const slicedText = symLines
+                    .slice(sliceStart, sliceEnd)
+                    .map((l, idx) => `${item.startLine + sliceStart + idx}: ${l}`)
+                    .join('\n');
+                return `### 🧩 SYMBOL SLICE: \`${filePath}:${item.name}\` (lines ${sliceStart + 1}–${sliceEnd} of ${symLines.length})\n\`\`\`${document.languageId}\n${slicedText}\n\`\`\``;
+            });
+            return { success: true, output: slicedBlocks.join('\n\n') };
         }
 
         // Determine the new symbol-state (merge with any already-expanded symbols)

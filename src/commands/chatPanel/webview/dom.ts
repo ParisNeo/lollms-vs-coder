@@ -78,6 +78,9 @@ export interface DiscussionCapabilities {
     herdCriticEnabled?: boolean;
     agentMode: boolean;
     agentSecurityLevel?: 'strict' | 'guarded' | 'relaxed';
+    agentAuthorizedFamilies?: string[];
+    agentAllowAll?: boolean;
+    agentUnauthorizedAction?: 'ask' | 'refuse';
     agentMutationCount?: number;
     debugMode: boolean;
     verifierMode: boolean;

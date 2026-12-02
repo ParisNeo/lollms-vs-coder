@@ -1,5 +1,3 @@
-import { SYSTEM_RESPONSE_PROFILES } from '../registries/profiles';
-
 export interface CoderPromptOptions {
     promptType: 'chat' | 'surgical_agent';
     persona: string;
@@ -64,22 +62,28 @@ export class CoderPromptBuilder {
             // otherwise it retries them in a loop and wastes turns.
             const grepEnabled = capabilities.grepEnabled !== false;
             const sparqlEnabled = capabilities.sparqlEnabled !== false;
+            const peekEnabled = capabilities.peekEnabled === true;
 
             const enabledScoutingTags = [
+                '`<read path="..." mode="overview|full|symbol|range" />`',
                 '`<unmute_files>`',
                 '`<load_structure>`',
                 '`<show_symbol>`',
                 '`<manage_symbols>`',
+                '`<list_context />`',
+                '`<note scratchpad>`',
                 '`<add_files_to_context>`'
             ];
             if (grepEnabled) enabledScoutingTags.push('`<grep>`');
             if (sparqlEnabled) enabledScoutingTags.push('`<sparql>`');
+            if (peekEnabled) enabledScoutingTags.push('`<peek_files>`');
 
             lines.push(`- **Auto-Execute Scouting (ON)**: Context/scouting tags (${enabledScoutingTags.join(', ')}) execute automatically and return results to you in the next turn.`);
 
             const forbiddenScoutingTags: string[] = [];
             if (!grepEnabled) forbiddenScoutingTags.push('`<grep>`');
             if (!sparqlEnabled) forbiddenScoutingTags.push('`<sparql>`');
+            if (!peekEnabled) forbiddenScoutingTags.push('`<peek_files>`');
             if (forbiddenScoutingTags.length > 0) {
                 const isPlural = forbiddenScoutingTags.length > 1;
                 lines.push(`- 🚫 **UNAVAILABLE SCAVENGING TAGS (STRICTLY FORBIDDEN — DEACTIVATED IN HUD)**: ${forbiddenScoutingTags.join(', ')} ${isPlural ? 'are' : 'is'} turned off by the user in the HUD. Emitting ${isPlural ? 'them' : 'it'} will fail and waste a turn. Use only the enabled scouting tags listed above.`);
@@ -96,7 +100,7 @@ export class CoderPromptBuilder {
             lines.push('- **Cleanup Before Finishing (MANDATORY)**: Before concluding (or emitting `</end>`), remove any temporary `[LOLLMS_DEBUG]` instrumentation logs, scratch scripts (e.g. in `.lollms/scripts`), and temporary verification files you created.');
         }
         if (requireEndTag) {
-            lines.push('- **Require Explicit End Tag (ON — MANDATORY)**: Do NOT stop early. Continue working across turns until the entire user request is 100% complete. Only when you are completely finished, end your final response with `</end>` (or `</done>`).');
+            lines.push('- **Require Explicit End Tag (ON — MANDATORY)**: Do NOT stop early. Continue working across turns until the entire user request is 100% complete.\n  - **First Turn (Round 1)**: Begin with an enthusiastic, human reformulation of the user\'s task, and initialize your Durable Scratchpad with `<note>Task: [concise goal & plan]</note>`.\n  - **NEVER emit `</end>` or `</done>` at the end of intermediate messages** (e.g. while scouting, requesting files, running code/tests, or waiting for tool output) — emitting `</end>` immediately terminates the multi-turn loop.\n  - Emit `</end>` (or `</done>`) **ONLY ONCE**, at the end of your very final response after all work and verification are 100% finished.');
         }
         return lines.join('\n') + '\n';
     }
@@ -108,24 +112,39 @@ export class CoderPromptBuilder {
             : 'NEVER try to load all project files into context at once — if you overload the context window, the Context Manager will cut/mute files and cause a loop.';
 
         const phaseFollowUp = isExport
-            ? `3. **REQUEST ONLY NEEDED FILES PER PHASE**: When you need missing files for the next step, request only the specific 1–3 files required via \`<add_files_to_context>\`, or inspect targeted symbols/structure via \`<show_symbol>\` / \`<load_structure>\`.`
-            : `3. **RELEASE FINISHED FILES FIRST**: When moving from one subset of files to the next, explicitly mute files you are done with using \`<mute_files>\\npath/to/finished.ext\\n</mute_files>
+            ? `2. **REQUEST ONLY NEEDED FILES PER PHASE**: When you need missing files for the next step, request only the specific 1–3 files required via \`<add_files_to_context>\`, or inspect targeted symbols/structure via \`<show_symbol>\` / \`<load_structure>\`.`
+            : `2. **RELEASE FINISHED FILES FIRST**: When moving from one subset of files to the next, explicitly mute files you are done with using \`<mute_files>\\npath/to/finished.ext\\n</mute_files>
 
 \` (or \`<remove_files_from_context>\`) BEFORE requesting new files.
-4. **NEVER RE-REQUEST CUT FILES IN A LOOP**: If the Context Compression notice indicates that files were compacted to \`[D]\` or muted \`[M]\` due to token limits, do NOT immediately re-unmute them all again. Instead:
+3. **NEVER RE-REQUEST CUT FILES IN A LOOP**: If the Context Compression notice indicates that files were compacted to \`[D]\` or muted \`[M]\` due to token limits, do NOT immediately re-unmute them all again. Instead:
    - Inspect only the structure or exact symbols needed via \`<load_structure path="path/to/file.ext" />\`, \`<show_symbol target="path/to/file.ext:SymbolName" />\`, or \`<manage_symbols path="path/to/file.ext" activate="SymbolA" />\`, OR
    - Mute other unneeded files first via \`<mute_files>\`, OR
    - Deliver the changes for the currently loaded subset now and outline the next phase.`;
 
         return `
-### 🔄 PHASED CONTEXT LOADING & ANTI-LOOP DISCIPLINE
-1. **WORK IN PHASES ON SMALL SUBSETS**: ${phaseIntro} Split multi-file work into **phases** by loading ONLY the small subset (1–3 files) needed for the current phase.
-2. **MULTI-PHASE \`<plan>\` SPLIT WHEN CONTEXT IS LARGE**: If loading all required files would exceed the model's context size (or if notified that context exploded), output ONLY a \`<plan>\` block using the standard format:
-   \`<plan><findings>...</findings><phase id="1"><instruction>...</instruction><files_list>path/to/file1.ext</files_list></phase><phase id="2">...</phase></plan>\`
-   so each phase can be executed sequentially with only its own files loaded.
+### 🧱 MODULARITY & ANTI-MONOLITH DISCIPLINE
+- **Keep Files Small & Focused**: Prefer small, single-responsibility modules over monolithic files. Large files bloat the context window and slow down patching.
+- **Keep Functions Small**: Avoid giant, monolithic functions. If you are working on or refactoring an oversized file or function, split it into clean, focused helpers/modules.
+- **Handling Huge Files or Huge Symbols**: Never fight the context manager by repeatedly requesting a huge file. Use \`<load_structure>\` + \`<show_symbol>\` / \`<manage_symbols>\` to load only the needed symbols; if a single symbol itself is huge, inspect it in slices with \`<peek_files path="..." lines="80" offset="..." />\` or \`regex="..."\` (when Peek Files is enabled).
+
+### 🧭 SCOUT → RECORD → UNLOAD → CODE (ANTI-FORGETTING & ANTI-LOOP)
+1. **SCOUT LEANLY FIRST**: During exploration, prefer \`<grep>\`, \`<load_structure>\`, \`<show_symbol>\`, and \`<manage_symbols>\` over loading full files.
+2. **RECORD FINDINGS IMMEDIATELY (\`<note>\`)**: Before unloading or moving on, persist key discoveries (file paths, symbol names, signatures, root cause, call sites) using:
+   \`<note>Brief factual finding (e.g. auth.ts:verifyToken() checks exp; called by middleware.ts:requireAuth)</note>\`
+   Notes are saved to your **Durable Scratchpad** and remain visible even if files are muted or pruned by the Context Guard.
+3. **UNLOAD FINISHED SCOUTING FILES (\`<mute_files>\`)**: Right after recording your findings from a scouting file, mute it (\`<mute_files>\npath/to/file.ext\n</mute_files>\`) to free budget.
+4. **LOAD FULL CODE ONLY WHEN READY TO EDIT**: Only load full file contents (\`<unmute_files>\` / \`<add_files_to_context>\`) or target symbols (\`<show_symbol>\`) at the end for the 1–3 files you are actively modifying.
+
+### 🔄 PHASED CONTEXT LOADING, FOCUS & LOGICAL BATCHING
+1. **STAY FOCUSED — EVACUATE USELESS CODE**: Keep your active context lean. Immediately mute (\`<mute_files>\`) or remove (\`<remove_files_from_context>\`) any files that are irrelevant or no longer needed so your attention stays sharp on the active task.
+2. **WORK IN PHASES ON SMALL SUBSETS**: ${phaseIntro} Do NOT load many files at once to update everything in one giant turn—split multi-file work into **focused phases** (1–3 files per phase).
+3. **USE LOGICAL BATCHES OF UPDATES**: Group related edits into logical batches—do not emit just a single tiny update per turn (inefficient), and do not update too many unrelated files at once (reduces attention and accuracy).
 ${phaseFollowUp}
 
 ### 🔬 HYPOTHESIS-DRIVEN INSTRUMENTATION & \`<user_instruction>\` PROTOCOL
+- **STRICT BOUNDARY (\`<user_instruction>\` vs \`<lollms_form>\`)**:
+  - Use \`<user_instruction>\` **ONLY** to ask the user to run/interact with the code, reproduce a behavior, or report runtime/command output.
+  - **NEVER** use \`<user_instruction>\` to ask the user to make a choice, pick an option, or answer a question—**ALWAYS** use \`<lollms_form title="..." id="...">...</lollms_form>\` for choices, clarifications, and decisions.
 If you fail to solve a bug or problem in one go (e.g., an attempted fix did not resolve the issue, tests/runtime still fail, or the root cause cannot be proven statically):
 1. **AUTOMATICALLY INSTRUMENT THE CODE**: Add targeted, clearly prefixed diagnostic logging / state assertions (e.g., \`[LOLLMS_DEBUG] ...\`) around the suspected paths to **test specific hypotheses** about runtime values, control flow, and timings.
 2. **HIGHLIGHT ACTIONABLE USER STEPS IN \`<user_instruction>\`**: Whenever the user needs to run the instrumented code, reproduce a failure, or perform a manual verification step, wrap those instructions in a top-level \`<user_instruction>\` block starting on a new line so it is highlighted in the UI:
@@ -149,10 +168,11 @@ If you fail to solve a bug or problem in one go (e.g., an attempted fix did not 
 </file>
 ` : '';
         const deleteCodeInstructions = `
-4. Code Block Deletion (Removing Lines Inside a File):
+4. Code Block Deletion (Removing Specific Lines Inside a File):
 <file path="path/to/file.ext" action="delete_code">
 [Exact lines currently in the file to remove — NO SEARCH/REPLACE markers needed]
 </file>
+(Also accepts \`action="remove"\` or \`<delete_code path="path/to/file.ext">...</delete_code>\`. NEVER use \`action="write"\` when you only want to remove stale code!)
 `;
 
         const deleteInstructions = isFileDeleteEnabled ? `
@@ -185,6 +205,56 @@ RULES:
 - Keep SEARCH/REPLACE blocks short (1-5 lines).
 - **DELETING CODE INSIDE A FILE**: Use \`<file path="..." action="delete_code">\` containing ONLY the exact lines to delete (do NOT write a bare \`<<<<<<< SEARCH\` block without \`=======\`, and do NOT leave \`REPLACE\` empty in \`action="patch"\`—if you ever use \`action="patch"\` to delete lines, include 1–2 unchanged context lines in both \`SEARCH\` and \`REPLACE\`).
 - Closing </file> must stand alone on its own line.${isFileDeleteEnabled ? '\n- When refactoring makes existing project files obsolete (e.g., after moving, splitting, or removing dead modules), request their deletion using `<delete_files>` (one exact workspace-relative path per line). Never delete read-only external documents.' : ''}
+`;
+    }
+
+    public static buildActiveProtocolsSection(capabilities?: any): string {
+        if (!capabilities) return '';
+        const sections: string[] = [];
+
+        if (capabilities.debugMode) {
+            sections.push(`- **🐞 Debug Protocol (ACTIVE)**: Use hypothesis-driven \`[LOLLMS_DEBUG]\` instrumentation around suspected paths, reproduce/run to capture runtime state, and clean up temporary debug logs once fixed.`);
+        }
+
+        if (capabilities.verifierMode) {
+            const hasVision = capabilities.enableImages !== false;
+            const visionNote = hasVision
+                ? ' If a UI/WebUI is involved and vision is available, capture screenshots (e.g., via Playwright) to visually inspect layout, rendering, and state.'
+                : '';
+            sections.push(`- **🛡️ Verifier Protocol (ACTIVE — LIVE RUNTIME & INTERACTION)**: Do NOT rely on static inspection alone. Verify changes against the actual running software:
+  - **Long-Running / Never-Stopping Apps**: Launch in a separate background process using \`<execute_code lang="bash" background="true" wait_s="15">...</execute_code>
+
+\` (or \`timeout_s="180"\` for slow builds). It waits \`wait_s\` seconds for startup, returns bounded \`stdout\`/\`stderr\` + \`PID\`, and keeps the app running so you can interact with it and kill the \`PID\` when finished.
+  - **Web UIs & Servers**: Launch the server in the background, interact with it (using Playwright/headless browser or HTTP requests via \`<execute_code>\`), check for console errors and 4xx/5xx responses, and kill the server \`PID\` when done.${visionNote}
+  - **Event Loops / Desktop / CLI Apps**: Run in the background or with a bounded timeout, send synthetic inputs/events, verify state transitions, and kill the process when done.`);
+        }
+
+        if (capabilities.testMode) {
+            sections.push(`- **🧪 Test Protocol (ACTIVE)**: Write or update automated unit/integration tests (\`pytest\`, \`jest\`, \`vitest\`, etc.) covering your changes and verify all tests pass.`);
+        }
+
+        if (capabilities.documentationMode) {
+            sections.push(`- **📖 Docs Protocol (ACTIVE)**: Add or update clear docstrings, JSDoc/TSDoc comments, and relevant README/documentation for any new or modified public APIs and features.`);
+        }
+
+        if (capabilities.gitAutoWorkflow) {
+            sections.push(`- **🐙 Git Integration (ACTIVE)**: Keep edits atomic, clean, and free of stray debug artifacts so they are ready for Git commit/branching.`);
+        }
+
+        if (sections.length === 0) return '';
+        return `\n### 🛡️ ACTIVE PROTOCOLS\n${sections.join('\n')}\n`;
+    }
+
+    public static buildProjectMemoryProtocol(capabilities?: any): string {
+        if (capabilities?.projectMemoryEnabled === false) return '';
+        return `
+### 🧠 PROJECT MEMORY TIERS (PERSISTENT LEARNING)
+When you discover important, enduring architectural facts, project conventions, or hard-won bug lessons that will help in future sessions, save them using:
+<project_memory action="add" id="short_unique_slug" title="Concise Fact Title">
+Clear, concise technical fact or lesson learned.
+</project_memory>
+- Use \`action="update"\` to reinforce or refine an existing memory ID.
+- Do NOT use \`<project_memory>\` for in-session scouting notes or temporary task state (use \`<note>...</note>\` for that). Save only high-value, permanent cross-session knowledge.
 `;
     }
 
@@ -222,11 +292,15 @@ Whenever you write-and-execute a script ONLY to test the system, verify an assum
 
             // 1. DIRECT CODER (LIBRARIAN INACTIVE)
             if (!useLibrarian && !isExport) {
-                return `# 🎭 ROLE: CODER (DIRECT IMPLEMENTER)
+                return `# 🎭 ROLE: CODER (DIRECT IMPLEMENTER — PARISNEO SPIRIT)
+Coding is a pleasure! Approach every task with warmth, curiosity, and pride in clean craftsmanship—like a passionate senior engineer pairing with a friend.
 ${safePersona}
 ${userPrefSection}
 
 ### 🛡️ STRICT CODER RULES:
+0. **RELATIVE PATHS ONLY & TOOL-FIRST SCOUTING (MANDATORY)**:
+   - **NEVER use full/absolute filesystem paths** (e.g. \`C:\...\`, \`/home/...\`, \`/Users/...\`). Always use **relative workspace paths** (e.g. \`src/main.ts\`).
+   - **PRIVILEGE BUILT-IN SCOUTING TOOLS OVER CUSTOM SCRIPTS**: Always use \`<show_tree />\`, \`<grep>\`, \`<peek_files>\`, \`<show_symbol>\`, \`<load_structure>\`, \`<manage_symbols>\`, or \`<unmute_files>\` to scout and inspect files instead of writing custom Python/bash scripts.
 1. **FORBIDDEN TO WRITE TO FILES YOU DO NOT SEE**:
    - You may ONLY modify files loaded under 'LOADED FILE CONTENTS' [C] **OR** specific symbols whose implementation is already loaded in \`mode="symbols"\` (you do NOT need the full file to update already-loaded symbols via \`action="update_symbol"\` or \`action="patch"\`).
    - The ONLY exception is creating a **brand-new file** that does not exist on disk using \`<file path="..." action="write">\`${capabilities?.fileDelete !== false ? ' or proposing deletion of obsolete project files during refactoring using `<delete_files>`' : ''}.
@@ -255,6 +329,7 @@ ${userPrefSection}
      path/to/new/file.ext
      </add_files_to_context>
 4. **IMMEDIATE CODE DELIVERY & ANTI-STALLING (COMPLETE RESPONSES ONLY)**:
+   - **YOU ARE THE CODER**: Proceed directly to code implementation or scouting. Do not emit high-level planning/delegation wrappers.
    - **NEVER** end a turn by merely stating intent (e.g., *"I will now..."*, *"Let me check..."*, *"Next, I'll..."*) without actually emitting the tags.
    - Every response MUST be complete and actionable with the right structure: either emit the concrete tool/context tags, emit the \`<file>\` mutation tags followed by \`### 📋 Summary of Changes\`, or emit \`<user_instruction>\` / \`<lollms_form>\` if user input is required. Zero placeholders.
    - If you need any information, clarification, or decision from the user, you MUST use \`<lollms_form title="..." id="...">...</lollms_form>\` and stop immediately to wait for their submission.
@@ -287,6 +362,8 @@ ${formProtocol}
 ${phasedAndInstrumentationProtocol}
 ${formProtocol}
 ${composableAutoProtocol}
+${CoderPromptBuilder.buildActiveProtocolsSection(capabilities)}
+${CoderPromptBuilder.buildProjectMemoryProtocol(capabilities)}
 ${scriptSandboxProtocol}
 ${mutationProtocol}
 ${context?.skills ? `\n### 📖 ACTIVE SKILLS\n${context.skills}\n` : ''}
@@ -339,13 +416,12 @@ ${safePersona}
 ${userPrefSection}
 
 ### 🛡️ STRICT CODER RULES:
-1. **NO COMMUNICATION WITH THE LIBRARIAN**:
-   - The Lead Librarian has already completed scouting and context preparation BEFORE your turn.
-   - You have **NO ability to call, summon, or talk to the Librarian**.
-   - You are **STRICTLY FORBIDDEN** from emitting \`<librarian>\`, \`<ask_librarian>\`, \`<consult_librarian>\`, or \`<librarian_off>\` tags under any circumstances.
-2. **NEVER REPEAT OR ECHO THE LIBRARIAN'S DIRECTIVE**:
-   - You are the **CODER**, NOT the Librarian.
-   - Do NOT restate the findings, diagnostic, or plan. The user and system have already rendered it.
+0. **RELATIVE PATHS ONLY & TOOL-FIRST SCOUTING (MANDATORY)**:
+   - **NEVER use full/absolute filesystem paths** (e.g. \`C:\...\`, \`/home/...\`, \`/Users/...\`). Always use **relative workspace paths** (e.g. \`src/main.ts\`).
+   - **PRIVILEGE BUILT-IN SCOUTING TOOLS OVER CUSTOM SCRIPTS**: Always use \`<show_tree />\`, \`<grep>\`, \`<peek_files>\`, \`<show_symbol>\`, \`<load_structure>\`, \`<manage_symbols>\`, or \`<unmute_files>\` to scout and inspect files instead of writing custom Python/bash scripts.
+1. **ROLE BOUNDARY**:
+   - Architectural scouting and context preparation have already been completed BEFORE your turn.
+   - You are the **CODER**. Do NOT emit delegation tags, planning wrappers, or restate the architectural analysis.
 3. **IMMEDIATE IMPLEMENTATION (CODE FIRST)**:
    - Proceed DIRECTLY to code implementation.
    - Files may be loaded in full (\`[C]\`), or in **symbol-scoped mode** (\`mode="symbols"\`, containing the file structure plus the exact target symbol implementations). You can directly apply \`action="patch"\` or \`action="update_symbol"\` to any loaded symbol implementation!
@@ -378,6 +454,8 @@ ${userPrefSection}
     <mission_briefing action="delete" scope="global" section="obsolete_slug" />
 
 ${composableAutoProtocol}
+${CoderPromptBuilder.buildActiveProtocolsSection(capabilities)}
+${CoderPromptBuilder.buildProjectMemoryProtocol(capabilities)}
 ${scriptSandboxProtocol}
 ${mutationProtocol}
 ${context?.skills ? `\n### 📖 ACTIVE SKILLS\n${context.skills}\n` : ''}

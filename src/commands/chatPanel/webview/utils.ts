@@ -13,8 +13,10 @@ export function scrollMessagesToBottom(messagesDiv: HTMLElement | null, smooth: 
 
     const lastMsg = messagesDiv.querySelector('#chat-messages-container > .message-wrapper:last-of-type') as HTMLElement | null;
     if (lastMsg) {
-        const lastMsgBottom = lastMsg.offsetTop + lastMsg.offsetHeight + 12;
-        const clampedToLastMsg = Math.max(0, lastMsgBottom - messagesDiv.clientHeight);
+        const msgRect = lastMsg.getBoundingClientRect();
+        const containerRect = messagesDiv.getBoundingClientRect();
+        const relativeBottom = (msgRect.bottom - containerRect.top) + messagesDiv.scrollTop + 12;
+        const clampedToLastMsg = Math.max(0, relativeBottom - messagesDiv.clientHeight);
         targetTop = Math.min(maxScroll, clampedToLastMsg);
     }
 

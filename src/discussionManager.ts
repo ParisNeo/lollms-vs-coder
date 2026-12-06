@@ -384,13 +384,18 @@ export class DiscussionManager {
             const data = JSON.parse(jsonString);
 
             // Migration: Ensure mandatory arrays exist
-                if (!data.messages) data.messages =[];
-                if (!data.importedSkills) data.importedSkills =[];
-                if (!data.mutedFiles) data.mutedFiles = [];
-                if (!data.mutedTools) data.mutedTools = [];
-                if (!data.mutedSkills) data.mutedSkills = [];
-                if (!data.mutedDiagrams) data.mutedDiagrams = [];
+                if (!Array.isArray(data.messages)) data.messages = [];
+                if (!Array.isArray(data.importedSkills)) data.importedSkills = [];
+                if (!Array.isArray(data.importedTools)) data.importedTools = [];
+                if (!Array.isArray(data.mutedFiles)) data.mutedFiles = [];
+                if (!Array.isArray(data.mutedTools)) data.mutedTools = [];
+                if (!Array.isArray(data.mutedSkills)) data.mutedSkills = [];
+                if (!Array.isArray(data.mutedDiagrams)) data.mutedDiagrams = [];
                 if (!data.capabilities) data.capabilities = this.getLastCapabilities();
+                // Ensure the capabilities' array fields are real arrays so downstream spreads never hit `undefined`.
+                if (!Array.isArray(data.capabilities.mutedFiles)) {
+                    data.capabilities.mutedFiles = [...data.mutedFiles];
+                }
 
                 return data;
         } catch (error) { 

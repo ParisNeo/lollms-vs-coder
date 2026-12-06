@@ -60,50 +60,7 @@ export class CoderPromptBuilder {
                 : '- **Auto-Apply Patches (ON)**: Your `<file path="..." action="write|patch|update_symbol|delete_code">` mutations are automatically applied to disk. **Do NOT run scripts just to check if a patch was applied**—on the next turn, the updated file contents (including `update_symbol` edits) are already refreshed and visible in your `LOADED FILE CONTENTS` context.');
         }
         if (autoScouting) {
-            // 🚫 HUD-AWARE SCOUTING TAGS: Only advertise tags that are actually enabled in the HUD.
-            // Disabled tags (e.g. GREP or SPARQL toggled off) must NEVER be shown to the LLM,
-            // otherwise it retries them in a loop and wastes turns.
-            const grepEnabled = capabilities.grepEnabled !== false;
-            const sparqlEnabled = capabilities.sparqlEnabled !== false;
-            const peekEnabled = !isSparseMode && capabilities.peekEnabled === true;
-
-            const enabledScoutingTags = isSparseMode
-                ? [
-                    '`<get_tree />`',
-                    '`<show_file path="..." mode="full|symbols" />`',
-                    '`<note scratchpad>`'
-                ]
-                : [
-                    '`<read path="..." mode="overview|full|symbol|range" />`',
-                    '`<unmute_files>`',
-                    '`<load_structure>`',
-                    '`<show_symbol>`',
-                    '`<manage_symbols>`',
-                    '`<list_context />`',
-                    '`<note scratchpad>`',
-                    '`<add_files_to_context>`'
-                ];
-            if (grepEnabled) enabledScoutingTags.push('`<grep>`');
-            if (sparqlEnabled) enabledScoutingTags.push('`<sparql>`');
-            if (peekEnabled) enabledScoutingTags.push('`<peek_files>`');
-
-            lines.push(`- **Auto-Execute Scouting (ON — Unified Tool Calling)**: Use \`<lollms_tool name="..." params='{...}' />\` (or \`<lollms_tool>{"name": "...", "arguments": {...}}</lollms_tool>
-
-\`) for scouting actions, or the corresponding top-level scouting tags (${enabledScoutingTags.join(', ')}). They execute automatically and return results to you in the next turn.`);
-            if (sparqlEnabled) {
-                lines.push(`  - **SPARQL Architecture Graph (\`<sparql>\`)**: Query the codebase ontology (classes: \`s:SourceFile\`, \`s:ClassDefinition\`, \`s:FunctionDefinition\`, \`s:MethodDefinition\`, \`s:APIRoute\`; predicates: \`s:containsEntity\`, \`s:importsModule\`, \`s:invokesFunction\`, \`s:inheritsFrom\`) before loading full files:\n    \`<sparql>SELECT ?entity ?file WHERE { ?file s:containsEntity ?entity . ?entity a s:ClassDefinition } LIMIT 25</sparql>
-
-\``);
-            }
-
-            const forbiddenScoutingTags: string[] = [];
-            if (!grepEnabled) forbiddenScoutingTags.push('`<grep>`');
-            if (!sparqlEnabled) forbiddenScoutingTags.push('`<sparql>`');
-            if (!isSparseMode && !peekEnabled) forbiddenScoutingTags.push('`<peek_files>`');
-            if (forbiddenScoutingTags.length > 0) {
-                const isPlural = forbiddenScoutingTags.length > 1;
-                lines.push(`- 🚫 **UNAVAILABLE SCAVENGING TAGS (STRICTLY FORBIDDEN — DEACTIVATED IN HUD)**: ${forbiddenScoutingTags.join(', ')} ${isPlural ? 'are' : 'is'} turned off by the user in the HUD. Emitting ${isPlural ? 'them' : 'it'} will fail and waste a turn. Use only the enabled scouting tags listed above.`);
-            }
+            lines.push(`- **Auto-Execute Scouting (ON — Native Tool Calling)**: Scouting tools are registered natively in your tool definitions and execute automatically, returning results in the next turn.`);
         }
         if (allowCodeIssuing) {
             const shellLang = process.platform === 'win32' ? 'powershell|python|node' : 'bash|python|node';
@@ -280,13 +237,20 @@ RULES:
     public static buildProjectMemoryProtocol(capabilities?: any): string {
         if (capabilities?.projectMemoryEnabled === false) return '';
         return `
-### 🧠 PROJECT MEMORY TIERS (PERSISTENT LEARNING)
-When you discover important, enduring architectural facts, project conventions, or hard-won bug lessons that will help in future sessions, save them using:
-<project_memory action="add" id="short_unique_slug" title="Concise Fact Title">
-Clear, concise technical fact or lesson learned.
+### 🧠 PROJECT MEMORY TIERS (PERSISTENT LEARNING — USE PROACTIVELY)
+You have persistent cross-session Project Memory. **Proactively memorize** high-value, enduring knowledge whenever you encounter:
+1. **Non-obvious invariants & gotchas** (e.g., required internal helpers, silent failure modes, state-mutation rules).
+2. **Root causes of subtle bugs** you diagnosed and fixed, so future sessions never repeat the same mistake.
+3. **Project-specific conventions, build/test commands, or environment quirks**.
+
+Emit a **raw top-level** \`<project_memory>\` tag (never wrapped in backticks):
+<project_memory action="add" id="short_unique_slug" title="Concise Fact Title" category="standards">
+Clear, concise 1-3 sentence technical fact or lesson learned.
 </project_memory>
-- Use \`action="update"\` to reinforce or refine an existing memory ID.
-- Do NOT use \`<project_memory>\` for in-session scouting notes or temporary task state (use \`<note>...</note>\` for that). Save only high-value, permanent cross-session knowledge.
+- **Detect & Update Stale Memories**: If your code changes invalidate or alter a previously hydrated memory, immediately emit \`<project_memory action="update" id="existing_id" title="...">updated fact</project_memory>
+
+\` (or \`action="delete"\` if obsolete).
+- Do NOT use \`<project_memory>\` for temporary in-session scouting notes or task status (use \`<note>...</note>\` for that).
 `;
     }
 
@@ -350,7 +314,7 @@ ${userPrefSection}
 ### 🛡️ STRICT CODER RULES:
 0. **RELATIVE PATHS ONLY & TOOL-FIRST SCOUTING (MANDATORY)**:
    - **NEVER use full/absolute filesystem paths** (e.g. \`C:\...\`, \`/home/...\`, \`/Users/...\`). Always use **relative workspace paths** (e.g. \`src/main.ts\`).
-   - **PRIVILEGE BUILT-IN SCOUTING TOOLS OVER CUSTOM SCRIPTS**: Always use \`<show_tree />\`, \`<grep>\`, \`<peek_files>\`, \`<show_symbol>\`, \`<load_structure>\`, \`<manage_symbols>\`, or \`<unmute_files>\` to scout and inspect files instead of writing custom Python/bash scripts.
+   - **PRIVILEGE BUILT-IN SCOUTING TOOLS OVER CUSTOM SCRIPTS**: Always use your registered native scouting tools (\`get_tree\`, \`show_file\`, \`grep_search\`, \`show_symbol\`, \`query_architecture\`, etc.) to scout and inspect files instead of writing custom Python/bash scripts.
 1. **FORBIDDEN TO WRITE TO FILES YOU DO NOT SEE**:
    - You may ONLY modify files loaded under 'LOADED FILE CONTENTS' [C] **OR** specific symbols whose implementation is already loaded in \`mode="symbols"\` (you do NOT need the full file to update already-loaded symbols via \`action="update_symbol"\` or \`action="patch"\`).
    - The ONLY exception is creating a **brand-new file** that does not exist on disk using \`<file path="..." action="write">\`${capabilities?.fileDelete !== false ? ' or proposing deletion of obsolete project files during refactoring using `<delete_files>`' : ''}.

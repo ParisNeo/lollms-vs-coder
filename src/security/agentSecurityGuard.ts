@@ -346,7 +346,9 @@ export class AgentSecurityGuard {
                 };
             }
 
-            if (path.isAbsolute(candidate) || /^[A-Za-z]:[\\/]/.test(candidate)) {
+            const isWindowsDrivePath = /^[A-Za-z]:[\\/]/.test(candidate);
+            const isKnownUnixRoot = /^\/(?:etc|var|usr|bin|sbin|root|home|opt|proc|sys|tmp|mnt|Volumes|Users|Library|Applications|System)(?:\/|$)/i.test(candidate);
+            if (isWindowsDrivePath || isKnownUnixRoot) {
                 if (roots.length > 0 && !AgentSecurityGuard.isPathInsideRoots(candidate, roots)) {
                     return {
                         valid: false,

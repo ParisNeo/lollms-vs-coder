@@ -36,12 +36,14 @@ export async function handleExtensionMessage(event: MessageEvent) {
                 if (dom.welcomeMessage) {
                     dom.welcomeMessage.style.display = 'none';
                 }
-                addMessage(message.message);
-                if (dom.messagesDiv) {
-                    scrollMessagesToBottom(dom.messagesDiv);
-                    requestAnimationFrame(() => scrollMessagesToBottom(dom.messagesDiv));
-                    setTimeout(() => scrollMessagesToBottom(dom.messagesDiv), 50);
-                    setTimeout(() => scrollMessagesToBottom(dom.messagesDiv), 200);
+                {
+                    const wasAtBottom = !dom.messagesDiv || isScrolledToBottom(dom.messagesDiv) || message.message?.role === 'user';
+                    addMessage(message.message);
+                    if (dom.messagesDiv && wasAtBottom) {
+                        scrollMessagesToBottom(dom.messagesDiv);
+                        requestAnimationFrame(() => scrollMessagesToBottom(dom.messagesDiv));
+                        setTimeout(() => scrollMessagesToBottom(dom.messagesDiv), 50);
+                    }
                 }
                 break;
             case 'startCountdown':
@@ -4040,8 +4042,8 @@ export async function handleExtensionMessage(event: MessageEvent) {
                         // We use a custom configuration for the sanitizer to allow data-uri images in the preview
                         const previewHtml = (window as any).marked.parse(content);
                         dom.contextViewerDisplay.innerHTML = (window as any).DOMPurify.sanitize(previewHtml, {
-                            ADD_TAGS: ['img', 'span', 'i'],
-                            ADD_ATTR: ['src', 'style', 'class'],
+                            ADD_TAGS: ['img', 'span', 'i', 'details', 'summary', 'b', 'strong'],
+                            ADD_ATTR: ['src', 'style', 'class', 'open'],
                             ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto|ftp|tel|file):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i // Default
                         });
 

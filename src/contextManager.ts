@@ -888,15 +888,25 @@ private _cachedTreeString: string | null = null;
 
       const childIndent = indent + '    ';
 
+      const isEmptyFile = (relP: string): boolean => {
+        try {
+          const st = fs.statSync(path.join(baseFolder.uri.fsPath, relP));
+          return st.isFile() && st.size <= 5;
+        } catch {
+          return false;
+        }
+      };
+
       // 1. ACTIVE / MUTED FILES: Rendered individually on distinct lines with clear markers
       // This completely eliminates attention-blur and prevents cross-file patch confusion!
       for (const af of activeFiles) {
-        lines.push(`${childIndent}├── ${af.fileName} ${af.tag}`);
+        const emptyTag = isEmptyFile(af.filePath) ? ' [EMPTY]' : '';
+        lines.push(`${childIndent}├── ${af.fileName} ${af.tag}${emptyTag}`);
       }
 
       // 2. COLD / UNMARKED FILES: Compacted together to save vertical space
       if (coldFiles.length > 0) {
-        const coldNames = coldFiles.map(c => c.fileName);
+        const coldNames = coldFiles.map(c => isEmptyFile(c.filePath) ? `${c.fileName} [EMPTY]` : c.fileName);
         if (coldNames.length <= coldLimit) {
           lines.push(`${childIndent}└── [${coldNames.join(', ')}]`);
         } else {
@@ -2335,25 +2345,30 @@ private _cachedTreeString: string | null = null;
         }
         return htmlRes.definitions;
       }
-      const symbols = await vscode.commands.executeCommand<vscode.DocumentSymbol[]>('vscode.executeDocumentSymbolProvider', uri);
-      if (!symbols || symbols.length === 0) {
-        // Fallback regex extraction for large files or when language server is not ready
+      const extractRegexFallback = async (): Promise<string> => {
         try {
           const bytes = await vscode.workspace.fs.readFile(uri);
           const text = Buffer.from(bytes).toString('utf8');
           const lines = text.split(/\r?\n/);
           const fallbackDefs: string[] = [];
-          const defRe = /^\s*(?:(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:class|interface|enum|function|def)\s+[A-Za-z_$][\w$]*)/;
+          const defRe = /^([ \t]*)(?:(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:class|interface|enum|function|def|type)\s+[A-Za-z_$][\w$]*)/;
           for (let i = 0; i < lines.length; i++) {
-            if (defRe.test(lines[i])) {
-              fallbackDefs.push(`L${i + 1}: ${lines[i].trim()}`);
+            const m = lines[i].match(defRe);
+            if (m) {
+              fallbackDefs.push(`${m[1]}L${i + 1}: ${lines[i].trim()}`);
             }
           }
           if (fallbackDefs.length > 0) {
             return fallbackDefs.join('\n');
           }
         } catch {}
-        return "(No definitions found)";
+        return '';
+      };
+
+      const symbols = await vscode.commands.executeCommand<vscode.DocumentSymbol[]>('vscode.executeDocumentSymbolProvider', uri);
+      if (!symbols || symbols.length === 0) {
+        const fb = await extractRegexFallback();
+        return fb || "(No definitions found)";
       }
 
       const formatSymbol = (symbol: vscode.DocumentSymbol, indent: string = ''): string => {
@@ -2380,7 +2395,13 @@ private _cachedTreeString: string | null = null;
 
       let definitions = '';
       for (const symbol of symbols) definitions += formatSymbol(symbol);
-      const result = definitions.trim() || "(No significant definitions found)";
+      let result = definitions.trim();
+      if (!result) {
+        result = await extractRegexFallback();
+      }
+      if (!result) {
+        result = "(No significant definitions found)";
+      }
       if (stat) {
         if (this._definitionsCache.size >= 100) {
           const oldest = this._definitionsCache.keys().next().value;
@@ -2991,7 +3012,13 @@ ${text.substring(0, 10000)}`;
         includePattern = `${dirPart}*.{${exts.map(e => e.replace(/^\./, '')).join(',')}}`;
       }
     } else if (options.include) {
-      includePattern = options.include.includes('*') ? options.include : `**/${options.include}/**`;
+      const incParts = options.include.split(',').map(p => p.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean);
+      const globs = incParts.map(p => {
+        if (p.includes('*')) return p;
+        const clean = p.replace(/\/+$/, '');
+        return /\.[a-zA-Z0-9_-]+$/.test(clean) ? `**/${clean}` : `**/${clean}/**`;
+      });
+      includePattern = globs.length === 1 ? globs[0] : `{${globs.join(',')}}`;
     }
 
     let candidateUris: vscode.Uri[] = [];

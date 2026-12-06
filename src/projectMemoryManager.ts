@@ -1064,6 +1064,22 @@ ${memoryLines.trim()}
 
             if (e.importance >= 90) decayPenalty = 0.1; // Rules/Standards are protected
 
+            // Detect stale memories referencing deleted files on disk
+            const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+            if (wsRoot && e.category !== 'tag' && e.category !== 'concept') {
+                const fileRefs = (e.content || '').match(/\b[a-zA-Z0-9_\-/]+\.(?:ts|tsx|js|jsx|py|rs|go|java|cpp|c|h|json|yaml|yml|md)\b/g) || [];
+                if (fileRefs.length > 0) {
+                    const fsMod = require('fs');
+                    const anyExists = fileRefs.some(ref => {
+                        const candidate = path.join(wsRoot, ref);
+                        return fsMod.existsSync(candidate);
+                    });
+                    if (!anyExists && fileRefs.every(ref => ref.includes('/'))) {
+                        decayPenalty = 100; // All referenced relative paths were deleted -> purge stale memory
+                    }
+                }
+            }
+
             const newImp = Math.max(0, oldImp - decayPenalty);
 
             // Determine if this engram is going to be audited in Phase 2
@@ -1460,7 +1476,7 @@ Your goal is to perform a detailed semantic audit to merge them.
     public async processTags(content: string): Promise<void> {
         // Exclude markdown code blocks before processing
         const cleanContent = content.replace(/```[\s\S]*?```|`[^`\n\r]+`/g, '');
-        const memoryRegex = /^[ \t]*<project_memory\s+([^>]*?)>([\s\S]*?)<\/project_memory>/gim;
+        const memoryRegex = /<project_memory\s+([^>]*?)>([\s\S]*?)<\/project_memory>/gim;
         let match;
         while ((match = memoryRegex.exec(cleanContent)) !== null) {
             const attrStr = match[1];
@@ -1475,7 +1491,7 @@ Your goal is to perform a detailed semantic audit to merge them.
 
             const { action, id, title, importance, category, predicates } = attrs;
             if (action && id) {
-                const imp = importance ? parseFloat(importance) : 1.0;
+                const imp = importance ? parseFloat(importance) : undefined;
 
                 let parsedPreds = undefined;
                 if (predicates) {

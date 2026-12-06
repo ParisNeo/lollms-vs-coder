@@ -37,10 +37,32 @@ export interface LollmsConfig {
   serverBindings?: ServerBinding[];
 }
 
+export interface NativeToolDefinition {
+  type: 'function';
+  function: {
+    name: string;
+    description: string;
+    parameters: Record<string, any>;
+  };
+}
+
+export interface NativeToolCall {
+  id: string;
+  name: string;
+  arguments: Record<string, any>;
+}
+
 export interface ChatMessage {
   id?: string;
-  role: 'user' | 'assistant' | 'system';
+  role: 'user' | 'assistant' | 'system' | 'tool';
   content: string | any[];
+  tool_calls?: Array<{
+    id: string;
+    type: 'function';
+    function: { name: string; arguments: string };
+  }>;
+  tool_call_id?: string;
+  name?: string;
   startTime?: number;
   timestamp?: number;
   model?: string;
@@ -1156,7 +1178,16 @@ export class LollmsAPI {
     onChunk?: ((chunk: string) => void) | null,
     signal?: AbortSignal,
     modelOverride?: string,
-    options?: { thinking?: boolean, capabilities?: any, temperature?: number, maxTokens?: number, max_tokens?: number, reasoningEffort?: 'none' | 'low' | 'medium' | 'high' | 'max' }
+    options?: {
+      thinking?: boolean;
+      capabilities?: any;
+      temperature?: number;
+      maxTokens?: number;
+      max_tokens?: number;
+      reasoningEffort?: 'none' | 'low' | 'medium' | 'high' | 'max';
+      tools?: NativeToolDefinition[];
+      onToolCalls?: (toolCalls: NativeToolCall[]) => void;
+    }
   ): Promise<string> {
     const resolved = this.resolveBindingForModel(modelOverride);
     const targetBinding = resolved.binding;
@@ -1238,10 +1269,14 @@ export class LollmsAPI {
             }
         }
 
-        return {
+        const msgOut: any = {
             role: m.role === 'system' && (backend === 'anthropic' || backend === 'google') ? 'user' : m.role,
             content: content
         };
+        if (m.tool_calls) msgOut.tool_calls = m.tool_calls;
+        if (m.tool_call_id) msgOut.tool_call_id = m.tool_call_id;
+        if (m.name) msgOut.name = m.name;
+        return msgOut;
     });
 
     // 🛡️ DEFENSIVE PAYLOAD NORMALIZATION: Ensure at least one 'user' message exists across all backends
@@ -1354,6 +1389,9 @@ export class LollmsAPI {
             messages: ollamaMessages, 
             stream
         };
+        if (options?.tools && options.tools.length > 0) {
+            body.tools = options.tools;
+        }
         const ollamaOpts: any = {};
         if (options?.temperature !== undefined) {
             ollamaOpts.temperature = options.temperature;
@@ -1419,6 +1457,13 @@ export class LollmsAPI {
             stream,
             max_tokens: reqMaxTokens && reqMaxTokens > 0 ? reqMaxTokens : 4096
         };
+        if (options?.tools && options.tools.length > 0) {
+            body.tools = options.tools.map(t => ({
+                name: t.function.name,
+                description: t.function.description,
+                input_schema: t.function.parameters || { type: 'object', properties: {} }
+            }));
+        }
         if (options?.temperature !== undefined) {
             body.temperature = options.temperature;
         }
@@ -1439,6 +1484,10 @@ export class LollmsAPI {
             messages: sanitizedMessages, 
             stream
         };
+        if (options?.tools && options.tools.length > 0) {
+            body.tools = options.tools;
+            body.tool_choice = 'auto';
+        }
         if (options?.temperature !== undefined) {
             body.temperature = options.temperature;
         }
@@ -1566,6 +1615,8 @@ export class LollmsAPI {
             let fullResponse = '';
             let buffer = '';
             const decoder = new TextDecoder();
+            const streamedToolCalls = new Map<number, { id: string; name: string; argsStr: string }>();
+            const collectedToolCalls: NativeToolCall[] = [];
 
             let isStreamingReasoning = false;
 
@@ -1607,6 +1658,19 @@ export class LollmsAPI {
                     try {
                         if (backend === 'ollama') {
                             const data = JSON.parse(trimmed);
+                            if (Array.isArray(data.message?.tool_calls)) {
+                                for (const tc of data.message.tool_calls) {
+                                    if (tc?.function?.name) {
+                                        collectedToolCalls.push({
+                                            id: tc.id || `call_${Date.now()}_${collectedToolCalls.length}`,
+                                            name: tc.function.name,
+                                            arguments: typeof tc.function.arguments === 'string'
+                                                ? JSON.parse(tc.function.arguments || '{}')
+                                                : (tc.function.arguments || {})
+                                        });
+                                    }
+                                }
+                            }
                             if (data.message?.thinking) {
                                 content = data.message.thinking;
                                 isReasoningChunk = true;
@@ -1635,6 +1699,16 @@ export class LollmsAPI {
                                 const data = JSON.parse(raw);
                                 const delta = data.choices?.[0]?.delta;
                                 if (delta) {
+                                    if (Array.isArray(delta.tool_calls)) {
+                                        for (const tc of delta.tool_calls) {
+                                            const idx = typeof tc.index === 'number' ? tc.index : 0;
+                                            const existing = streamedToolCalls.get(idx) || { id: tc.id || `call_${Date.now()}_${idx}`, name: '', argsStr: '' };
+                                            if (tc.id) existing.id = tc.id;
+                                            if (tc.function?.name) existing.name += tc.function.name;
+                                            if (tc.function?.arguments) existing.argsStr += tc.function.arguments;
+                                            streamedToolCalls.set(idx, existing);
+                                        }
+                                    }
                                     if (delta.reasoning_content !== undefined && delta.reasoning_content !== null) {
                                         content = delta.reasoning_content;
                                         isReasoningChunk = true;
@@ -1659,10 +1733,14 @@ export class LollmsAPI {
 
                         // Wrap streaming reasoning tokens in <think> tags so the UI renders them live
                         if (isReasoningChunk && !isStreamingReasoning) {
-                            formattedContent = `<think>\n${content}`;
+                            formattedContent = /^<(?:think|thinking|thought|analysis|reasoning)\b[^>]*>/i.test(content.trimStart())
+                                ? content
+                                : `<think>\n${content}`;
                             isStreamingReasoning = true;
                         } else if (!isReasoningChunk && isStreamingReasoning && content.trim().length > 0) {
-                            formattedContent = `\n</think>\n\n${content}`;
+                            formattedContent = /^<\/(?:think|thinking|thought|analysis|reasoning)\s*>/i.test(content.trimStart())
+                                ? content
+                                : `\n</think>\n\n${content}`;
                             isStreamingReasoning = false;
                         }
 
@@ -1691,6 +1769,18 @@ export class LollmsAPI {
                     onChunk(closeTag);
                 }
             }
+
+            if (streamedToolCalls.size > 0) {
+                for (const [, tc] of Array.from(streamedToolCalls.entries()).sort((a, b) => a[0] - b[0])) {
+                    if (!tc.name) continue;
+                    let parsedArgs: Record<string, any> = {};
+                    try { parsedArgs = JSON.parse(tc.argsStr || '{}'); } catch {}
+                    collectedToolCalls.push({ id: tc.id, name: tc.name, arguments: parsedArgs });
+                }
+            }
+            if (collectedToolCalls.length > 0 && typeof options?.onToolCalls === 'function') {
+                options.onToolCalls(collectedToolCalls);
+            }
             } finally {
                 controller.signal.removeEventListener('abort', onStreamAbort);
                 signal?.removeEventListener('abort', onStreamAbort);
@@ -1711,10 +1801,35 @@ export class LollmsAPI {
         } else {
             const data = await response.json();
             let resultText = "";
+            const unaryToolCalls: NativeToolCall[] = [];
             if (backend === 'ollama') {
                 resultText = data.message?.content || data.message?.thinking || data.response || '';
+                if (Array.isArray(data.message?.tool_calls)) {
+                    for (const tc of data.message.tool_calls) {
+                        if (tc?.function?.name) {
+                            unaryToolCalls.push({
+                                id: tc.id || `call_${Date.now()}_${unaryToolCalls.length}`,
+                                name: tc.function.name,
+                                arguments: typeof tc.function.arguments === 'string'
+                                    ? JSON.parse(tc.function.arguments || '{}')
+                                    : (tc.function.arguments || {})
+                            });
+                        }
+                    }
+                }
             } else if (backend === 'anthropic') {
                 resultText = data.content?.[0]?.text || data.content?.[0]?.thinking || '';
+                if (Array.isArray(data.content)) {
+                    for (const block of data.content) {
+                        if (block?.type === 'tool_use' && block.name) {
+                            unaryToolCalls.push({
+                                id: block.id || `call_${Date.now()}_${unaryToolCalls.length}`,
+                                name: block.name,
+                                arguments: block.input || {}
+                            });
+                        }
+                    }
+                }
             } else if (backend === 'google') {
                 resultText = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
             } else {
@@ -1725,6 +1840,22 @@ export class LollmsAPI {
                              choice?.message?.thought || 
                              choice?.text || 
                              '';
+                if (Array.isArray(choice?.message?.tool_calls)) {
+                    for (const tc of choice.message.tool_calls) {
+                        if (tc?.function?.name) {
+                            let parsedArgs: Record<string, any> = {};
+                            try { parsedArgs = JSON.parse(tc.function.arguments || '{}'); } catch {}
+                            unaryToolCalls.push({
+                                id: tc.id || `call_${Date.now()}_${unaryToolCalls.length}`,
+                                name: tc.function.name,
+                                arguments: parsedArgs
+                            });
+                        }
+                    }
+                }
+            }
+            if (unaryToolCalls.length > 0 && typeof options?.onToolCalls === 'function') {
+                options.onToolCalls(unaryToolCalls);
             }
 
             // Record transaction to billing database

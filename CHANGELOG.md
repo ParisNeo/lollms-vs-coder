@@ -4,6 +4,10 @@ Of course! Here is the updated changelog for version **0.3.7**, incorporating th
 
 All notable changes to the "Lollms VS Coder" extension will be documented in this file.
 
+## [2026-12-06 15:34]
+
+- `Fix version bump and update chat panel components to improve web view interaction`
+
 ## [2026-12-06 00:02]
 
 - Bump lollms package to v1.1.24; enhance interactive form detection for chatPanel

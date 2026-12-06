@@ -1735,8 +1735,16 @@ If you need to modify files, privilege using <unmute_files> to recover full cont
     }
     this._discussionCapabilities = { ...this._discussionCapabilities, ...normalizedPartial };
     if (partial.mutedFiles !== undefined && this._currentDiscussion) {
-        this._currentDiscussion.mutedFiles = [...partial.mutedFiles];
-        this._discussionCapabilities.mutedFiles = [...partial.mutedFiles];
+        const safeMutedFiles = Array.isArray(partial.mutedFiles) ? [...partial.mutedFiles] : [];
+        this._currentDiscussion.mutedFiles = safeMutedFiles;
+        this._discussionCapabilities.mutedFiles = [...safeMutedFiles];
+    }
+    // Guard against `mutedFiles: undefined` leaking into the long-lived capabilities object
+    // (spread merge above copies undefined keys); every later `[...capabilities.mutedFiles]` would throw "not iterable".
+    if (!Array.isArray(this._discussionCapabilities.mutedFiles)) {
+        this._discussionCapabilities.mutedFiles = Array.isArray(this._currentDiscussion?.mutedFiles)
+            ? [...this._currentDiscussion!.mutedFiles!]
+            : [];
     }
 
     // --- GLOBAL WORKSPACE SYNC ---
@@ -5468,10 +5476,7 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
         const maxTurnsLimit = (this._discussionCapabilities as any).autoMaxRounds || 12;
         const completedDynamicActions: string[] = [];
 
-        let consecutiveFailsCount = 0;
-        const maxFailsAllowed = 3;
         let lastExecutedFingerprint = "";
-        const executedFingerprintCounts = new Map<string, number>();
         const fileActivationCounts = new Map<string, number>();
         const cutByCompressionFiles = new Set<string>();
         let consecutiveCompressionLoopCount = 0;
@@ -5668,9 +5673,28 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
                         } catch {}
                     }
                 }
-                const combinedSparseText = (history.length === 0 && sparseHeader)
-                    ? `${sparseHeader}\n\n${sparsePromptStr}`.trim()
+                let sparseMemoriesToHydrate = "";
+                if (projectMemory && projectMemory.trim()) {
+                    const historyTextBlob = history
+                        .map(m => typeof m.content === 'string' ? m.content : (Array.isArray(m.content) ? m.content.map((p: any) => p?.text || '').join('\n') : ''))
+                        .join('\n');
+                    if (!historyTextBlob.includes(projectMemory.trim())) {
+                        sparseMemoriesToHydrate = projectMemory.trim();
+                    }
+                }
+
+                const sparseBaseHeader = [
+                    missionBriefingText ? `#### 🎯 MISSION BRIEFING & PROJECT-WIDE MEMORY\n${missionBriefingText}` : "",
+                    knowledgeText ? `#### 🏛️ CODE KNOWLEDGE (KNOWLEDGE.md)\n${knowledgeText}` : ""
+                ].filter(Boolean).join('\n\n');
+
+                let combinedSparseText = (history.length === 0 && sparseBaseHeader)
+                    ? `${sparseBaseHeader}\n\n${sparsePromptStr}`.trim()
                     : sparsePromptStr.trim();
+
+                if (sparseMemoriesToHydrate) {
+                    combinedSparseText = `${combinedSparseText}\n\n${sparseMemoriesToHydrate}`.trim();
+                }
 
                 let sparsePayload: any = combinedSparseText;
                 const attachedPromptImages = promptImages.map((p: any) => ({
@@ -5850,7 +5874,7 @@ The user has CONFIRMED and VALIDATED your plan.
         let currentContextPayload = contextData;
         let loopTransientTurns: ChatMessage[] = [];
         let loopMessages: ChatMessage[] = buildLoopMessages(currentContextPayload, false);
-        const cachedSparseBaseMessages: ChatMessage[] | null = isSparseMode ? loopMessages.map(m => ({ ...m })) : null;
+        let cachedSparseBaseMessages: ChatMessage[] | null = isSparseMode ? loopMessages.map(m => ({ ...m })) : null;
         let cachedSparseSystemPrompt: string | null = null;
         if (isSparseMode) {
             if (!this._currentDiscussion.llmHistory) {
@@ -5953,13 +5977,7 @@ The user has CONFIRMED and VALIDATED your plan.
             };
             roundSummaries.push(roundEntry);
 
-            if (consecutiveFailsCount >= maxFailsAllowed) {
-                const finalErrorMsg = `\n\n🛑 **ASSISTANT TERMINATED**: Exceeded maximum self-correction retries (${maxFailsAllowed}). Please adjust your prompt.`;
-                currentFullResponseBuffer += finalErrorMsg;
-                fullResponse = currentFullResponseBuffer;
-                await this.updateMessageContent(assistantMessageId, currentFullResponseBuffer);
-                return;
-            }
+
 
             const roundStartTime = Date.now();
             const roundInputChars = loopMessages.reduce((sum, m) => sum + (typeof m.content === 'string' ? m.content.length : 0), 0);
@@ -6016,6 +6034,36 @@ The user has CONFIRMED and VALIDATED your plan.
             let turnResponse = "";
             let turnEndedByTag = false;
             let detectedEndTagStr = "";
+            const nativeToolCalls: Array<{ id: string; name: string; arguments: Record<string, any> }> = [];
+            const nativeTools = (isAutoModeActive && !forceFinalAnswerNoTools && this.agentManager)
+                ? this.agentManager.getTools()
+                    .filter((t: any) => {
+                        if (!t?.name) return false;
+                        if (this._discussionCapabilities.grepEnabled === false && (t.name === 'grep_search' || t.name === 'search_files')) return false;
+                        if (this._discussionCapabilities.sparqlEnabled === false && (t.name === 'query_architecture' || t.name === 'read_code_graph')) return false;
+                        return ['get_tree', 'show_file', 'grep_search', 'show_symbol', 'read_external_file', 'run_tests', 'query_architecture', 'find_files_by_name'].includes(t.name);
+                    })
+                    .map((t: any) => {
+                        const props: Record<string, any> = {};
+                        const required: string[] = [];
+                        for (const p of (t.parameters || [])) {
+                            props[p.name] = {
+                                type: p.type === 'array' ? 'array' : (p.type === 'number' ? 'number' : (p.type === 'boolean' ? 'boolean' : 'string')),
+                                description: p.description || ''
+                            };
+                            if (p.type === 'array') props[p.name].items = { type: 'string' };
+                            if (p.required) required.push(p.name);
+                        }
+                        return {
+                            type: 'function' as const,
+                            function: {
+                                name: t.name,
+                                description: t.description || '',
+                                parameters: { type: 'object', properties: props, required }
+                            }
+                        };
+                    })
+                : undefined;
             const turnStreamController = new AbortController();
             const onParentAbort = () => turnStreamController.abort();
             if (controller.signal.aborted) {
@@ -6046,7 +6094,9 @@ The user has CONFIRMED and VALIDATED your plan.
                 }, turnStreamController.signal, this._currentDiscussion!.model, {
                     capabilities: this._discussionCapabilities,
                     temperature: this._discussionCapabilities.enableTemperature ? this._discussionCapabilities.temperature : undefined,
-                    maxTokens: this._discussionCapabilities.enableMaxTokens ? this._discussionCapabilities.maxTokens : undefined
+                    maxTokens: this._discussionCapabilities.enableMaxTokens ? this._discussionCapabilities.maxTokens : undefined,
+                    tools: nativeTools && nativeTools.length > 0 ? nativeTools : undefined,
+                    onToolCalls: (tcs) => { nativeToolCalls.push(...tcs); }
                 });
             } catch (err: any) {
                 if (turnEndedByTag && !controller?.signal.aborted) {
@@ -6078,6 +6128,10 @@ The user has CONFIRMED and VALIDATED your plan.
                     id: assistantMessageId,
                     buffer: currentFullResponseBuffer
                 });
+            }
+
+            if (this._discussionCapabilities.projectMemoryEnabled !== false && !controller?.signal.aborted) {
+                await this.processProjectMemoryTags(turnResponse);
             }
 
             const finalizeAndSaveTurn = async (textToPersist?: string, llmContentOverride?: string) => {
@@ -6224,6 +6278,15 @@ The user has CONFIRMED and VALIDATED your plan.
                 }
             }
 
+            for (const tc of nativeToolCalls) {
+                discoveredActions.push({
+                    index: discoveredActions.length,
+                    tag: 'lollms_tool',
+                    params: JSON.stringify({ name: tc.name, arguments: tc.arguments }),
+                    attrStr: ''
+                });
+            }
+
             discoveredActions.sort((a, b) => a.index - b.index);
 
             const prefixBufferBeforeTurn = currentFullResponseBuffer.slice(0, Math.max(0, currentFullResponseBuffer.length - turnResponse.length));
@@ -6350,20 +6413,9 @@ The user has CONFIRMED and VALIDATED your plan.
             }
 
             if (discoveredActions.length > 0 && isAutoModeActive) {
-                const hasNonPeekAction = discoveredActions.some(a => a.tag !== 'peek_files');
-                if (hasNonPeekAction || (turnHasFileUpdates && shouldAutoApplyTurn)) {
-                    for (const key of Array.from(executedFingerprintCounts.keys())) {
-                        if (key.startsWith('peek_files:')) {
-                            executedFingerprintCounts.delete(key);
-                        }
-                    }
-                }
-
                 const batchFingerprint = discoveredActions.map(a => `${a.tag}:${(a.attrStr || '').trim()}:${a.params}`).join('|');
-                const priorFingerprintCount = executedFingerprintCounts.get(batchFingerprint) || 0;
-                const isDuplicateRepetition = (batchFingerprint === lastExecutedFingerprint) || priorFingerprintCount >= 1;
-                lastExecutedFingerprint = batchFingerprint;
-                executedFingerprintCounts.set(batchFingerprint, priorFingerprintCount + 1);
+                const isDuplicateRepetition = !(turnHasFileUpdates && shouldAutoApplyTurn) && batchFingerprint === lastExecutedFingerprint;
+                lastExecutedFingerprint = (turnHasFileUpdates && shouldAutoApplyTurn) ? "" : batchFingerprint;
 
                 await this.updateMessage(assistantMessageId, currentFullResponseBuffer);
 
@@ -7717,7 +7769,6 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                 }
 
                 if (anySuccess) {
-                    consecutiveFailsCount = 0;
                     // Dynamically refresh context payload so next turn sees the newly added files
                     const hasContextChanges = toolModifiedContext || discoveredActions.some(a => 
                         a.tag === 'add_files_to_context' || 
@@ -7810,7 +7861,6 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                     a.tag === 'unpack_directory'
                 );
 
-                const transientTokens = Math.ceil(getTransientChars(loopTransientTurns) / 3.5);
                 const turnProtectedFiles = Array.from(new Set([...activePhaseTargetFiles, ...turnJustAddedFiles, ...Array.from(this._currentPromptAddedFiles)]));
                 const turnBudgetOpt = await this.enforceContextBudgetProtection(
                     currentContextPayload,
@@ -7821,10 +7871,27 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                     turnProtectedFiles,
                     assistantMessageId,
                     processId,
-                    transientTokens
+                    0,
+                    loopTransientTurns
                 );
                 currentContextPayload = turnBudgetOpt.contextData;
                 history = turnBudgetOpt.history;
+                loopTransientTurns = turnBudgetOpt.transientTurns;
+                if (isSparseMode && turnBudgetOpt.historyCompressed) {
+                    cachedSparseBaseMessages = buildLoopMessages(currentContextPayload, false).map(m => ({ ...m }));
+                }
+                if (isSparseMode && turnBudgetOpt.currentTurnCompressed && this._currentDiscussion?.llmHistory) {
+                    const existingLlm = this._currentDiscussion.llmHistory;
+                    const lastUserPromptIdx = currentPromptMessage?.id
+                        ? existingLlm.findIndex(m => m.id === currentPromptMessage!.id)
+                        : -1;
+                    if (lastUserPromptIdx !== -1) {
+                        this._currentDiscussion.llmHistory = [
+                            ...existingLlm.slice(0, lastUserPromptIdx + 1),
+                            ...loopTransientTurns
+                        ];
+                    }
+                }
                 if (turnBudgetOpt.compressionCollapsible && assistantMessageId) {
                     currentFullResponseBuffer += turnBudgetOpt.compressionCollapsible;
                     fullResponse = currentFullResponseBuffer;
@@ -7925,9 +7992,6 @@ Keep each phase focused on a small subset (1–3 files${requestedTargetsList.len
 Respond immediately.`
                 };
                 loopTransientTurns.push({ role: 'assistant', content: stripThinkingTags(turnResponse).trim() }, endTagContinuationMsg);
-                const endTagTransientTokens = Math.ceil(
-                    loopTransientTurns.reduce((sum, m) => sum + (typeof m.content === 'string' ? m.content.length : 0), 0) / 3.5
-                );
                 const endTagBudgetOpt = await this.enforceContextBudgetProtection(
                     currentContextPayload,
                     rawUserPromptText,
@@ -7937,10 +8001,15 @@ Respond immediately.`
                     activePhaseTargetFiles,
                     assistantMessageId,
                     processId,
-                    endTagTransientTokens
+                    0,
+                    loopTransientTurns
                 );
                 currentContextPayload = endTagBudgetOpt.contextData;
                 history = endTagBudgetOpt.history;
+                loopTransientTurns = endTagBudgetOpt.transientTurns;
+                if (isSparseMode && endTagBudgetOpt.historyCompressed) {
+                    cachedSparseBaseMessages = buildLoopMessages(currentContextPayload, false).map(m => ({ ...m }));
+                }
                 if (endTagBudgetOpt.compressionCollapsible && assistantMessageId) {
                     currentFullResponseBuffer += endTagBudgetOpt.compressionCollapsible;
                     fullResponse = currentFullResponseBuffer;
@@ -7962,8 +8031,7 @@ Respond immediately.`
                     ]);
                 await runTurn(isInsideMultiPhaseExecution);
                 return;
-            } else if (isAutoModeActive && roundEntry.patchesFailed.length > 0 && consecutiveFailsCount < maxFailsAllowed && !forceFinalAnswerNoTools) {
-                consecutiveFailsCount++;
+            } else if (isAutoModeActive && roundEntry.patchesFailed.length > 0 && !forceFinalAnswerNoTools) {
                 const failedReport = roundEntry.patchesFailed
                     .map(fp => `- \`${fp.filePath}\`: ${fp.error}`)
                     .join('\n');
@@ -15636,9 +15704,7 @@ ${itemizedReports.join('\n\n---\n\n')}
               .replace(/<file\b([^>]*?)>([\s\S]*?)<\/file>/gi, (m, attrs, body) => {
                   if (body.length <= 500) return m;
                   const lines = body.trim().split('\n');
-                  return `<file${attrs}>\n${lines.slice(0, 3).join('\n')}\n... [${lines.length} lines abbreviated] ...\n${lines.slice(-2).join('\n')}\n</file>
-
-`;
+                  return `<file${attrs}>\n${lines.slice(0, 3).join('\n')}\n... [${lines.length} lines abbreviated] ...\n${lines.slice(-2).join('\n')}\n</file>`;
               })
               .replace(/```[\s\S]*?```/g, (m) => {
                   if (m.length <= 500) return m;
@@ -15717,11 +15783,18 @@ ${itemizedReports.join('\n\n---\n\n')}
           : undefined;
       const nonSkippedUsers = this._currentDiscussion.messages.filter(m => m.role === 'user' && !m.skipInPrompt);
       const latestUserMsg = nonSkippedUsers[nonSkippedUsers.length - 1];
+      const existingLlmHist = this._currentDiscussion.llmHistory || [];
+      const latestUserLlmIdx = latestUserMsg?.id
+          ? existingLlmHist.findIndex(m => m.id === latestUserMsg.id)
+          : -1;
+      const currentTurnLlmTail = latestUserLlmIdx !== -1
+          ? existingLlmHist.slice(latestUserLlmIdx + 1)
+          : (activePlaceholder ? [activePlaceholder] : []);
 
       this._currentDiscussion.llmHistory = [
           ...nextHistory,
           ...(latestUserMsg ? [latestUserMsg] : []),
-          ...(activePlaceholder ? [activePlaceholder] : [])
+          ...currentTurnLlmTail
       ];
 
       // Promote enduring cross-session summary into the project-wide Mission Briefing (keyed so it never piles up)
@@ -15746,10 +15819,9 @@ ${itemizedReports.join('\n\n---\n\n')}
   /**
    * Pre-generation Context Reduction Pipeline:
    * Evaluates outbound tokens against model budget and reduces bloated context via:
-   * 1 - History bottleneck -> compress history up till previous LLM answer.
-   * 2 - File content bottleneck -> convert eligible files to structures (avoiding recently added files).
-   * 3 - Insufficient reduction -> mute files.
-   * 4 - Bloated tree bottleneck -> omit deep/cold folders.
+   * 1 - Prior History bottleneck -> compress history before the user's last prompt (keeping the user's last prompt intact).
+   * 2 - File content / tree bottleneck -> shrink/mute cold files or omit deep folders.
+   * 3 - Current Turn earlier rounds -> compress earlier rounds of the current turn if still over budget (keeping latest round intact).
    * Always informs both the LLM and user what was compressed.
    */
   private async enforceContextBudgetProtection(
@@ -15761,16 +15833,17 @@ ${itemizedReports.join('\n\n---\n\n')}
         protectedFiles: string[] = [],
         currentAssistantMessageId?: string,
         processId?: string,
-        extraOverheadTokens: number = 0
-    ): Promise<{ contextData: ContextResult, history: ChatMessage[], cutFiles: string[], shrunkFiles: string[], mutedFiles: string[], exploded: boolean, initialTotalTokens: number, triggerBudget: number, maxTokens: number, compressionCollapsible?: string }> {
+        extraOverheadTokens: number = 0,
+        transientTurns: ChatMessage[] = []
+    ): Promise<{ contextData: ContextResult, history: ChatMessage[], transientTurns: ChatMessage[], historyCompressed?: boolean, currentTurnCompressed?: boolean, cutFiles: string[], shrunkFiles: string[], mutedFiles: string[], exploded: boolean, initialTotalTokens: number, triggerBudget: number, maxTokens: number, compressionCollapsible?: string }> {
+        const initialTransientTurns = (transientTurns || []).map(m => ({ ...m }));
         if (!this._currentDiscussion || !this._contextManager) {
-            return { contextData: currentContext, history: historyMessages || [], cutFiles: [], shrunkFiles: [], mutedFiles: [], exploded: false, initialTotalTokens: 0, triggerBudget: 128000, maxTokens: 128000 };
+            return { contextData: currentContext, history: historyMessages || [], transientTurns: initialTransientTurns, cutFiles: [], shrunkFiles: [], mutedFiles: [], exploded: false, initialTotalTokens: 0, triggerBudget: 128000, maxTokens: 128000 };
         }
 
         if (this._discussionCapabilities.ignoreContextSize === true) {
-            return { contextData: currentContext, history: historyMessages || [], cutFiles: [], shrunkFiles: [], mutedFiles: [], exploded: false, initialTotalTokens: 0, triggerBudget: Number.MAX_SAFE_INTEGER, maxTokens: Number.MAX_SAFE_INTEGER };
+            return { contextData: currentContext, history: historyMessages || [], transientTurns: initialTransientTurns, cutFiles: [], shrunkFiles: [], mutedFiles: [], exploded: false, initialTotalTokens: 0, triggerBudget: Number.MAX_SAFE_INTEGER, maxTokens: Number.MAX_SAFE_INTEGER };
         }
-
           const maxTokens =
               this._currentDiscussion.lastTokenMetrics?.contextSize ||
               ChatPanel._contextSizeCache.get(targetModel) ||
@@ -15829,18 +15902,15 @@ ${itemizedReports.join('\n\n---\n\n')}
           const fixedOverheadTokens = 3000 + skillsTokens + promptTokens + (imageCount * imgCost) + extraOverheadTokens;
 
           const initialTotalTokens = fixedOverheadTokens + historyTokens + filesTokens + treeTokens;
-          const historyOverCap = historyTokens > historyBudgetTokens && activeHistory.length > 0;
 
-          // If both total context and history cap are under their thresholds, continue immediately
-          if (initialTotalTokens <= triggerBudget && !historyOverCap) {
-              return { contextData: currentContext, history: activeHistory, cutFiles: [], shrunkFiles: [], mutedFiles: [], exploded: false, initialTotalTokens, triggerBudget, maxTokens };
+          // Do not compress while total outbound context is still under the trigger budget
+          if (initialTotalTokens <= triggerBudget) {
+              return { contextData: currentContext, history: activeHistory, transientTurns: initialTransientTurns, cutFiles: [], shrunkFiles: [], mutedFiles: [], exploded: false, initialTotalTokens, triggerBudget, maxTokens };
           }
 
-          this.log(`[Context Compression:${pruningStrategy}] Outbound load (~${initialTotalTokens.toLocaleString()} tok, history ~${historyTokens.toLocaleString()} / ${historyBudgetTokens.toLocaleString()} [${historyMaxPercent}%]) exceeds budget (~${triggerBudget.toLocaleString()} tok / ${maxTokens.toLocaleString()} limit). Starting pruning...`, 'INFO');
+          this.log(`[Context Compression:${pruningStrategy}] Outbound load (~${initialTotalTokens.toLocaleString()} tok, history ~${historyTokens.toLocaleString()} tok) exceeds trigger budget (~${triggerBudget.toLocaleString()} tok / ${maxTokens.toLocaleString()} limit). Starting pruning...`, 'INFO');
           if (processId) {
-              this.processManager.updateDescription(processId, historyOverCap
-                  ? `🗜️ Compressing history (> ${historyMaxPercent}% limit) & optimizing context...`
-                  : `🗜️ Context bloated (${pruningStrategy}): Optimizing context...`);
+              this.processManager.updateDescription(processId, `🗜️ Context bloated (${pruningStrategy}): Optimizing context...`);
               this.updateGeneratingState();
           }
 
@@ -15889,6 +15959,7 @@ ${itemizedReports.join('\n\n---\n\n')}
           };
 
           const runHistoryCompression = async () => {
+              if (this._discussionCapabilities.contextGovernorCropHistory === false) return false;
               if (historyCompressedCount > 0 || activeHistory.length === 0) return false;
               const res = await this.compressHistoryUpTillPreviousAnswer(
                   activeHistory,
@@ -16431,6 +16502,7 @@ ${itemizedReports.join('\n\n---\n\n')}
           return {
               contextData: prunedContext,
               history: activeHistory,
+              transientTurns: initialTransientTurns,
               cutFiles: allCutFilesList,
               shrunkFiles: shrunkFilesList,
               mutedFiles: mutedFilesList,
@@ -17423,12 +17495,28 @@ Generate the surgical fix to resolve these errors.`;
           const idMatch = attrStr.match(/id=["']([^"']+)["']/i);
           const titleMatch = attrStr.match(/title=["']([^"']+)["']/i);
 
-          await this._contextManager.updateMissionBriefing(inner, action, scope, this._currentDiscussion, {
+          const updatedBriefing = await this._contextManager.updateMissionBriefing(inner, action, scope, this._currentDiscussion, {
               category: catMatch ? (catMatch[1].toLowerCase() as any) : undefined,
               section: sectionMatch ? sectionMatch[1].trim() : undefined,
               id: idMatch ? idMatch[1].trim() : undefined,
               title: titleMatch ? titleMatch[1].trim() : undefined
           });
+
+          if (this._currentDiscussion && !this._currentDiscussion.id.startsWith('temp-')) {
+              await this._discussionManager.saveDiscussion(this._currentDiscussion);
+          }
+
+          if (this._panel?.webview && !this._isDisposed) {
+              this._panel.webview.postMessage({
+                  command: 'updateBriefingContent',
+                  text: updatedBriefing
+              });
+              this._panel.webview.postMessage({
+                  command: 'missionBriefingApplied',
+                  action,
+                  scope
+              });
+          }
       }
   }
 

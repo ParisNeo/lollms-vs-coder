@@ -42,7 +42,7 @@ export interface DiscussionCapabilities {
     };
     responseProfileId: string;
     language: string;
-    voice: string;
+    voice?: string;
     explainCode: boolean;
     fileRename: boolean;
     fileDelete: boolean;
@@ -50,7 +50,7 @@ export interface DiscussionCapabilities {
     fileReset: boolean;
     imageGen: boolean;
     enableImages: boolean;
-    enableTTS: boolean;
+    enableTTS?: boolean;
     enableSTT: boolean;
     webSearch: boolean;
     distillWebResults: boolean;
@@ -71,6 +71,9 @@ export interface DiscussionCapabilities {
     gitWorkflow: boolean;
     herdMode: boolean;
     herdParallelGeneration: boolean;
+    multiAgentMode?: boolean;
+    multiAgentMaxRounds?: number;
+    multiAgentBuildOnSite?: boolean;
     thinkingMode: boolean;
     thinkingBudget?: number;
     herdOrchestratorModel?: string;
@@ -129,6 +132,7 @@ export interface DiscussionCapabilities {
     herdPostAnswerCount?: number;
     gitAutoWorkflow?: boolean;
     tokenEconomyMode?: boolean;
+    sparseMode?: boolean;
     fastMode?: boolean;
     ignoreContextSize?: boolean;
     guiState?: {

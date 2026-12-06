@@ -225,13 +225,6 @@ export async function handleExtensionMessage(event: MessageEvent) {
 
                     // Automatically collapse any active Librarian messages at the end of message generation
                     collapseAllLibrarianMessages();
-
-                    // HAL9000: Speak the result only if enabled in capabilities
-                    if (state.capabilities?.enableTTS && typeof (window as any).halSpeak === 'function') {
-                        // Strip markdown and code blocks for cleaner speech
-                        const plainText = message.fullContent.replace(/```[\s\S]*?```/g, '').replace(/[#*`]/g, '');
-                        (window as any).halSpeak(plainText);
-                    }
                 }
                 break;
             case 'updateDrawerSparqlResult':
@@ -843,9 +836,66 @@ export async function handleExtensionMessage(event: MessageEvent) {
                     }
                 }
                 break;
+            case 'updateRoundProgress': {
+                const container = document.getElementById('round-progress-bar-container');
+                const fill = document.getElementById('round-progress-bar-fill') as HTMLElement | null;
+                const label = document.getElementById('round-progress-label');
+                const pctEl = document.getElementById('round-progress-pct');
+                if (container && fill) {
+                    const cur = Math.max(1, Number(message.currentRound) || 1);
+                    const max = Math.max(1, Number(message.maxRounds) || 12);
+                    const pct = Math.min(100, Math.round((cur / max) * 100));
+                    container.style.display = 'flex';
+                    fill.style.width = `${pct}%`;
+                    if (label) label.textContent = `Round ${cur} / ${max}`;
+                    if (pctEl) pctEl.textContent = `${pct}%`;
+                    if (pct >= 85) {
+                        fill.style.backgroundColor = 'var(--vscode-charts-red, #e51400)';
+                    } else if (pct >= 55) {
+                        fill.style.backgroundColor = 'var(--vscode-charts-orange, #e67e22)';
+                    } else {
+                        fill.style.backgroundColor = 'var(--vscode-charts-green, #2ecc71)';
+                    }
+                }
+                break;
+            }
+            case 'appendMessageAlert': {
+                const { messageId, alert } = message;
+                if (!messageId || !alert) break;
+                if (!(state as any).messageAlerts) (state as any).messageAlerts = {};
+                if (!(state as any).messageAlerts[messageId]) (state as any).messageAlerts[messageId] = [];
+                (state as any).messageAlerts[messageId].push(alert);
+
+                const alertsBtn = document.getElementById(`msg-alerts-btn-${messageId}`) as HTMLButtonElement | null;
+                const count = (state as any).messageAlerts[messageId].length;
+                if (alertsBtn) {
+                    alertsBtn.style.display = 'inline-flex';
+                    alertsBtn.innerHTML = `<i class="codicon codicon-shield" style="color:var(--vscode-charts-orange);"></i> Alerts (${count})`;
+                } else {
+                    const pillsSlot = document.getElementById(`msg-action-pills-${messageId}`);
+                    const bar = pillsSlot?.querySelector('.message-bottom-bar');
+                    if (bar) {
+                        const btn = document.createElement('button');
+                        btn.type = 'button';
+                        btn.id = `msg-alerts-btn-${messageId}`;
+                        btn.className = 'code-action-btn secondary-btn msg-open-panel-btn';
+                        btn.style.cssText = 'height:22px; font-size:10px; padding:0 8px; opacity:0.85;';
+                        btn.innerHTML = `<i class="codicon codicon-shield" style="color:var(--vscode-charts-orange);"></i> Alerts (${count})`;
+                        btn.onclick = (e: MouseEvent) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            import('./messageRenderer.js').then(m => m.openMessageActionPanel(messageId, 'alerts'));
+                        };
+                        bar.insertBefore(btn, bar.lastElementChild);
+                    }
+                }
+                break;
+            }
             case 'setGeneratingState':
                 // If we are stopping, explicitly ensure overlays are hidden and finalize any pending streams
                 if (!message.isGenerating) {
+                    const roundBar = document.getElementById('round-progress-bar-container');
+                    if (roundBar) roundBar.style.display = 'none';
                     document.querySelectorAll('.try-fix-failed-btn[data-requesting="true"]').forEach((b: any) => {
                         if (b._fixTimeoutId) {
                             clearTimeout(b._fixTimeoutId);
@@ -1619,6 +1669,10 @@ export async function handleExtensionMessage(event: MessageEvent) {
                     
 
 
+                    const userNameInput = document.getElementById('cap-userName') as HTMLInputElement;
+                    if (userNameInput) {
+                        userNameInput.value = caps.userName || '';
+                    }
                     const userPrefInput = document.getElementById('cap-userPreferences') as HTMLTextAreaElement;
                     const prefProfileSelect = document.getElementById('cap-preferences-profile') as HTMLSelectElement;
                     const prefProfiles = (state as any).userPreferenceProfiles || [];
@@ -1842,6 +1896,15 @@ export async function handleExtensionMessage(event: MessageEvent) {
                     if (dom.herdConfigSection) {
                         dom.herdConfigSection.style.display = caps.herdMode ? 'block' : 'none';
                     }
+
+                    const multiAgentCheck = document.getElementById('cap-multiAgentMode') as HTMLInputElement;
+                    const multiAgentSection = document.getElementById('multi-agent-config-section');
+                    const multiAgentRounds = document.getElementById('cap-multiAgentMaxRounds') as HTMLInputElement;
+                    const multiAgentBuild = document.getElementById('cap-multiAgentBuildOnSite') as HTMLInputElement;
+                    if (multiAgentCheck) multiAgentCheck.checked = !!caps.multiAgentMode;
+                    if (multiAgentSection) multiAgentSection.style.display = caps.multiAgentMode ? 'block' : 'none';
+                    if (multiAgentRounds) multiAgentRounds.value = String(caps.multiAgentMaxRounds || 5);
+                    if (multiAgentBuild) multiAgentBuild.checked = !!caps.multiAgentBuildOnSite;
                     
                     const debugConfig = document.getElementById('debug-config-section');
                     if (debugConfig) {
@@ -1859,6 +1922,9 @@ export async function handleExtensionMessage(event: MessageEvent) {
 
                     const projMemCheck = document.getElementById('cap-projectMemoryEnabled') as HTMLInputElement;
                     if (projMemCheck) projMemCheck.checked = caps.projectMemoryEnabled !== false;
+
+                    const sparseModeCheck = document.getElementById('cap-sparseMode') as HTMLInputElement;
+                    if (sparseModeCheck) sparseModeCheck.checked = !!caps.sparseMode;
 
                     const tokenEconCheck = document.getElementById('cap-tokenEconomyMode') as HTMLInputElement;
                     if (tokenEconCheck) tokenEconCheck.checked = !!caps.tokenEconomyMode;
@@ -2516,11 +2582,6 @@ export async function handleExtensionMessage(event: MessageEvent) {
                         dom.discussionToolsModal.style.setProperty('display', 'flex', 'important');
                         dom.discussionToolsModal.style.setProperty('visibility', 'visible', 'important');
                         dom.discussionToolsModal.style.setProperty('opacity', '1', 'important');
-
-                        // 3. Refresh voices if available
-                        if (typeof (window as any).refreshVoiceList === 'function') {
-                            (window as any).refreshVoiceList();
-                        }
                     } else {
                         console.error("[DEBUG:Handler] FATAL: Discussion settings modal element not found in DOM!");
                         // Fallback: check if the dom.ts getter finds it
@@ -3565,15 +3626,16 @@ export async function handleExtensionMessage(event: MessageEvent) {
 
                             const isMainBtn = btn.id && btn.id.startsWith('apply-btn-');
                             const readyIcon = isDeleteCode
-                                ? 'codicon-diff-removed'
+                                ? 'codicon-trash'
                                 : (isMainBtn
                                     ? (btn.classList.contains('apply-all-btn') ? 'codicon-check-all' : (isPatch ? 'codicon-diff-modified' : 'codicon-tools'))
                                     : (isPatch ? 'codicon-arrow-swap' : 'codicon-tools'));
 
                             if (isUndo || message.rejected) {
                                 btn.classList.remove('applied');
+                                if (isDeleteCode) btn.classList.add('delete-btn');
                                 btn.innerHTML = `<i class="codicon ${readyIcon}"></i>`;
-                                btn.title = "Review Diff & Apply";
+                                btn.title = isDeleteCode ? "Review Diff & Delete Code Block" : "Review Diff & Apply";
                                 if (undoBtn) {
                                     undoBtn.style.display = 'none';
                                     undoBtn.disabled = false;

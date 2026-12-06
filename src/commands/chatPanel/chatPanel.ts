@@ -23,7 +23,8 @@ import {
     arePathsEqual,
     findExplicitEndTag,
     detectInteractiveForm,
-    detectUserInteractionDemand
+    detectUserInteractionDemand,
+    stripToolCallWrapperArtifacts
 } from '../../utils';
 import { LibrarianPromptBuilder } from '../../system_prompts/librarianPrompt';
 
@@ -84,7 +85,7 @@ export class ChatPanel {
   private readonly _services: LollmsServices;
   public readonly _lollmsAPI: LollmsAPI;
   private _contextManager!: ContextManager;
-  private _discussionManager!: DiscussionManager & { context: any };
+  private _discussionManager!: DiscussionManager;
   private _gitIntegration: GitIntegration;
   private _currentDiscussion: Discussion | null = null;
   public agentManager!: AgentManager;
@@ -295,12 +296,13 @@ export class ChatPanel {
 
         // 0. Process Mute, Unmute, and Granular Structure/Definitions Tags (unless already handled by the turn tool loop)
         const isFastMode = !(this._discussionCapabilities.useLibrarian === true && this._discussionCapabilities.contextGovernorEnabled !== false);
+        const isSparseMode = this._discussionCapabilities.sparseMode === true;
         const enableAutoFix = options?.autoFix !== undefined ? options.autoFix : (this._discussionCapabilities.autoFix !== false);
         const isSystemId = messageId.startsWith('self_correction') || messageId.startsWith('guardian') || messageId.startsWith('system') || messageId.startsWith('inspection');
 
         const tagScanContent = this.stripProtectedRegionsForTagScan(content);
 
-        if (!options?.skipContextTools) {
+        if (!options?.skipContextTools && !isSparseMode) {
             await this.processStructureTags(content);
 
             const muteRegex = /<mute_files\b[^>]*?>([\s\S]*?)<\/mute_files>/gim;
@@ -342,12 +344,13 @@ export class ChatPanel {
         // 0.5. Process Mission Briefing Section Tags (Autonomous in Agent Mode or when Auto-Apply is active)
         const isAgent = this._discussionCapabilities.agentMode === true;
         const isAutoApply = this._discussionCapabilities.autoApply === true;
+        const isAutoApplyDoctrine = this._discussionCapabilities.autoApplyDoctrine === true || (this._discussionCapabilities.autoApplyDoctrine !== false && (isAgent || isAutoApply));
         const briefingRegex = /<mission_briefing\b([^>]*?)(?:\/>|>([\s\S]*?)<\/mission_briefing>)/gim;
         let briefingMatch;
         while ((briefingMatch = briefingRegex.exec(tagScanContent)) !== null) {
             if (signal.aborted) break;
-            if (!isAgent && !isAutoApply) {
-                // In Assistant and Co-Engineer modes without auto-apply, the interactive proposal card is rendered in the webview with Apply button
+            if (!isAutoApplyDoctrine) {
+                // In Assistant and Co-Engineer modes without auto-apply doctrine, the interactive proposal card is rendered in the webview with Apply button
                 continue;
             }
 
@@ -508,19 +511,7 @@ export class ChatPanel {
             }
         }
 
-        // 0.9. Automated Context Verification Shield: Check for Blind Patches
-        if (!options?.skipContextTools) {
-            const contextVerification = await this.verifyGeneratedPatchContext(content);
-            if (!contextVerification.valid) {
-                this.log(`[Context Verifier] Rejected blind patch on unpossessed files: [${contextVerification.unpossessedFiles.join(', ')}]`, 'WARN');
-                await this.handleContextVerifierFailure(contextVerification.unpossessedFiles, isFastMode, signal, processId);
-                return {
-                    modifiedFiles: [],
-                    appliedCount: 0,
-                    failedPatches: contextVerification.unpossessedFiles.map(fp => ({ filePath: fp, error: 'File not loaded in active context [C]' }))
-                };
-            }
-        }
+
 
         // 1. Process XML <file> Mutation Tags (Normalized with pseudo-tag fallback)
         const scannableContent = stripThinkingTags(content);
@@ -720,7 +711,7 @@ export class ChatPanel {
                     let autoFixed = false;
                     if (enableAutoFix && !isSystemId && !signal.aborted) {
                         this.log(`Patch failed for ${filePath}. Initiating automated AI self-correction...`, 'WARN');
-                        autoFixed = await this.triggerSurgicalSelfCorrection(filePath, failingSnippet, errMsg, signal, 1);
+                        autoFixed = await this.triggerSurgicalSelfCorrection(filePath, failingSnippet, errMsg, signal, 1, messageId);
                     }
 
                     if (autoFixed) {
@@ -961,19 +952,21 @@ export class ChatPanel {
             }
         }
 
-        // Automatically ensure all modified files are unmuted and loaded into active context
+        // Automatically ensure all modified files are unmuted and loaded into active context (skipped in Sparse Mode)
         if (modifiedFiles.size > 0) {
             const modPaths = Array.from(modifiedFiles);
-            await this.unmuteFiles(modPaths);
-            await this._contextManager.getContextStateProvider()?.addFilesToContext(modPaths);
+            if (!isSparseMode) {
+                await this.unmuteFiles(modPaths);
+                await this._contextManager.getContextStateProvider()?.addFilesToContext(modPaths);
+                this._contextManager.recordRecentlyAddedFiles(modPaths);
+                this.recordCurrentPromptFiles(modPaths);
+            }
             for (const mf of modPaths) {
                 const res = await this._contextManager.resolveWorkspaceFromPath(mf);
                 if (res) {
                     this._contextManager.refreshFileInCache(res.uri);
                 }
             }
-            this._contextManager.recordRecentlyAddedFiles(modPaths);
-            this.recordCurrentPromptFiles(modPaths);
         }
 
         // 🛡️ GUARDIAN PROTOCOL: Automated Repair Loop
@@ -1804,7 +1797,11 @@ If you need to modify files, privilege using <unmute_files> to recover full cont
           if (msg && this._currentDiscussion.llmHistory) {
               const llmMsg = this._currentDiscussion.llmHistory.find(m => m.id === targetId);
               if (llmMsg && llmMsg !== msg) {
-                  llmMsg.content = msg.content;
+                  const isSparse = this._discussionCapabilities?.sparseMode === true;
+                  const hasUiArtifacts = typeof newContent === 'string' && (newContent.includes('<harness_stats') || newContent.includes('class="processing-block"'));
+                  if (!(isSparse && hasUiArtifacts && typeof llmMsg.content === 'string' && llmMsg.content.trim().length > 0)) {
+                      llmMsg.content = msg.content;
+                  }
               }
           }
           if (persist && !this._currentDiscussion.id.startsWith('temp-')) {
@@ -3317,13 +3314,16 @@ public async commitDiscussionFilesToGlobal(): Promise<void> {
                     }
 
                     const { arePathsEqual: arePathsEqualCtx } = require('../../utils');
-                    const unmutedFiles = (includedFiles && includedFiles.length > 0 ? includedFiles : rawIncluded).filter(f => {
-                        const isFileMuted = (mutedFiles || []).some((m: string) => arePathsEqualCtx(m, f.path));
-                        return !isFileMuted;
-                    });
+                    const isSparseModeStats = self._discussionCapabilities.sparseMode === true;
+                    const unmutedFiles = isSparseModeStats
+                        ? []
+                        : (includedFiles && includedFiles.length > 0 ? includedFiles : rawIncluded).filter(f => {
+                            const isFileMuted = (mutedFiles || []).some((m: string) => arePathsEqualCtx(m, f.path));
+                            return !isFileMuted;
+                        });
 
                     let contentTokens = 0;
-                    if (unmutedFiles.length > 0 && !self._discussionCapabilities.disableProjectContext) {
+                    if (!isSparseModeStats && unmutedFiles.length > 0 && !self._discussionCapabilities.disableProjectContext) {
                         contentTokens = Math.ceil((filteredFilesText || '').length / 3.5) || 0;
                         if (contentTokens === 0 && context.selectedFilesContent) {
                             contentTokens = Math.ceil(context.selectedFilesContent.length / 3.5) || 0;
@@ -3343,10 +3343,12 @@ public async commitDiscussionFilesToGlobal(): Promise<void> {
                     const skillTokens = Number((skillsRes as any)?.count) || 0;
                     const systemTokens = Number((systemRes as any)?.count) || 0;
                     const historyTokens = Number((historyRes as any)?.count) || 0;
-                    const treeTokens = Math.max(
-                        Number((treeRes as any)?.count) || 0,
-                        Math.ceil((context.projectTree || '').length / 3.5)
-                    );
+                    const treeTokens = isSparseModeStats
+                        ? 0
+                        : Math.max(
+                            Number((treeRes as any)?.count) || 0,
+                            Math.ceil((context.projectTree || '').length / 3.5)
+                        );
                     const memoryTokens = Number((memoryRes as any)?.count) || 0;
                     const briefingTokens = Number((briefingRes as any)?.count) || 0;
                     const diagramTokens = Number((diagramRes as any)?.count) || 0;
@@ -4012,6 +4014,7 @@ Please provide the **FULL CONTENT** of the file instead using the format:
               .replace(/<agent_git_diff\b[^>]*\/?>/gi, '')
               .replace(/<details\s+class=["']processing-block["']>[\s\S]*?<\/details>/gi, '')
               .replace(/<details\s+class=["']lollms-form-block["']>[\s\S]*?<\/details>/gi, '')
+              .replace(/<harness_stats\b[^>]*\/?>/gi, '')
               .trim();
           if (cleaned) {
               historyText += `### ${m.role.toUpperCase()}\n${cleaned}\n\n`;
@@ -4078,25 +4081,30 @@ Please provide the **FULL CONTENT** of the file instead using the format:
                   safeFilesContent = safeFilesContent.trim() + '\n```';
               }
 
-              let treeContent = contextData?.projectTree?.trim() || '';
-              if (!treeContent || treeContent.length < 25) {
-                  try {
-                      treeContent = await this._contextManager.generateProjectTree(undefined, undefined, exportCapabilities);
-                  } catch {}
-              }
-              if (!treeContent || treeContent.length < 25) {
-                  const allF = vscode.workspace.workspaceFolders || [];
-                  for (const f of allF) {
-                      const iso = await this._contextManager.generateIsolatedProjectTree(f, undefined, exportCapabilities);
-                      if (iso && iso.trim().length > 10) {
-                          treeContent += `### 🌳 ${f.name.toUpperCase()} — FILE STRUCTURE\n${iso}\n`;
+              const isSparseExport = this._discussionCapabilities?.sparseMode === true;
+              let treeContent = '';
+              if (!isSparseExport) {
+                  treeContent = contextData?.projectTree?.trim() || '';
+                  if (!treeContent || treeContent.length < 25) {
+                      try {
+                          treeContent = await this._contextManager.generateProjectTree(undefined, undefined, exportCapabilities);
+                      } catch {}
+                  }
+                  if (!treeContent || treeContent.length < 25) {
+                      const allF = vscode.workspace.workspaceFolders || [];
+                      for (const f of allF) {
+                          const iso = await this._contextManager.generateIsolatedProjectTree(f, undefined, exportCapabilities);
+                          if (iso && iso.trim().length > 10) {
+                              treeContent += `### 🌳 ${f.name.toUpperCase()} — FILE STRUCTURE\n${iso}\n`;
+                          }
                       }
                   }
+                  treeContent = treeContent.replace(/^## 🌳 PROJECT STRUCTURE\s*/i, '').trim();
               }
 
               const context = {
-                  tree: treeContent || contextData?.projectTree || '',
-                  files: safeFilesContent || contextData?.selectedFilesContent || '',
+                  tree: isSparseExport ? '' : (treeContent || contextData?.projectTree || ''),
+                  files: isSparseExport ? '' : (safeFilesContent || contextData?.selectedFilesContent || ''),
                   skills: contextData?.skillsContent || '',
                   toolManager: this.agentManager?.['toolManager']
               };
@@ -4120,20 +4128,21 @@ Please provide the **FULL CONTENT** of the file instead using the format:
               const systemPrompt = await getProcessedSystemPrompt('chat', exportCapabilities, personaContent, undefined, forceFullCode, exportContext);
 
               const projectName = contextData?.projectName || "Unknown Project";
-              const filesSection = context.files && context.files.trim().length > 0 
-                  ? `## 📄 LOADED FILE CONTENTS\n\n${context.files}`
-                  : `## 📄 LOADED FILE CONTENTS\nNo files currently loaded in context.`;
+              const treeSection = isSparseExport
+                  ? ''
+                  : `\n## 🌳 PROJECT STRUCTURE\n${context.tree || 'No tree provided.'}\n`;
+              const filesSection = isSparseExport
+                  ? ''
+                  : (context.files && context.files.trim().length > 0
+                      ? `\n## 📄 LOADED FILE CONTENTS\n\n${context.files}`
+                      : `\n## 📄 LOADED FILE CONTENTS\nNo files currently loaded in context.`);
 
               let fullText = `
 # 🧊 PROJECT SNAPSHOT: ${projectName.toUpperCase()} FOR EXTERNAL LLM
 
 ## 📜 SYSTEM INSTRUCTIONS & PERSONA
 ${systemPrompt}
-
-## 🌳 PROJECT STRUCTURE
-${context.tree || 'No tree provided.'}
-
-${filesSection}
+${treeSection}${filesSection}
 
 ---
 
@@ -4151,6 +4160,7 @@ ${filesSection}
                               .replace(/<agent_git_diff\b[^>]*\/?>/gi, '')
                               .replace(/<details\s+class=["']processing-block["']>[\s\S]*?<\/details>/gi, '')
                               .replace(/<details\s+class=["']lollms-form-block["']>[\s\S]*?<\/details>/gi, '')
+                              .replace(/<harness_stats\b[^>]*\/?>/gi, '')
                               .trim();
                           if (cleaned) {
                               fullText += `### ${m.role.toUpperCase()}\n${cleaned}\n\n`;
@@ -5129,7 +5139,8 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
         await this.addMessageToDiscussion(initialAssistantMessage, true);
 
         // ── STEP 1: LIBRARIAN MASTER ARCHITECTURAL DIRECTIVE (CONTROLLED BY AUTOMATION TOGGLE) ──
-        const useLibrarian = this._discussionCapabilities.useLibrarian === true && this._discussionCapabilities.contextGovernorEnabled !== false;
+        const isSparseMode = this._discussionCapabilities.sparseMode === true;
+        const useLibrarian = !isSparseMode && this._discussionCapabilities.useLibrarian === true && this._discussionCapabilities.contextGovernorEnabled !== false;
         const isFastMode = !useLibrarian;
         const isMultiPartCont = !!(message as any).isMultiPartContinuation || !!userMessage.isMultiPartContinuation;
 
@@ -5415,7 +5426,7 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
 
         let contextData = await this._contextManager.getContextContent({
             importedSkillIds: importedIds,
-            includeTree: true,
+            includeTree: !isContextMuted && !isSparseMode,
             leanMode: false,
             discussionId: this.discussionId,
             mutedFiles: mutedFiles,
@@ -5442,6 +5453,11 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
         );
         contextData = budgetOptimization.contextData;
         history = budgetOptimization.history;
+        if (budgetOptimization.compressionCollapsible && assistantMessageId) {
+            currentFullResponseBuffer += budgetOptimization.compressionCollapsible;
+            fullResponse = currentFullResponseBuffer;
+            await this.updateMessageContent(assistantMessageId, currentFullResponseBuffer, false);
+        }
 
         const isAssistantMode = !this._discussionCapabilities.agentMode && !this._discussionCapabilities.dynamicMode;
 
@@ -5478,7 +5494,11 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
             notes: string[];
         }
         const roundSummaries: TurnRoundSummary[] = [];
-        let multiTurnSummaryEmitted = false;
+        const roundMetrics: Array<{ round: number; durationMs: number; inputTokens: number; outputTokens: number; scoutingCount: number; patchesCount: number }> = [];
+        let harnessStatsEmitted = false;
+        let stoppedByMaxRounds = false;
+
+
 
         const isAutoModeActive =
             this._discussionCapabilities.autoExecuteTools === true ||
@@ -5621,6 +5641,53 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
 
         const isLibrarianInactive = isFastMode || this._discussionCapabilities.contextGovernorEnabled === false;
         const buildLoopMessages = (activeContextData: ContextResult, isLeanStage1: boolean = false): ChatMessage[] => {
+            if (isSparseMode) {
+                const knowledgeText = isLibrarianInactive ? "" : (activeContextData.governorReport || "");
+                const missionBriefingText = this._contextManager.renderBriefing(this._currentDiscussion);
+                const memoryBlockInState = projectMemory ? `\n${projectMemory}\n` : "";
+                const sparseHeader = [
+                    missionBriefingText ? `#### 🎯 MISSION BRIEFING & PROJECT-WIDE MEMORY\n${missionBriefingText}` : "",
+                    memoryBlockInState.trim(),
+                    knowledgeText ? `#### 🏛️ CODE KNOWLEDGE (KNOWLEDGE.md)\n${knowledgeText}` : ""
+                ].filter(Boolean).join('\n\n');
+
+                let sparsePromptStr = '';
+                const promptImages = Array.isArray(currentPromptMessage?.content)
+                    ? currentPromptMessage!.content.filter((p: any) => p && p.type === 'image_url' && p.image_url?.url && !p.isMuted)
+                    : [];
+                if (currentPromptMessage?.content) {
+                    const promptStr = typeof currentPromptMessage.content === 'string'
+                        ? currentPromptMessage.content
+                        : (Array.isArray(currentPromptMessage.content) ? currentPromptMessage.content.filter((p: any) => p && p.type === 'text').map((p: any) => p.text || '').join('\n') : '');
+                    sparsePromptStr = promptStr;
+                    if (promptStr.startsWith('FORM_SUBMISSION:')) {
+                        try {
+                            const parsedForm = JSON.parse(promptStr.substring(16).trim());
+                            const entries = Object.entries(parsedForm).map(([k, v]) => `- **${k}**: ${v}`).join('\n');
+                            sparsePromptStr = `### ✅ USER FORM SUBMISSION\nThe user submitted the requested form with these answers:\n${entries}\n\nProceed immediately using these answers.`;
+                        } catch {}
+                    }
+                }
+                const combinedSparseText = (history.length === 0 && sparseHeader)
+                    ? `${sparseHeader}\n\n${sparsePromptStr}`.trim()
+                    : sparsePromptStr.trim();
+
+                let sparsePayload: any = combinedSparseText;
+                const attachedPromptImages = promptImages.map((p: any) => ({
+                    type: 'image_url',
+                    image_url: { url: p.image_url.url }
+                }));
+                if (this._discussionCapabilities.enableImages !== false && attachedPromptImages.length > 0) {
+                    sparsePayload = [{ type: 'text', text: combinedSparseText }, ...attachedPromptImages];
+                }
+                const cleanHist = history.filter(m => !m.skipInPrompt);
+                return ensureStrictAlternatingRoles([
+                    { role: 'system', content: '' },
+                    ...cleanHist,
+                    { role: 'user', content: sparsePayload }
+                ]);
+            }
+
             const knowledgeText = isLibrarianInactive ? "" : (activeContextData.governorReport || "");
             const missionBriefingText = this._contextManager.renderBriefing(this._currentDiscussion);
             const leanNotice = isLeanStage1 ? `
@@ -5651,7 +5718,7 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
                         if (spText) {
                             const spLines = spText.split('\n');
                             const tail = spLines.slice(-30).join('\n');
-                            scratchpadSection = `\n#### 📝 DURABLE SCRATCHPAD (.lollms/scratchpad.md)\n${tail}\n`;
+                            scratchpadSection = `\n#### 📝 RESUMED STATE & DURABLE SCRATCHPAD (.lollms/scratchpad.md)\n${tail}\n`;
                         }
                     }
                 }
@@ -5665,10 +5732,10 @@ I am providing you with the real-time, ground-truth state of my project files on
 NOTE: This loaded content is your SOLE source of truth. Do NOT assume that patches or changes you suggested in previous turns are applied unless they appear in the file content below.
 
 #### 📜 FILE MODIFICATION & STRUCTURE RULES:
-1. **FULL CONTENT OR LOADED SYMBOLS ALLOWED FOR EDITS**: You can modify any file loaded in full under 'LOADED FILE CONTENTS' [C], **OR** directly update any symbol whose implementation is already loaded in \`mode="symbols"\` using \`<file path="..." action="update_symbol" symbol="SymbolName">\` or \`<file path="..." action="patch">\` (you do NOT need the full file to update already-loaded symbols).
-2. **PRIVILEGE UNMUTE (FULL CODE) OVER STRUCTURE WHEN BUDGET ALLOWS**: Generating structure from code takes extra time. When you are not constrained by token budget, **privilege using \`<unmute_files>\\npath/to/file.ext\\n</unmute_files>\` to get full code directly**.
-3. **UPGRADE STRUCTURE TO FULL CODE VIA UNMUTE**: Calling \`<unmute_files>\\npath/to/file.ext\\n</unmute_files>\` automatically transitions files from **structure-only [D]** directly to **full code [C]**, as well as unmuting [M] files to full code [C].
-4. **USE STRUCTURE / SYMBOLS WHEN RESOURCE-CONSTRAINED**: When context budget is tight, use \`<manage_symbols path="..." activate="Sym1, Sym2" />\` or \`<load_structure path="..." />\` to keep only the few needed symbols in full while compacting the rest. Never attempt to patch a file in bare structure-only mode without its target symbol loaded.
+1. **FULL CONTENT OR LOADED SYMBOLS ALLOWED FOR EDITS**: You can modify any file loaded in full under LOADED FILE CONTENTS [C], **OR** directly update any symbol whose implementation is already loaded in mode="symbols" using <file path="..." action="update_symbol" symbol="SymbolName"> or <file path="..." action="patch"> (you do NOT need the full file to update already-loaded symbols).
+2. **PRIVILEGE UNMUTE (FULL CODE) OVER STRUCTURE WHEN BUDGET ALLOWS**: Generating structure from code takes extra time. When you are not constrained by token budget, **privilege using <unmute_files> on its own lines to get full code directly**.
+3. **UPGRADE STRUCTURE TO FULL CODE VIA UNMUTE**: Emitting <unmute_files> automatically transitions files from **structure-only [D]** directly to **full code [C]**, as well as unmuting [M] files to full code [C].
+4. **USE STRUCTURE / SYMBOLS WHEN RESOURCE-CONSTRAINED**: When context budget is tight, use <manage_symbols path="..." activate="Sym1, Sym2" /> or <load_structure path="..." /> to keep only the few needed symbols in full while compacting the rest. Never attempt to patch a file in bare structure-only mode without its target symbol loaded.
 ${leanNotice}
 ${missionBriefingText ? `#### 🎯 MISSION BRIEFING & PROJECT-WIDE MEMORY\n${missionBriefingText}\n` : ""}
 ${memoryBlockInState}
@@ -5703,8 +5770,8 @@ ${activeContextData.selectedFilesContent ? `#### 📄 LOADED FILE CONTENTS\n${ac
 The user has CONFIRMED and VALIDATED your plan.
 - **STAGE 3 IS ACTIVE NOW**: You MUST immediately implement the verified code.
 - **DO NOT REPEAT STAGE 2**: Do NOT restate the plan, do NOT ask for confirmation again.
-- **MANDATORY <file> MUTATION TAGS**: You MUST output the actual code updates using \`<file path="..." action="write|patch|update_symbol">\` tags for every file you planned to change.
-- **NEVER CLAIM TO FINISH WITHOUT CODE**: Saying "Stage 3 is complete" or describing changes without outputting <file> tags is strictly forbidden. All updates must be delivered in real <file> code blocks.` : '';
+- **MANDATORY <file> MUTATION TAGS**: You MUST output the actual code updates using raw top-level <file path="..." action="write|patch|update_symbol"> tags (never wrapped in backticks or code fences) for every file you planned to change.
+- **NEVER CLAIM TO FINISH WITHOUT CODE**: Saying "Stage 3 is complete" or describing changes without outputting <file> tags is strictly forbidden. All updates must be delivered in real <file> blocks.` : '';
 
                 userContentPayload = `${stateText}\n\n${effectivePromptStr}${confirmationNudge}`.trim();
             }
@@ -5783,24 +5850,74 @@ The user has CONFIRMED and VALIDATED your plan.
         let currentContextPayload = contextData;
         let loopTransientTurns: ChatMessage[] = [];
         let loopMessages: ChatMessage[] = buildLoopMessages(currentContextPayload, false);
+        const cachedSparseBaseMessages: ChatMessage[] | null = isSparseMode ? loopMessages.map(m => ({ ...m })) : null;
+        let cachedSparseSystemPrompt: string | null = null;
+        if (isSparseMode) {
+            if (!this._currentDiscussion.llmHistory) {
+                this._currentDiscussion.llmHistory = this._currentDiscussion.messages
+                    .filter(m => !m.skipInPrompt)
+                    .map(m => ({ ...m }));
+            }
+            const lastUserLlmIdx = [...this._currentDiscussion.llmHistory].reverse().findIndex(m => m.role === 'user');
+            if (lastUserLlmIdx !== -1 && cachedSparseBaseMessages && cachedSparseBaseMessages.length > 0) {
+                const actualIdx = this._currentDiscussion.llmHistory.length - 1 - lastUserLlmIdx;
+                const lastBaseUser = cachedSparseBaseMessages[cachedSparseBaseMessages.length - 1];
+                if (lastBaseUser?.role === 'user') {
+                    this._currentDiscussion.llmHistory[actualIdx] = {
+                        ...this._currentDiscussion.llmHistory[actualIdx],
+                        content: lastBaseUser.content
+                    };
+                }
+            }
+            cachedSparseSystemPrompt = await getProcessedSystemPrompt(
+                'chat',
+                this._discussionCapabilities,
+                personaContent,
+                undefined,
+                forceFullCode,
+                {
+                    tree: '',
+                    files: '',
+                    skills: currentContextPayload.skillsContent,
+                    memory: projectMemory,
+                    projectName: currentContextPayload.projectName || folders?.[0]?.name || "Workspace",
+                    toolManager: isAssistantMode ? undefined : this.agentManager?.['toolManager'],
+                    suppressLibrarianReport: true
+                } as any
+            );
+        }
         let librarianTurnsCount = 0;
         const maxLibrarianTurns = this._discussionCapabilities.librarianDebateTurns ?? 2;
 
         const runTurn = async (isInsideMultiPhaseExecution: boolean = false) => {
             if (controller?.signal.aborted || currentTurnIndex >= maxTurnsLimit) {
                 if (currentTurnIndex >= maxTurnsLimit && !controller?.signal.aborted) {
-                    const limitNotice = `🛑 **AUTO-MODE ROUND LIMIT REACHED** (${maxTurnsLimit} rounds). Automation halted. Review the results above and continue manually if needed.`;
-                    const limitMsgId = 'assistant_limit_' + Date.now().toString();
-                    await this.addMessageToDiscussion({
-                        id: limitMsgId,
-                        role: 'assistant',
-                        content: limitNotice,
-                        model: targetModel,
-                        personalityName: personaName,
-                        timestamp: Date.now()
-                    }, true);
-                    if (!this._isDisposed && !this._activeMultiPartPlan) {
-                        this._panel.webview.postMessage({ command: 'finalizeMessage', id: limitMsgId, fullContent: limitNotice });
+                    stoppedByMaxRounds = true;
+                    const limitNotice = `🛑 **Stopped: Max Auto-Mode Rounds Reached** (${maxTurnsLimit}/${maxTurnsLimit} rounds). Any pending patches from the last round have been processed. Review the results above and continue manually if needed.`;
+                    const limitCollapsible = `\n\n<details class="processing-block"><summary style="color:var(--vscode-charts-orange);"><i class="codicon codicon-warning"></i> Stopped: Max Auto-Mode Rounds Reached (${maxTurnsLimit}/${maxTurnsLimit} rounds)</summary><div class="processing-body">\n\n${limitNotice}\n\n</div></details>
+
+\n\n`;
+                    const lastRound = roundSummaries[roundSummaries.length - 1];
+                    if (lastRound) {
+                        lastRound.notes.push(`Stopped: Max Auto-Mode Rounds Reached (${maxTurnsLimit}/${maxTurnsLimit})`);
+                    }
+                    if (assistantMessageId) {
+                        currentFullResponseBuffer += limitCollapsible;
+                        fullResponse = currentFullResponseBuffer;
+                        await this.updateMessageContent(assistantMessageId, currentFullResponseBuffer, true);
+                    } else {
+                        const limitMsgId = 'assistant_limit_' + Date.now().toString();
+                        await this.addMessageToDiscussion({
+                            id: limitMsgId,
+                            role: 'assistant',
+                            content: limitCollapsible.trim(),
+                            model: targetModel,
+                            personalityName: personaName,
+                            timestamp: Date.now()
+                        }, true);
+                        if (!this._isDisposed && !this._activeMultiPartPlan) {
+                            this._panel.webview.postMessage({ command: 'finalizeMessage', id: limitMsgId, fullContent: limitCollapsible.trim() });
+                        }
                     }
                 }
                 return;
@@ -5844,7 +5961,18 @@ The user has CONFIRMED and VALIDATED your plan.
                 return;
             }
 
-            this.processManager.updateDescription(processId, isFastMode ? "Coding..." : `Connecting to ${targetModel} (waiting for response)...`);
+            const roundStartTime = Date.now();
+            const roundInputChars = loopMessages.reduce((sum, m) => sum + (typeof m.content === 'string' ? m.content.length : 0), 0);
+            const roundInputTokens = Math.ceil(roundInputChars / 3.5);
+
+            this.processManager.updateDescription(processId, isFastMode ? "Coding..." : `Coding... (Round ${currentTurnIndex}/${maxTurnsLimit})`);
+            if (!this._isDisposed && this._panel?.webview) {
+                this._panel.webview.postMessage({
+                    command: 'updateRoundProgress',
+                    currentRound: currentTurnIndex,
+                    maxRounds: maxTurnsLimit
+                });
+            }
             this.updateGeneratingState();
 
             const scratchpadBlock = completedDynamicActions.length > 0 
@@ -5852,22 +5980,24 @@ The user has CONFIRMED and VALIDATED your plan.
                   completedDynamicActions.map((a, i) => `${i+1}. ${a}`).join('\n')
                 : "";
 
-            const finalBaseInstructions = await getProcessedSystemPrompt(
-                'chat', 
-                this._discussionCapabilities, 
-                personaContent + (scratchpadBlock ? `\n\n${scratchpadBlock}` : ''), 
-                undefined, 
-                forceFullCode, 
-                { 
-                    tree: !isContextMuted ? currentContextPayload.projectTree : '', 
-                    files: currentContextPayload.selectedFilesContent, 
-                    skills: currentContextPayload.skillsContent,
-                    memory: projectMemory,
-                    projectName: currentContextPayload.projectName || folders?.[0]?.name || "Workspace",
-                    toolManager: isAssistantMode ? undefined : this.agentManager?.['toolManager'],
-                    suppressLibrarianReport: true // Prevent sending duplicate findings in both system prompt and user state
-                } as any
-            );
+            const finalBaseInstructions = (isSparseMode && cachedSparseSystemPrompt !== null)
+                ? cachedSparseSystemPrompt
+                : await getProcessedSystemPrompt(
+                    'chat', 
+                    this._discussionCapabilities, 
+                    personaContent + (scratchpadBlock ? `\n\n${scratchpadBlock}` : ''), 
+                    undefined, 
+                    forceFullCode, 
+                    { 
+                        tree: !isContextMuted ? currentContextPayload.projectTree : '', 
+                        files: currentContextPayload.selectedFilesContent, 
+                        skills: currentContextPayload.skillsContent,
+                        memory: projectMemory,
+                        projectName: currentContextPayload.projectName || folders?.[0]?.name || "Workspace",
+                        toolManager: isAssistantMode ? undefined : this.agentManager?.['toolManager'],
+                        suppressLibrarianReport: true // Prevent sending duplicate findings in both system prompt and user state
+                    } as any
+                );
 
             loopMessages[0] = { role: 'system', content: finalBaseInstructions };
 
@@ -5950,7 +6080,19 @@ The user has CONFIRMED and VALIDATED your plan.
                 });
             }
 
-            const finalizeAndSaveTurn = async (textToPersist?: string) => {
+            const finalizeAndSaveTurn = async (textToPersist?: string, llmContentOverride?: string) => {
+                const roundDurationMs = Date.now() - roundStartTime;
+                const roundOutputTokens = Math.ceil((turnResponse || '').length / 3.5);
+                if (!roundMetrics.some(rm => rm.round === currentTurnIndex)) {
+                    roundMetrics.push({
+                        round: currentTurnIndex,
+                        durationMs: roundDurationMs,
+                        inputTokens: roundInputTokens,
+                        outputTokens: roundOutputTokens,
+                        scoutingCount: roundEntry.scoutingActions.length,
+                        patchesCount: roundEntry.appliedCount
+                    });
+                }
                 const finalThinkDurations = this.finalizeThinkTimings(thinkTimings);
                 const cleanFinalText = (textToPersist !== undefined ? textToPersist : stripThinkingTags(currentFullResponseBuffer)).trim();
                 const finalAssistantMessage: ChatMessage = {
@@ -5970,7 +6112,9 @@ The user has CONFIRMED and VALIDATED your plan.
                 if (this._currentDiscussion!.llmHistory) {
                     const llmIdx = this._currentDiscussion!.llmHistory.findIndex(m => m.id === assistantMessageId);
                     if (llmIdx !== -1) {
-                        this._currentDiscussion!.llmHistory[llmIdx] = finalAssistantMessage;
+                        this._currentDiscussion!.llmHistory[llmIdx] = (isSparseMode && llmContentOverride !== undefined)
+                            ? { ...finalAssistantMessage, content: llmContentOverride }
+                            : finalAssistantMessage;
                     }
                 }
                 if (!this._currentDiscussion!.id.startsWith('temp-')) {
@@ -6015,7 +6159,14 @@ The user has CONFIRMED and VALIDATED your plan.
                 return protectedRanges.some(r => index >= r.start && index < r.end);
             };
 
+            const sparseBlockedTags = new Set([
+                'add_files_to_context', 'remove_files_from_context', 'mute_files', 'unmute_files',
+                'load_structure', 'show_symbol', 'manage_symbols', 'peek_files', 'read_full_file',
+                'read', 'list_context', 'unpack_directory'
+            ]);
             const patterns = [
+                { tag: 'get_tree', pattern: /<get_tree\b([^>]*?)(?:\/>|>([\s\S]*?)<\/get_tree>)/gim },
+                { tag: 'show_file', pattern: /<show_file\b([^>]*?)(?:\/>|>([\s\S]*?)<\/show_file>)/gim },
                 { tag: 'add_files_to_context', pattern: /<add_files_to_context\b([^>]*?)(?:\/>|>([\s\S]*?)<\/add_files_to_context>)/gim },
                 { tag: 'remove_files_from_context', pattern: /<remove_files_from_context\b([^>]*?)(?:\/>|>([\s\S]*?)<\/remove_files_from_context>)/gim },
                 { tag: 'mute_files', pattern: /<mute_files\b([^>]*?)(?:\/>|>([\s\S]*?)<\/mute_files>)/gim },
@@ -6036,9 +6187,12 @@ The user has CONFIRMED and VALIDATED your plan.
                 { tag: 'query_architecture', pattern: /<query_architecture\b([^>]*?)>([\s\S]*?)<\/query_architecture>/gim },
                 { tag: 'sparql', pattern: /<sparql\b([^>]*?)(?:\/>|>([\s\S]*?)<\/sparql>)/gim },
                 { tag: 'run_tests', pattern: /<run_tests\b([^>]*?)(?:\/>|>(?:([\s\S]*?)<\/run_tests>)?)/gim },
+                { tag: 'list_personas', pattern: /<list_personas\b([^>]*?)(?:\/>|>([\s\S]*?)<\/list_personas>)/gim },
+                { tag: 'spawn_subagent', pattern: /<spawn_subagent\b([^>]*?)>([\s\S]*?)<\/spawn_subagent>/gim },
                 { tag: 'lollms_tool', pattern: /<lollms_tool\b([^>]*?)(?:\/>|>([\s\S]*?)<\/lollms_tool>)/gim },
                 { tag: 'execute_code', pattern: /<execute_code\b([^>]*?)(?:\/>|>([\s\S]*?)<\/execute_code>)/gim }
             ].filter(p => {
+                if (isSparseMode && sparseBlockedTags.has(p.tag)) return false;
                 if (p.tag !== 'execute_code') return true;
                 const allowCodeExec = this._discussionCapabilities.allowCodeExecution === true || (this._currentDiscussion?.capabilities as any)?.allowCodeExecution === true;
                 const autoExecCode = this._discussionCapabilities.autoExecuteCode === true || (this._currentDiscussion?.capabilities as any)?.autoExecuteCode === true;
@@ -6098,7 +6252,7 @@ The user has CONFIRMED and VALIDATED your plan.
             });
 
             // Rule 1.5 continuation: If the coder responded with a multi-phase <plan> (and no patches/tools/stop signals), spin off multi-phase execution
-            if (!isInsideMultiPhaseExecution && !turnHasFileUpdates && discoveredActions.length === 0 && !turnEndTagged && !turnHasForm && !hasDeleteFilesInTurn && !userInteractionCheck.demanded) {
+            if (!isSparseMode && !isInsideMultiPhaseExecution && !turnHasFileUpdates && discoveredActions.length === 0 && !turnEndTagged && !turnHasForm && !hasDeleteFilesInTurn && !userInteractionCheck.demanded) {
                 const coderPlan = parseCoderMultiPhasePlan(scannableTurn);
                 if (coderPlan && coderPlan.parts.length > 0) {
                     this.log(`[Auto Mode - Rule 1.5] Coder generated a ${coderPlan.parts.length}-phase execution plan. Starting sequential phases...`, 'INFO');
@@ -6109,7 +6263,7 @@ The user has CONFIRMED and VALIDATED your plan.
                     };
                     multiPhaseStartedFromCoderPlan = true;
                     roundEntry.notes.push(`Split into ${coderPlan.parts.length}-phase execution plan`);
-                    await this.updateMessage(assistantMessageId, currentFullResponseBuffer);
+                    await finalizeAndSaveTurn(currentFullResponseBuffer);
                     return;
                 }
             }
@@ -6118,37 +6272,24 @@ The user has CONFIRMED and VALIDATED your plan.
             let turnPatchReport = "";
             const shouldAutoApplyTurn = this._discussionCapabilities.autoApply === true || this._discussionCapabilities.agentMode === true;
             if (turnHasFileUpdates && shouldAutoApplyTurn) {
-                const verification = await this.verifyGeneratedPatchContext(turnResponse);
-                if (!verification.valid) {
-                    roundEntry.blockedFiles.push(...verification.unpossessedFiles);
-                    if (discoveredActions.length === 0 && !turnEndTagged && !userInteractionCheck.demanded) {
-                        this.log(`[Auto Mode - Rule 1.2] Blind patch blocked on unseen files: [${verification.unpossessedFiles.join(', ')}]`, 'WARN');
-                        await this.handleContextVerifierFailure(verification.unpossessedFiles, isFastMode, controller.signal, processId);
-                        patchesAppliedInLoop = true;
-                        return;
-                    } else {
-                        turnPatchReport = `⚠️ **Patch Notice**: Skipped file updates for unseen file(s) [${verification.unpossessedFiles.join(', ')}] until they are loaded into active context [C].\n`;
-                    }
-                } else {
-                    this.processManager.updateDescription(processId, `Auto Mode: Applying & verifying file updates...`);
-                    this.updateGeneratingState();
-                    const pipeRes = await this.executeAutomationPipeline(turnResponse, assistantMessageId, controller.signal, processId, {
-                        xmlBlockIndexOffset: priorBlockOffsets.xmlCount,
-                        fencedBlockIndexOffset: priorBlockOffsets.fencedCount,
-                        skipContextTools: discoveredActions.length > 0,
-                        autoFix: this._discussionCapabilities.autoFix !== false,
-                        skipGuardianRepairLoop: isInsideMultiPhaseExecution || discoveredActions.length > 0 || turnEndTagged || turnHasForm || hasDeleteFilesInTurn || userInteractionCheck.demanded
-                    });
-                    patchesAppliedInLoop = true;
-                    roundEntry.appliedCount += pipeRes.appliedCount;
-                    pipeRes.modifiedFiles.forEach(fp => roundEntry.patchesApplied.push({ filePath: fp }));
-                    pipeRes.failedPatches.forEach(fp => roundEntry.patchesFailed.push(fp));
-                    if (pipeRes.modifiedFiles.length > 0) {
-                        const failedDesc = pipeRes.failedPatches.length > 0
-                            ? ` Failed patches: ${pipeRes.failedPatches.map(fp => `${fp.filePath} (${fp.error})`).join('; ')}.`
-                            : '';
-                        turnPatchReport = `✅ **Patches Applied (${pipeRes.appliedCount})**: [${pipeRes.modifiedFiles.join(', ')}] saved on disk and refreshed in your \`LOADED FILE CONTENTS\` context (including symbol updates). You do not need to run a script to verify the patch text.${failedDesc}\n`;
-                    }
+                this.processManager.updateDescription(processId, `Auto Mode: Applying & verifying file updates...`);
+                this.updateGeneratingState();
+                const pipeRes = await this.executeAutomationPipeline(turnResponse, assistantMessageId, controller.signal, processId, {
+                    xmlBlockIndexOffset: priorBlockOffsets.xmlCount,
+                    fencedBlockIndexOffset: priorBlockOffsets.fencedCount,
+                    skipContextTools: discoveredActions.length > 0,
+                    autoFix: this._discussionCapabilities.autoFix !== false,
+                    skipGuardianRepairLoop: isInsideMultiPhaseExecution || discoveredActions.length > 0 || turnEndTagged || turnHasForm || hasDeleteFilesInTurn || userInteractionCheck.demanded
+                });
+                patchesAppliedInLoop = true;
+                roundEntry.appliedCount += pipeRes.appliedCount;
+                pipeRes.modifiedFiles.forEach(fp => roundEntry.patchesApplied.push({ filePath: fp }));
+                pipeRes.failedPatches.forEach(fp => roundEntry.patchesFailed.push(fp));
+                if (pipeRes.modifiedFiles.length > 0) {
+                    const failedDesc = pipeRes.failedPatches.length > 0
+                        ? ` Failed patches: ${pipeRes.failedPatches.map(fp => `${fp.filePath} (${fp.error})`).join('; ')}.`
+                        : '';
+                    turnPatchReport = `✅ **Patches Applied (${pipeRes.appliedCount})**: [${pipeRes.modifiedFiles.join(', ')}] saved on disk and refreshed in your \`LOADED FILE CONTENTS\` context (including symbol updates). You do not need to run a script to verify the patch text.${failedDesc}\n`;
                 }
             } else if (turnHasFileUpdates && !shouldAutoApplyTurn) {
                 roundEntry.notes.push('Code patches proposed (manual apply mode)');
@@ -6254,6 +6395,50 @@ The user has CONFIRMED and VALIDATED your plan.
                             isSuccess = false;
                             toolResult = `Error: REPETITIVE CALL DETECTED. You already executed this exact set of actions with identical parameters. Change your approach.`;
                             completedDynamicActions.push(`Attempted duplicate action ${action.tag} (BLOCKED).`);
+                        } else if (action.tag === 'get_tree') {
+                            const attrStr = action.attrStr || '';
+                            const pathM = attrStr.match(/(?:path|dir|folder)=["']([^"']+)["']/i);
+                            const rawInner = (action.params && action.params !== attrStr.trim()) ? action.params.trim() : '';
+                            const targetPath = (pathM ? pathM[1] : rawInner).trim();
+                            toolDisplayName = targetPath || 'workspace';
+                            const { getTreeTool } = require('../../tools/builtins/getTree');
+                            const env = {
+                                agentManager: this.agentManager,
+                                workspaceRoot: folders?.[0],
+                                contextManager: this._contextManager,
+                                lollmsApi: this._lollmsAPI,
+                                currentPlan: (this.agentManager as any)?.currentPlan || null
+                            };
+                            const treeRes = await getTreeTool.execute({ path: targetPath || undefined }, env as any, controller.signal);
+                            toolResult = treeRes.output;
+                            isSuccess = treeRes.success;
+                            completedDynamicActions.push(`Fetched project tree (${toolDisplayName})`);
+                        } else if (action.tag === 'show_file') {
+                            const attrStr = action.attrStr || '';
+                            const rawInner = (action.params && action.params !== attrStr.trim()) ? action.params.trim() : '';
+                            const pathM = attrStr.match(/(?:path|file|target)=["']([^"']+)["']/i);
+                            const modeM = attrStr.match(/\bmode=["']([^"']+)["']/i);
+                            const expandM = attrStr.match(/\b(?:expand|expanded_symbols|expanded|symbols)=["']([^"']+)["']/i);
+                            const filePath = (pathM ? pathM[1] : '').trim();
+                            const modeVal = modeM ? modeM[1].trim() : undefined;
+                            const expandVal = expandM ? expandM[1].trim() : (rawInner || undefined);
+                            toolDisplayName = filePath ? `${filePath} (${modeVal || (expandVal ? 'symbols+expand' : 'full')})` : 'show_file';
+                            const { showFileTool } = require('../../tools/builtins/showFile');
+                            const env = {
+                                agentManager: this.agentManager,
+                                workspaceRoot: folders?.[0],
+                                contextManager: this._contextManager,
+                                lollmsApi: this._lollmsAPI,
+                                currentPlan: (this.agentManager as any)?.currentPlan || null
+                            };
+                            const sfRes = await showFileTool.execute({
+                                path: filePath,
+                                mode: modeVal,
+                                expanded_symbols: expandVal
+                            }, env as any, controller.signal);
+                            toolResult = sfRes.output;
+                            isSuccess = sfRes.success;
+                            completedDynamicActions.push(`Showed file ${toolDisplayName}`);
                         } else if (action.tag === 'add_files_to_context' || action.tag === 'unmute_files') {
                             const attrFiles: string[] = [];
                             const attrRegex = /(?:path|paths|files|target)=["']([^"']+)["']/gi;
@@ -6469,10 +6654,10 @@ The user has CONFIRMED and VALIDATED your plan.
                                     if (clean && !clean.startsWith('<') && !rawPaths.includes(clean)) rawPaths.push(clean);
                                 });
                             }
-                            if (rawInner && rawInner !== rawAttr) {
+                            if (rawInner && rawInner.trim() !== rawAttr.trim()) {
                                 rawInner.split(/[\s\r\n,]+/).forEach((p: string) => {
                                     const clean = p.trim().replace(/^['"]|['"]$/g, '');
-                                    if (clean && !clean.startsWith('<') && !rawPaths.includes(clean)) rawPaths.push(clean);
+                                    if (clean && !clean.startsWith('<') && !clean.includes('=') && !rawPaths.includes(clean)) rawPaths.push(clean);
                                 });
                             }
 
@@ -6920,6 +7105,30 @@ The user has CONFIRMED and VALIDATED your plan.
                                 isSuccess = false;
                                 completedDynamicActions.push(`Blocked <sparql> (disabled in HUD).`);
                             } else {
+                                if (this._codeGraphManager) {
+                                    const graphState = this._codeGraphManager.getBuildState?.();
+                                    const hasNodes = (this._codeGraphManager.getGraphData?.()?.nodes?.length || 0) > 0;
+                                    if (graphState !== 'ready' || !hasNodes) {
+                                        const graphMsgId = 'graph_build_' + Date.now();
+                                        this.processManager.updateDescription(processId, 'Building Architecture Graph (0 tokens consumed)...');
+                                        this.updateGeneratingState();
+                                        await this.addMessageToDiscussion({
+                                            id: graphMsgId,
+                                            role: 'system',
+                                            skipInPrompt: true,
+                                            content: `<div class="waiting-animation" style="display:flex; align-items:center; gap:10px; padding:6px 0;"><div class="spinner"></div><span><strong>Building / Updating Architecture Graph</strong> (0 tokens consumed)...</span></div>`
+                                        });
+                                        try {
+                                            await this._codeGraphManager.buildGraph((status: string) => {
+                                                this.processManager.updateDescription(processId, `Building Graph: ${status} (0 tokens)`);
+                                                this.updateGeneratingState();
+                                            });
+                                            await this.updateMessageContent(graphMsgId, `✅ **Architecture Graph Ready** (0 tokens consumed).`);
+                                        } catch (gErr: any) {
+                                            await this.updateMessageContent(graphMsgId, `⚠️ **Architecture Graph Build Warning**: ${gErr?.message || gErr}`);
+                                        }
+                                    }
+                                }
                                 const combinedSparql = `${action.attrStr || ''}`.match(/query=["']([\s\S]*?)["']/i)?.[1] || action.params;
                                 const sparql = combinedSparql.trim();
                                 const rawResult = await (this.agentManager as any).codeGraphManager.executeSparql(sparql);
@@ -6985,7 +7194,7 @@ The user has CONFIRMED and VALIDATED your plan.
                             const keepScript = /\bkeep=["']?true["']?/i.test(attrStr);
                             const waitMs = Math.min(120000, Math.max(1000, (waitSMatch ? parseInt(waitSMatch[1], 10) : 10) * 1000));
                             const timeoutMs = Math.min(300000, Math.max(5000, (timeoutSMatch ? parseInt(timeoutSMatch[1], 10) : 60) * 1000));
-                            const codeBody = action.params.trim();
+                            const codeBody = stripToolCallWrapperArtifacts(action.params).trim();
                             toolDisplayName = isBackground ? `${lang} (bg)` : (scriptNameMatch ? `${lang}:${scriptNameMatch[1]}` : lang);
 
                             if (!codeBody) {
@@ -7138,8 +7347,9 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                                             } else {
                                                 cmd = process.platform === 'win32' ? 'powershell' : 'bash';
                                                 if (process.platform === 'win32') {
-                                                    cmdArgs = ['-NoProfile', '-NonInteractive', '-Command', codeBody];
-                                                    isInlineShell = true;
+                                                    scriptPath = pathMod.join(tempDir, `lollms_exec_${stamp}.ps1`);
+                                                    fsMod.writeFileSync(scriptPath, codeBody, 'utf8');
+                                                    cmdArgs = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath];
                                                 } else {
                                                     scriptPath = pathMod.join(tempDir, `lollms_exec_${stamp}.sh`);
                                                     fsMod.writeFileSync(scriptPath, codeBody, 'utf8');
@@ -7243,6 +7453,88 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                                     }
                                 }
                             }
+                        } else if (action.tag === 'list_personas') {
+                            const personas = this._personalityManager?.getPersonalities() || [];
+                            if (personas.length === 0) {
+                                toolResult = 'No personalities found.';
+                                isSuccess = false;
+                            } else {
+                                toolResult = `### 🎭 AVAILABLE PERSONAS (${personas.length})\n` +
+                                    personas.map((p: any) => `- \`${p.id}\`: **${p.name}** — ${p.description || 'No description'}`).join('\n');
+                                isSuccess = true;
+                            }
+                            completedDynamicActions.push('Listed available personas');
+                        } else if (action.tag === 'spawn_subagent') {
+                            const attrStr = action.attrStr || '';
+                            const personaAttr = attrStr.match(/\bpersona=["']([^"']+)["']/i)?.[1]?.trim() || '';
+                            const customNameAttr = attrStr.match(/\bname=["']([^"']+)["']/i)?.[1]?.trim() || '';
+                            const customSysAttr = attrStr.match(/\bsystem_prompt=["']([^"']+)["']/i)?.[1]?.trim() || '';
+                            const maxRoundsAttr = parseInt(attrStr.match(/\bmax_rounds=["']?(\d+)["']?/i)?.[1] || '', 10);
+                            const subMaxRounds = Math.min(20, Math.max(1, !isNaN(maxRoundsAttr) ? maxRoundsAttr : (this._discussionCapabilities.multiAgentMaxRounds || 5)));
+                            const subtask = action.params.trim();
+
+                            const personas = this._personalityManager?.getPersonalities() || [];
+                            const matchedPersona = personas.find((p: any) =>
+                                p.id?.toLowerCase() === personaAttr.toLowerCase() ||
+                                p.name?.toLowerCase() === personaAttr.toLowerCase()
+                            );
+
+                            const canBuildOnSite = this._discussionCapabilities.multiAgentBuildOnSite === true;
+                            let subSystemPrompt = matchedPersona?.systemPrompt || '';
+                            let subLabel = matchedPersona?.name || customNameAttr || personaAttr || 'Specialist Sub-Agent';
+
+                            if (!subSystemPrompt && canBuildOnSite) {
+                                subSystemPrompt = customSysAttr || `You are ${subLabel}, an expert software engineering specialist.`;
+                            }
+
+                            if (!subSystemPrompt) {
+                                toolResult = `Error: Persona '${personaAttr}' not found and 'Build Persona On-Site' is disabled. Use <list_personas /> to see available personas.`;
+                                isSuccess = false;
+                            } else if (!subtask) {
+                                toolResult = 'Error: Empty subtask in <spawn_subagent>.';
+                                isSuccess = false;
+                            } else {
+                                toolDisplayName = subLabel;
+                                this.processManager.updateDescription(processId, `🎭 Sub-Agent (${subLabel}): Working...`);
+                                this.updateGeneratingState();
+
+                                const subSysFull = `${subSystemPrompt}\n\n### 🎭 SUB-AGENT PROTOCOL\nYou are a specialized sub-agent (**${subLabel}**) spawned by the Main Agent to complete a focused subtask in up to ${subMaxRounds} rounds.\n- Output code changes using \`<file path="..." action="write|patch|update_symbol|delete_code">\` tags.\n- When finished, you MUST output your final report inside:\n<subagent_report>\nSummary of what was done, files modified, and verification results.\n</subagent_report>`;
+
+                                const subHistory: ChatMessage[] = [
+                                    { role: 'system', content: subSysFull },
+                                    { role: 'user', content: `### 🎯 SUBTASK\n${subtask}\n\n### 📂 CONTEXT\n${currentContextPayload.projectTree}\n\n${currentContextPayload.selectedFilesContent || ''}` }
+                                ];
+
+                                let finalReport = '';
+                                for (let sr = 1; sr <= subMaxRounds; sr++) {
+                                    if (controller.signal.aborted) break;
+                                    this.processManager.updateDescription(processId, `🎭 Sub-Agent (${subLabel}) Round ${sr}/${subMaxRounds}...`);
+                                    this.updateGeneratingState();
+
+                                    const subResp = await this._lollmsAPI.sendChat(subHistory, null, controller.signal, targetModel, { thinking: false });
+                                    const cleanSub = stripThinkingTags(subResp).trim();
+                                    subHistory.push({ role: 'assistant', content: cleanSub });
+
+                                    if (this._discussionCapabilities.autoApply && (cleanSub.includes('<file') || cleanSub.includes('<<<<<<< SEARCH'))) {
+                                        await this.executeAutomationPipeline(cleanSub, assistantMessageId, controller.signal, processId, { skipContextTools: true, skipGuardianRepairLoop: true });
+                                    }
+
+                                    const reportMatch = cleanSub.match(/<subagent_report\b[^>]*>([\s\S]*?)<\/subagent_report>/i);
+                                    if (reportMatch) {
+                                        finalReport = reportMatch[1].trim();
+                                        break;
+                                    }
+                                    if (sr === subMaxRounds) {
+                                        finalReport = cleanSub;
+                                    } else {
+                                        subHistory.push({ role: 'user', content: `Continue or emit <subagent_report>...</subagent_report> to report back to the Main Agent.` });
+                                    }
+                                }
+
+                                toolResult = `### 🎭 SUB-AGENT REPORT (${subLabel})\n${finalReport || '(No report returned)'}`;
+                                isSuccess = true;
+                                completedDynamicActions.push(`Sub-agent ${subLabel} completed subtask`);
+                            }
                         } else if (action.tag === 'lollms_tool') {
                             const attrStr = action.attrStr || "";
                             const rawJson = action.params.trim();
@@ -7289,6 +7581,10 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                                     isSuccess = res.success;
                                     completedDynamicActions.push(`Managed symbols for ${targetPath}`);
                                 }
+                            } else if (isSparseMode && ['add_files_to_context', 'remove_files_from_context', 'show_symbol', 'peek_at_context', 'read_file', 'read_files'].includes(name)) {
+                                toolResult = `Error: Tool '${name}' is disabled in Sparse Mode. Use <get_tree /> and <show_file path="..." mode="full|symbols" /> instead.`;
+                                isSuccess = false;
+                                completedDynamicActions.push(`Blocked ${name} in Sparse Mode.`);
                             } else if (!this._discussionCapabilities.agentMode && (name === 'read_file' || name === 'read_files' || name === 'peek_at_context')) {
                                 toolResult = `Error: Tool '${name}' is disabled in non-agent mode. You must exclusively use <add_files_to_context>\npath/to/file\n</add_files_to_context> to add files from the project tree.`;
                                 isSuccess = false;
@@ -7451,9 +7747,10 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                     consecutiveFailsCount++;
                 }
 
-                await finalizeAndSaveTurn(currentFullResponseBuffer);
+                const cleanTurnText = stripThinkingTags(turnResponse).trim();
+                await finalizeAndSaveTurn(currentFullResponseBuffer, isSparseMode ? cleanTurnText : undefined);
 
-                const assistantTurnMsg: ChatMessage = { role: 'assistant', content: stripThinkingTags(turnResponse).trim() };
+                const assistantTurnMsg: ChatMessage = { role: 'assistant', content: cleanTurnText };
 
                 const batchResultsFormatted = executedResults.map((r, i) => {
                     const icon = r.success ? '✅' : '❌';
@@ -7461,10 +7758,14 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                 }).join('\n\n---\n\n');
 
                 const batchUserMsg: ChatMessage = { 
+                    id: 'sparse_obs_' + Date.now() + '_' + currentTurnIndex,
                     role: 'user', 
                     content: `### 📋 BATCH EXECUTION RESULTS (${executedResults.length} actions executed in order)\n\n${batchResultsFormatted}\n\nReview all results above, adjust your reasoning, and proceed with the next logical step of the user request.` 
                 };
                 loopTransientTurns.push(assistantTurnMsg, batchUserMsg);
+                if (isSparseMode && this._currentDiscussion?.llmHistory) {
+                    this._currentDiscussion.llmHistory.push(batchUserMsg);
+                }
 
                 const getTransientChars = (msgs: ChatMessage[]) => msgs.reduce((sum, m) => {
                     const txt = typeof m.content === 'string'
@@ -7473,7 +7774,7 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                     return sum + txt.length;
                 }, 0);
 
-                if (loopTransientTurns.length > 2 && getTransientChars(loopTransientTurns.slice(0, -2)) > 6000) {
+                if (!isSparseMode && loopTransientTurns.length > 2 && getTransientChars(loopTransientTurns.slice(0, -2)) > 6000) {
                     const olderTransient = loopTransientTurns.slice(0, -2).map(m => {
                         if (typeof m.content === 'string' && m.content.length > 600) {
                             return { ...m, content: `${m.content.substring(0, 400)}\n... [Earlier turn tool output compacted to save context tokens]` };
@@ -7524,6 +7825,11 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                 );
                 currentContextPayload = turnBudgetOpt.contextData;
                 history = turnBudgetOpt.history;
+                if (turnBudgetOpt.compressionCollapsible && assistantMessageId) {
+                    currentFullResponseBuffer += turnBudgetOpt.compressionCollapsible;
+                    fullResponse = currentFullResponseBuffer;
+                    await this.updateMessageContent(assistantMessageId, currentFullResponseBuffer, true);
+                }
 
                 const contextExploded = !this._discussionCapabilities.ignoreContextSize &&
                     hasContextExpandingTools &&
@@ -7545,11 +7851,10 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                     if (typeof batchUserMsg.content === 'string') {
                         batchUserMsg.content += `\n\n### ⚠️ CONTEXT SIZE EXCEEDED — SPLIT WORK INTO PHASES (MANDATORY)
 The requested context/tool operations pushed the total context size to ~${turnBudgetOpt.initialTotalTokens.toLocaleString()} tokens (exceeding the safe threshold of ~${turnBudgetOpt.triggerBudget.toLocaleString()} / ${turnBudgetOpt.maxTokens.toLocaleString()} tokens).
-To prevent infinite pruning/unmuting loops, **split your work into sequential phases** using the exact \`<plan>\` format below.
+To prevent infinite pruning/unmuting loops, **split your work into sequential phases** using the exact raw <plan> XML format below (never wrap in backticks or fences).
 
 **MANDATORY NEXT RESPONSE FORMAT:**
-Output **ONLY** a \`<plan>\` block (do NOT emit \`<unmute_files>\`, \`<add_files_to_context>\`, or \`<file>\` tags in this planning response):
-\`\`\`xml
+Output **ONLY** a raw <plan> block (do NOT emit unmute_files, add_files_to_context, or file tags in this planning response):
 <plan>
     <findings>
         Briefly summarize what is known so far and why the work is divided into these phases.
@@ -7568,29 +7873,33 @@ Output **ONLY** a \`<plan>\` block (do NOT emit \`<unmute_files>\`, \`<add_files
         </files_list>
     </phase>
 </plan>
-\`\`\`
 Keep each phase focused on a small subset (1–3 files${requestedTargetsList.length > 0 ? ` from: ${requestedTargetsList.map(f => `\`${f}\``).join(', ')}` : ''}) so every phase fits comfortably inside the ~${turnBudgetOpt.triggerBudget.toLocaleString()} token budget.`;
                     }
                 } else {
                     if (turnBudgetOpt.cutFiles && turnBudgetOpt.cutFiles.length > 0) {
                         turnBudgetOpt.cutFiles.forEach(cf => cutByCompressionFiles.add(cf));
                         if (typeof batchUserMsg.content === 'string') {
-                            batchUserMsg.content += `\n\n> ⚠️ **Context Budget Notice**: To fit the model's context window, the Context Manager compacted/muted: ${turnBudgetOpt.cutFiles.map(f => `\`${f}\``).join(', ')}.\n> **Work in Phases**: Do NOT re-request all cut files at once. Complete your edits/analysis on the currently loaded [C] subset first, call \`<mute_files>\` on finished files before loading the next subset, or use \`<show_symbol>\` / \`<peek_files>\` for targeted lookups.`;
+                            batchUserMsg.content += `\n\n> ⚠️ **Context Budget Notice**: To fit the model's context window, the Context Manager compacted/muted: ${turnBudgetOpt.cutFiles.map(f => `\`${f}\``).join(', ')}.\n> **Work in Phases**: Do NOT re-request all cut files at once. Complete your edits/analysis on the currently loaded [C] subset first, emit <mute_files> on finished files before loading the next subset, or use <show_symbol> / <peek_files> for targeted lookups.`;
                         }
                     }
 
                     if (consecutiveCompressionLoopCount >= 2 || (isDuplicateRepetition && !anySuccess)) {
                         forceFinalAnswerNoTools = true;
                         if (typeof batchUserMsg.content === 'string') {
-                            batchUserMsg.content += `\n\n### 🛑 CONTEXT LOOP PROTECTION ENGAGED\nAuto Mode tool execution is paused for your next response to prevent an infinite context-activation loop.\nRespond directly NOW using your currently loaded files: deliver the \`<file>\` edits for this phase, summarize what remains for the next phase, or emit a \`<user_instruction>\` block telling the user what to run or verify.`;
+                            batchUserMsg.content += `\n\n### 🛑 CONTEXT LOOP PROTECTION ENGAGED\nAuto Mode tool execution is paused for your next response to prevent an infinite context-activation loop.\nRespond directly NOW using your currently loaded files: deliver the <file> edits for this phase, summarize what remains for the next phase, or emit a <user_instruction> block telling the user what to run or verify.`;
                         }
                     }
                 }
 
-                loopMessages = ensureStrictAlternatingRoles([
-                    ...buildLoopMessages(currentContextPayload, false),
-                    ...loopTransientTurns
-                ]);
+                loopMessages = (isSparseMode && cachedSparseBaseMessages)
+                    ? ensureStrictAlternatingRoles([
+                        ...cachedSparseBaseMessages,
+                        ...loopTransientTurns
+                    ])
+                    : ensureStrictAlternatingRoles([
+                        ...buildLoopMessages(currentContextPayload, false),
+                        ...loopTransientTurns
+                    ]);
 
                 await runTurn(isInsideMultiPhaseExecution);
             } else if (requiresEndTagCap && !turnEndTagged && !forceFinalAnswerNoTools) {
@@ -7601,17 +7910,17 @@ Keep each phase focused on a small subset (1–3 files${requestedTargetsList.len
                 loopMessages.push({ role: 'assistant', content: stripThinkingTags(turnResponse).trim() });
                 const roundsRemainingEndTag = Math.max(0, maxTurnsLimit - currentTurnIndex);
                 const endTagBudgetWarning = roundsRemainingEndTag === 1
-                    ? `\n🛑 **LAST AUTO-MODE ROUND (1/${maxTurnsLimit} remaining)**: This is your FINAL automatic turn. Deliver your final report, clean up any temporary files, and end with \`</end>\` (or ask the user for more rounds).`
+                    ? `\n🛑 **LAST AUTO-MODE ROUND (1/${maxTurnsLimit} remaining)**: This is your FINAL automatic turn. Deliver your final report, clean up any temporary files, and end with </end> (or ask the user for more rounds).`
                     : (roundsRemainingEndTag <= 3
-                        ? `\n⚠️ **APPROACHING ROUND LIMIT (${roundsRemainingEndTag}/${maxTurnsLimit} remaining)**: Prepare to wrap up, clean up temporary files, and end with \`</end>\` or ask the user for more rounds.`
+                        ? `\n⚠️ **APPROACHING ROUND LIMIT (${roundsRemainingEndTag}/${maxTurnsLimit} remaining)**: Prepare to wrap up, clean up temporary files, and end with </end> or ask the user for more rounds.`
                         : `\n🔄 **Auto-Mode Round Budget**: ${roundsRemainingEndTag} of ${maxTurnsLimit} round(s) remaining.`);
                 const endTagContinuationMsg: ChatMessage = {
                     role: 'user',
                     content: `${turnPatchReport ? `${turnPatchReport}\n` : ''}### ⏳ CONTINUATION REQUIRED — EXPLICIT END TAG MISSING
 "Require Explicit End Tag" is enabled and your response did not contain the completion marker.${endTagBudgetWarning}
-- If work remains, continue IMMEDIATELY: use tool tags ${toolExamples} or \`<file path="..." action="write|patch|update_symbol">\` mutation tags.
+- If work remains, continue IMMEDIATELY: emit raw top-level tool tags ${toolExamples} or <file path="..." action="write|patch|update_symbol"> mutation tags (never wrapped in backticks or code fences).
 - Do NOT wait for the user to say "continue".
-- **NEVER** emit \`</end>\` or \`</done>\` on intermediate turns (doing so halts the loop immediately). Emit \`</end>\` (or \`</done>\`) **ONLY** in your final response when the entire task is 100% complete.
+- **NEVER** emit </end> or </done> on intermediate turns (doing so halts the loop immediately). Emit </end> (or </done>) **ONLY** in your final response when the entire task is 100% complete.
 
 Respond immediately.`
                 };
@@ -7632,10 +7941,25 @@ Respond immediately.`
                 );
                 currentContextPayload = endTagBudgetOpt.contextData;
                 history = endTagBudgetOpt.history;
-                loopMessages = ensureStrictAlternatingRoles([
-                    ...buildLoopMessages(currentContextPayload, false),
-                    ...loopTransientTurns
-                ]);
+                if (endTagBudgetOpt.compressionCollapsible && assistantMessageId) {
+                    currentFullResponseBuffer += endTagBudgetOpt.compressionCollapsible;
+                    fullResponse = currentFullResponseBuffer;
+                    await this.updateMessageContent(assistantMessageId, currentFullResponseBuffer, true);
+                }
+                const cleanEndTagTurn = stripThinkingTags(turnResponse).trim();
+                await finalizeAndSaveTurn(currentFullResponseBuffer, isSparseMode ? cleanEndTagTurn : undefined);
+                if (isSparseMode && this._currentDiscussion?.llmHistory) {
+                    this._currentDiscussion.llmHistory.push({ ...endTagContinuationMsg, id: 'sparse_end_' + Date.now() });
+                }
+                loopMessages = (isSparseMode && cachedSparseBaseMessages)
+                    ? ensureStrictAlternatingRoles([
+                        ...cachedSparseBaseMessages,
+                        ...loopTransientTurns
+                    ])
+                    : ensureStrictAlternatingRoles([
+                        ...buildLoopMessages(currentContextPayload, false),
+                        ...loopTransientTurns
+                    ]);
                 await runTurn(isInsideMultiPhaseExecution);
                 return;
             } else if (isAutoModeActive && roundEntry.patchesFailed.length > 0 && consecutiveFailsCount < maxFailsAllowed && !forceFinalAnswerNoTools) {
@@ -7646,93 +7970,183 @@ Respond immediately.`
                 roundEntry.notes.push(`Patch failure reported to coder (${roundEntry.patchesFailed.length} failed)`);
                 this.log(`[Auto Mode] ${roundEntry.patchesFailed.length} patch(es) failed to apply. Reporting to coder for next round (${consecutiveFailsCount}/${maxFailsAllowed}).`, 'WARN');
 
+                const cleanFailTurn = stripThinkingTags(turnResponse).trim();
+                await finalizeAndSaveTurn(currentFullResponseBuffer, isSparseMode ? cleanFailTurn : undefined);
                 const failFeedbackMsg: ChatMessage = {
+                    id: 'sparse_fail_' + Date.now(),
                     role: 'user',
-                    content: `### ❌ PATCH APPLICATION FAILED (${roundEntry.patchesFailed.length} file(s))\nThe following patches failed to apply to disk:\n${failedReport}\n\nPlease inspect the current file contents in \`LOADED FILE CONTENTS\` and output corrected \`<file path="..." action="patch|update_symbol|write">\` blocks.`
+                    content: isSparseMode
+                        ? `### ❌ PATCH APPLICATION FAILED (${roundEntry.patchesFailed.length} file(s))\nThe following patches failed to apply to disk:\n${failedReport}\n\nUse \`<show_file path="..." mode="full" />\` if you need to re-check exact lines, then output corrected \`<file path="..." action="patch|update_symbol|write">\` blocks.`
+                        : `### ❌ PATCH APPLICATION FAILED (${roundEntry.patchesFailed.length} file(s))\nThe following patches failed to apply to disk:\n${failedReport}\n\nPlease inspect the current file contents in \`LOADED FILE CONTENTS\` and output corrected \`<file path="..." action="patch|update_symbol|write">\` blocks.`
                 };
-                loopTransientTurns.push({ role: 'assistant', content: stripThinkingTags(turnResponse).trim() }, failFeedbackMsg);
-                loopMessages = ensureStrictAlternatingRoles([
-                    ...buildLoopMessages(currentContextPayload, false),
-                    ...loopTransientTurns
-                ]);
+                loopTransientTurns.push({ role: 'assistant', content: cleanFailTurn }, failFeedbackMsg);
+                if (isSparseMode && this._currentDiscussion?.llmHistory) {
+                    this._currentDiscussion.llmHistory.push(failFeedbackMsg);
+                }
+                loopMessages = (isSparseMode && cachedSparseBaseMessages)
+                    ? ensureStrictAlternatingRoles([
+                        ...cachedSparseBaseMessages,
+                        ...loopTransientTurns
+                    ])
+                    : ensureStrictAlternatingRoles([
+                        ...buildLoopMessages(currentContextPayload, false),
+                        ...loopTransientTurns
+                    ]);
                 await runTurn(isInsideMultiPhaseExecution);
                 return;
             } else {
                 // Stop Cause 3: No pending tool call / no further continuation required when requireExplicitEndTag is off -> stop cleanly
                 roundEntry.notes.push(roundEntry.appliedCount > 0 ? 'Final changes applied' : 'Final response delivered');
                 this.log(`[Auto Mode] Stopping cleanly (discoveredActions=${discoveredActions.length}, turnHasFileUpdates=${turnHasFileUpdates}, requireExplicitEndTag=${requiresEndTagCap}).`, 'INFO');
-                await finalizeAndSaveTurn(currentFullResponseBuffer);
+                await finalizeAndSaveTurn(currentFullResponseBuffer, isSparseMode ? stripThinkingTags(turnResponse).trim() : undefined);
             }
         };
 
-        const emitMultiTurnSummaryIfNeeded = async () => {
-            if (multiTurnSummaryEmitted || roundSummaries.length <= 1 || controller?.signal.aborted) {
+        const emitHarnessStatsIfNeeded = async () => {
+            if (harnessStatsEmitted || roundMetrics.length === 0 || !assistantMessageId || controller?.signal.aborted) {
                 return;
             }
-            multiTurnSummaryEmitted = true;
+            harnessStatsEmitted = true;
+
+            const totalInput = roundMetrics.reduce((s, r) => s + r.inputTokens, 0);
+            const totalOutput = roundMetrics.reduce((s, r) => s + r.outputTokens, 0);
+            const totalTaskTokens = totalInput + totalOutput;
+            const totalDurationMs = roundMetrics.reduce((s, r) => s + r.durationMs, 0);
 
             const totalApplied = roundSummaries.reduce((acc, r) => acc + r.appliedCount, 0);
             const totalScouting = roundSummaries.reduce((acc, r) => acc + r.scoutingActions.length, 0);
             const totalFailed = roundSummaries.reduce((acc, r) => acc + r.patchesFailed.length, 0);
 
-            const roundSections = roundSummaries.map(r => {
-                const badges: string[] = [];
-                if (r.patchesApplied.length > 0) badges.push(`📝 ${r.patchesApplied.length} file(s) patched`);
-                if (r.patchesFailed.length > 0) badges.push(`❌ ${r.patchesFailed.length} patch(es) failed`);
-                if (r.blockedFiles.length > 0) badges.push(`🛡️ ${r.blockedFiles.length} blocked`);
-                if (r.scoutingActions.length > 0) badges.push(`🔍 ${r.scoutingActions.length} scouting/tool action(s)`);
-                if (badges.length === 0 && r.notes.length > 0) badges.push(r.notes[0]);
+            let cleanObjective = rawUserPromptText || '';
+            if (cleanObjective.startsWith('FORM_SUBMISSION:')) {
+                try {
+                    const parsedForm = JSON.parse(cleanObjective.substring(16).trim());
+                    cleanObjective = 'Form submission: ' + Object.entries(parsedForm).map(([k, v]) => `${k}=${v}`).join(', ');
+                } catch {}
+            }
+            cleanObjective = cleanObjective.replace(/\s+/g, ' ').trim();
+            if (cleanObjective.length > 600) {
+                cleanObjective = cleanObjective.slice(0, 600) + '...';
+            }
 
-                const lines: string[] = [];
-                lines.push(`#### Round ${r.round}${badges.length > 0 ? ` — ${badges.join(' · ')}` : ''}`);
+            let priorInputTokens = 0;
+            let priorOutputTokens = 0;
+            let priorTotalTokens = 0;
+            let priorDurationMs = 0;
+            let priorTasksCount = 0;
 
-                if (r.patchesApplied.length > 0) {
-                    lines.push(`- **Applied Patches (${r.appliedCount} block(s))**: ${r.patchesApplied.map(p => `✅ \`${p.filePath}\``).join(', ')}`);
+            for (const m of (this._currentDiscussion?.messages || [])) {
+                if (!m || m.id === assistantMessageId || m.role !== 'assistant' || m.skipInPrompt) continue;
+                const txt = typeof m.content === 'string'
+                    ? m.content
+                    : (Array.isArray(m.content) ? m.content.map((p: any) => p?.type === 'text' ? (p.text || '') : '').join('\n') : '');
+                const hMatch = txt.match(/<harness_stats\s+data=(?:'([^']*)'|"([^"]*)")\s*\/?>/i)
+                    || txt.match(/<harness_stats\s+data=['"]([\s\S]*?)['"]\s*\/?>/i);
+                if (hMatch) {
+                    try {
+                        const rawAttr = (hMatch[1] ?? hMatch[2] ?? '')
+                            .replace(/&lt;/g, '<')
+                            .replace(/&gt;/g, '>')
+                            .replace(/&quot;/g, '"')
+                            .replace(/&#39;/g, "'")
+                            .replace(/&amp;/g, '&');
+                        const parsed = JSON.parse(rawAttr);
+                        const pIn = Number(parsed.totalInputTokens) || 0;
+                        const pOut = Number(parsed.totalOutputTokens) || 0;
+                        priorInputTokens += pIn;
+                        priorOutputTokens += pOut;
+                        priorTotalTokens += Number(parsed.totalTokens) || (pIn + pOut);
+                        priorDurationMs += Number(parsed.totalDurationMs) || 0;
+                        priorTasksCount += 1;
+                        continue;
+                    } catch {}
                 }
-                if (r.patchesFailed.length > 0) {
-                    r.patchesFailed.forEach(fp => {
-                        lines.push(`- ❌ **Patch Failed** (\`${fp.filePath}\`): ${fp.error}`);
-                    });
+                const estOut = Math.ceil(txt.replace(/<harness_stats\b[^>]*\/?>/gi, '').length / 3.5);
+                if (estOut > 0) {
+                    priorOutputTokens += estOut;
+                    priorTotalTokens += estOut;
+                    priorTasksCount += 1;
                 }
-                if (r.blockedFiles.length > 0) {
-                    lines.push(`- 🛡️ **Blocked Blind Patch**: ${r.blockedFiles.map(bf => `\`${bf}\``).join(', ')}`);
+            }
+
+            const globalInputTokens = priorInputTokens + totalInput;
+            const globalOutputTokens = priorOutputTokens + totalOutput;
+            const globalTotalTokens = priorTotalTokens + totalTaskTokens;
+            const globalDurationMs = priorDurationMs + totalDurationMs;
+            const globalTasksCount = priorTasksCount + 1;
+
+            if (this._currentDiscussion) {
+                this._currentDiscussion.tokenUsage = {
+                    totalInputTokens: globalInputTokens,
+                    totalOutputTokens: globalOutputTokens,
+                    totalTokens: globalTotalTokens,
+                    totalDurationMs: globalDurationMs,
+                    taskCount: globalTasksCount
+                };
+            }
+
+            const activeContextTokens = this._currentDiscussion?.lastTokenMetrics?.total || 0;
+            const contextWindowSize = this._currentDiscussion?.lastTokenMetrics?.contextSize || getContextLimitForModel(targetModel) || 128000;
+
+            const statsPayload = JSON.stringify({
+                rounds: roundMetrics.length,
+                totalInputTokens: totalInput,
+                totalOutputTokens: totalOutput,
+                totalTokens: totalTaskTokens,
+                totalDurationMs,
+                objective: cleanObjective,
+                perRound: roundMetrics,
+                executionSummary: {
+                    totalRounds: roundSummaries.length,
+                    totalApplied,
+                    totalFailed,
+                    totalScouting,
+                    stoppedByMaxRounds,
+                    maxRoundsLimit: maxTurnsLimit,
+                    rounds: roundSummaries.map(r => ({
+                        round: r.round,
+                        appliedCount: r.appliedCount,
+                        patchesApplied: r.patchesApplied.map(p => p.filePath),
+                        patchesFailed: r.patchesFailed,
+                        blockedFiles: r.blockedFiles,
+                        scoutingActions: r.scoutingActions,
+                        notes: r.notes
+                    }))
+                },
+                discussionComparison: {
+                    priorInputTokens,
+                    priorOutputTokens,
+                    priorTotalTokens,
+                    priorTasksCount,
+                    globalInputTokens,
+                    globalOutputTokens,
+                    globalTotalTokens,
+                    globalDurationMs,
+                    globalTasksCount,
+                    activeContextTokens,
+                    contextWindowSize
                 }
-                if (r.scoutingActions.length > 0) {
-                    r.scoutingActions.forEach(act => {
-                        const icon = act.success ? '✅' : '❌';
-                        const detailText = act.detail ? `: \`${act.detail.replace(/`/g, "'")}\`` : '';
-                        lines.push(`- ${icon} **Scouting / Action** (\`${act.tag}\`)${detailText}`);
-                    });
-                }
-                if (r.notes.length > 0 && (r.patchesApplied.length > 0 || r.scoutingActions.length > 0)) {
-                    lines.push(`- *Outcome*: ${r.notes.join('; ')}`);
-                } else if (r.notes.length > 0 && badges.length === 0) {
-                    lines.push(`- ${r.notes.join('; ')}`);
-                }
-                return lines.join('\n');
-            }).join('\n\n');
-
-            const statsSummary = [
-                `**${roundSummaries.length} Rounds**`,
-                `${totalApplied} Patch${totalApplied === 1 ? '' : 'es'} Applied`,
-                `${totalScouting} Scouting/Tool Action${totalScouting === 1 ? '' : 's'}`,
-                totalFailed > 0 ? `${totalFailed} Failed` : ''
-            ].filter(Boolean).join(' · ');
-
-            const summaryBody = `> 👁️ **User-Only Multi-Turn Summary** *(This block is displayed only for you and is excluded from AI prompts)*\n\n${roundSections}`;
-
-            const summaryCardContent = `<details open class="processing-block"><summary><i class="codicon codicon-layers"></i> Multi-Turn Execution Summary (${statsSummary})</summary><div class="processing-body">\n\n${summaryBody}\n\n</div></details>
-
-`;
-
-            await this.addMessageToDiscussion({
-                id: 'multi_turn_summary_' + Date.now(),
-                role: 'system',
-                skipInPrompt: true,
-                personalityName: '📊 Multi-Turn Summary (User Only)',
-                content: summaryCardContent,
-                timestamp: Date.now()
             });
+
+            const escapedStats = statsPayload
+                .replace(/&/g, '&amp;')
+                .replace(/'/g, '&#39;')
+                .replace(/"/g, '&quot;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;');
+
+            const statsTag = `\n\n<harness_stats data='${escapedStats}' />`;
+            currentFullResponseBuffer += statsTag;
+            fullResponse = currentFullResponseBuffer;
+            await this.updateMessageContent(assistantMessageId, currentFullResponseBuffer, true);
+            if (!this._isDisposed) {
+                this._panel.webview.postMessage({
+                    command: 'finalizeMessage',
+                    id: assistantMessageId,
+                    fullContent: currentFullResponseBuffer,
+                    appliedState: this._currentDiscussion?.appliedState?.[assistantMessageId]
+                });
+            }
         };
 
         await runTurn();
@@ -7757,18 +8171,8 @@ Respond immediately.`
         const normalizedBuffer = normalizePseudoFileBlocks(currentFullResponseBuffer);
         const hasCodeBlocks = normalizedBuffer.includes('<file') || normalizedBuffer.includes('<<<<<<< SEARCH');
 
-        // End-of-Generation Context Verification Check
+        // End-of-Generation Auto-Apply Check
         if (!formDetectedInTurn && hasCodeBlocks && !controller?.signal.aborted) {
-            const verification = await this.verifyGeneratedPatchContext(normalizedBuffer);
-            if (!verification.valid) {
-                const unpossessedList = verification.unpossessedFiles.join(', ');
-                this.log(`[End-of-Generation Verifier] Coder attempted to modify existing unseen files: [${unpossessedList}]`, 'WARN');
-                await this.handleContextVerifierFailure(verification.unpossessedFiles, isFastMode, controller.signal, processId);
-                patchesAppliedInLoop = true;
-                await emitMultiTurnSummaryIfNeeded();
-                return;
-            }
-
             const hasDeleteFilesInBuffer = this._discussionCapabilities.fileDelete !== false &&
                 /(?:^[ \t]*|(?<=>)[ \t]*)<(?:delete_files|delete_file)\b/im.test(normalizedBuffer);
             if (this._discussionCapabilities.autoApply && processId && !patchesAppliedInLoop && !hasDeleteFilesInBuffer) {
@@ -7783,7 +8187,7 @@ Respond immediately.`
         }
 
         if (!this._activeMultiPartPlan) {
-            await emitMultiTurnSummaryIfNeeded();
+            await emitHarnessStatsIfNeeded();
         }
 
         // ── CONCATENATE ALL STEPS INTO A SINGLE UNIFIED MESSAGE ──
@@ -7982,6 +8386,8 @@ ${phaseSigs}${phaseTargets}> 🎯 **Instructions for Implementation**:
 
             this._activeMultiPartPlan = undefined;
             const cleanFinal = stripThinkingTags(currentFullResponseBuffer).trim();
+            currentFullResponseBuffer = cleanFinal;
+            fullResponse = cleanFinal;
             await this.updateMessageContent(assistantMessageId, cleanFinal);
             if (!this._isDisposed && this._panel.webview) {
                 this._panel.webview.postMessage({
@@ -7990,7 +8396,7 @@ ${phaseSigs}${phaseTargets}> 🎯 **Instructions for Implementation**:
                     fullContent: currentFullResponseBuffer
                 });
             }
-            await emitMultiTurnSummaryIfNeeded();
+            await emitHarnessStatsIfNeeded();
         }
 
         this.processManager.unregister(processId);
@@ -10273,6 +10679,13 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                         const res = await this._contextManager.unpackDirectory(dir);
                                         if (res?.message) chunks.push(res.message);
                                     }
+                                } else if (act.type === 'get_tree') {
+                                    const res = await this._contextManager.getCleanProjectTree({ path: act.payload?.path });
+                                    if (res.success && res.tree) chunks.push(`### 🌳 PROJECT TREE\n${res.tree}`);
+                                } else if (act.type === 'show_file' && act.payload?.path) {
+                                    const { showFileTool } = require('../../tools/builtins/showFile');
+                                    const sfRes = await showFileTool.execute(act.payload, env as any, new AbortController().signal);
+                                    if (sfRes?.output) chunks.push(sfRes.output.trim());
                                 } else if (act.type === 'load_knowledge' && act.payload?.path) {
                                     const { KnowledgeManager } = require('../../knowledgeManager');
                                     const km = new KnowledgeManager(this._discussionManager.context);
@@ -10690,6 +11103,32 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                     isSuccess = !String(sparqlOut).includes('Error');
                                     outputText = sparqlOut || 'No matches.';
                                     resultsLog.push(`#### ${isSuccess ? '✅' : '❌'} SPARQL Query\n${outputText}`);
+                                } else if (action.type === 'get_tree') {
+                                    const { getTreeTool } = require('../../tools/builtins/getTree');
+                                    const env = {
+                                        agentManager: this.agentManager,
+                                        workspaceRoot: folders?.[0],
+                                        contextManager: this._contextManager,
+                                        lollmsApi: this._lollmsAPI,
+                                        currentPlan: (this.agentManager as any)?.currentPlan || null
+                                    };
+                                    const treeRes = await getTreeTool.execute(action.payload || {}, env as any, execCtrl.signal);
+                                    isSuccess = treeRes.success;
+                                    outputText = treeRes.output;
+                                    resultsLog.push(`#### ${treeRes.success ? '✅' : '❌'} Get Tree\n${treeRes.output}`);
+                                } else if (action.type === 'show_file') {
+                                    const { showFileTool } = require('../../tools/builtins/showFile');
+                                    const env = {
+                                        agentManager: this.agentManager,
+                                        workspaceRoot: folders?.[0],
+                                        contextManager: this._contextManager,
+                                        lollmsApi: this._lollmsAPI,
+                                        currentPlan: (this.agentManager as any)?.currentPlan || null
+                                    };
+                                    const sfRes = await showFileTool.execute(action.payload || {}, env as any, execCtrl.signal);
+                                    isSuccess = sfRes.success;
+                                    outputText = sfRes.output;
+                                    resultsLog.push(`#### ${sfRes.success ? '✅' : '❌'} Show File (${action.payload?.path || ''})\n${sfRes.output}`);
                                 } else if (action.type === 'load_knowledge') {
                                     const secPath = action.payload?.path || '';
                                     const { KnowledgeManager } = require('../../knowledgeManager');
@@ -14362,7 +14801,7 @@ ${itemizedReports.join('\n\n---\n\n')}
 
   private formatSafeToolResult(rawResult: string): string {
       let escaped = String(rawResult || '').replace(
-          /<\/?(?:details|div|summary|script|style|iframe|pre|textarea|xmp|file|delete_code|delete_file|delete_files|think|thinking|thought|analysis|reasoning|lollms_tool|lollms_form|form|execute_code|add_files_to_context|remove_files_from_context|mute_files|unmute_files|load_structure|read_definitions|show_symbol|get_symbol_code|read_symbol|manage_symbols|unpack_directory|peek_files|read_full_file|read_file|read_external_file|grep|grep_search|search_files|sparql|query_architecture|run_tests|load_knowledge|update_knowledge|record_insight|add_insight|mission_briefing|user_instruction|plan|findings|phase|instruction|files_list|agent_round|milestone|project_memory)\b[^>]*>?/gi,
+          /<\/?(?:details|div|summary|script|style|iframe|pre|textarea|xmp|file|delete_code|delete_file|delete_files|think|thinking|thought|analysis|reasoning|lollms_tool|lollms_form|form|execute_code|get_tree|show_file|add_files_to_context|remove_files_from_context|mute_files|unmute_files|load_structure|read_definitions|show_symbol|get_symbol_code|read_symbol|manage_symbols|unpack_directory|peek_files|read_full_file|read_file|read_external_file|grep|grep_search|search_files|sparql|query_architecture|run_tests|load_knowledge|update_knowledge|record_insight|add_insight|mission_briefing|user_instruction|plan|findings|phase|instruction|files_list|agent_round|milestone|project_memory)\b[^>]*>?/gi,
           (m) => m.replace(/</g, '&lt;').replace(/>/g, '&gt;')
       );
 
@@ -14448,7 +14887,7 @@ ${itemizedReports.join('\n\n---\n\n')}
 
       // 3. Protect fenced code blocks (matching variable-length backtick/tilde fences outside <file>/processing-block)
       //    and inline backticks
-      const toolTagNamesPattern = /^(?:add_files_to_context|remove_files_from_context|mute_files|unmute_files|load_knowledge|update_knowledge|unpack_directory|load_structure|read_definitions|show_symbol|get_symbol_code|read_symbol|peek_files|read_full_file|read_file|read_external_file|grep|grep_search|search_files|manage_symbols|query_architecture|sparql|run_tests|lollms_tool|execute_code|lollms_form)\b/i;
+      const toolTagNamesPattern = /^(?:get_tree|show_file|add_files_to_context|remove_files_from_context|mute_files|unmute_files|load_knowledge|update_knowledge|unpack_directory|load_structure|read_definitions|show_symbol|get_symbol_code|read_symbol|peek_files|read_full_file|read_file|read_external_file|grep|grep_search|search_files|manage_symbols|query_architecture|sparql|run_tests|lollms_tool|execute_code|lollms_form)\b/i;
       let openFence: { start: number; bodyStart: number; char: string; len: number; langHint: string } | null = null;
 
       let lineStart = 0;
@@ -14579,6 +15018,7 @@ ${itemizedReports.join('\n\n---\n\n')}
       const OPAQUE_CODE_TAGS = new Set(['execute_code']);
       const PLAN_CHILD_TAGS = new Set(['findings', 'phase', 'instruction', 'files_list']);
       const REQUIRE_ATTR_OR_CLOSE = new Set([
+          'get_tree', 'show_file',
           'add_files_to_context', 'remove_files_from_context', 'mute_files', 'unmute_files',
           'load_structure', 'read_definitions', 'show_symbol', 'get_symbol_code', 'read_symbol',
           'manage_symbols', 'unpack_directory', 'peek_files', 'read_full_file', 'read_file',
@@ -15076,6 +15516,7 @@ ${itemizedReports.join('\n\n---\n\n')}
               .replace(/<details\s+class=["']lollms-form-block["']>[\s\S]*?<\/details>/gi, '')
               .replace(/<lollms_tool\b[^>]*>[\s\S]*?<\/lollms_tool>/gi, '')
               .replace(/<agent_git_diff\b[^>]*\/?>/gi, '')
+              .replace(/<harness_stats\b[^>]*\/?>/gi, '')
               .trim();
       } else if (Array.isArray(content)) {
           return content.map((part: any) => {
@@ -15242,11 +15683,27 @@ ${itemizedReports.join('\n\n---\n\n')}
               .join('\n');
       }
 
+      let scratchpadRef = '';
+      try {
+          const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+          if (wsRoot) {
+              const fsMod = require('fs');
+              const pathMod = require('path');
+              const spPath = pathMod.join(wsRoot, '.lollms', 'scratchpad.md');
+              if (fsMod.existsSync(spPath)) {
+                  const spText = fsMod.readFileSync(spPath, 'utf8').trim();
+                  if (spText) {
+                      scratchpadRef = `\n\n> **Authoritative Ground Truth**: Rely on the \`RESUMED STATE & DURABLE SCRATCHPAD\` block above for exact symbol names, signatures, and \`[R#]\` findings.`;
+                  }
+              }
+          }
+      } catch {}
+
       const ts = Date.now();
       const compressedUserMsg: ChatMessage = {
           id: `compressed_history_user_${ts}`,
           role: 'user',
-          content: `[COMPRESSED CONVERSATION HISTORY — SUMMARIZED UP TO PREVIOUS ASSISTANT RESPONSE]\nEarlier turns (${sliceToCompress.length} messages) were compressed to fit context limits:\n\n${summaryText}`
+          content: `[COMPRESSED CONVERSATION HISTORY — SUMMARIZED UP TO PREVIOUS ASSISTANT RESPONSE]\nEarlier turns (${sliceToCompress.length} messages) were compressed to fit context limits:\n\n${summaryText}${scratchpadRef}`
       };
       const compressedAckMsg: ChatMessage = {
           id: `compressed_history_ack_${ts}`,
@@ -15305,7 +15762,7 @@ ${itemizedReports.join('\n\n---\n\n')}
         currentAssistantMessageId?: string,
         processId?: string,
         extraOverheadTokens: number = 0
-    ): Promise<{ contextData: ContextResult, history: ChatMessage[], cutFiles: string[], shrunkFiles: string[], mutedFiles: string[], exploded: boolean, initialTotalTokens: number, triggerBudget: number, maxTokens: number }> {
+    ): Promise<{ contextData: ContextResult, history: ChatMessage[], cutFiles: string[], shrunkFiles: string[], mutedFiles: string[], exploded: boolean, initialTotalTokens: number, triggerBudget: number, maxTokens: number, compressionCollapsible?: string }> {
         if (!this._currentDiscussion || !this._contextManager) {
             return { contextData: currentContext, history: historyMessages || [], cutFiles: [], shrunkFiles: [], mutedFiles: [], exploded: false, initialTotalTokens: 0, triggerBudget: 128000, maxTokens: 128000 };
         }
@@ -15594,12 +16051,15 @@ ${itemizedReports.join('\n\n---\n\n')}
               if (cand.mode === 'full') {
                   try {
                       const symbols = await this._contextManager.extractSymbolList(res.uri);
-                      if (symbols.length > 1 && promptKeywords.length > 0) {
+                      if (symbols.length > 1 && allKeywords.length > 0) {
                           const scoredSyms = symbols.map(s => {
                               const hay = `${s.name} ${s.detail || ''}`.toLowerCase();
                               let symScore = 0;
                               for (const kw of promptKeywords) {
                                   if (hay.includes(kw)) symScore += 10;
+                              }
+                              for (const kw of allKeywords) {
+                                  if (hay.includes(kw)) symScore += 4;
                               }
                               return { sym: s, symScore };
                           }).filter(item => item.symScore > 0)
@@ -15904,6 +16364,7 @@ ${itemizedReports.join('\n\n---\n\n')}
           const allCutFilesList = Array.from(new Set([...shrunkFilesList, ...mutedFilesList]));
 
           let compressionReport: string | undefined = undefined;
+          let compressionCollapsible: string | undefined = undefined;
           if (compressionSummaryLines.length > 0) {
               const didCompactHistory = historyCompressedCount > 0 || compactedCodeBlocksCount > 0;
               const didCompactCode = convertedToSymbols.length > 0 || finalStructureEntries.length > 0 || mutedFilePaths.length > 0;
@@ -15915,17 +16376,40 @@ ${itemizedReports.join('\n\n---\n\n')}
               const strategyLabel = chosenTargets.length > 0 ? chosenTargets.join(' + ') : 'Context';
 
               const phasedRuleLine = allCutFilesList.length > 0
-                  ? `\n- **Optimize Your Context**: Current full context size is **~${totalEstimated.toLocaleString()} / ${maxTokens.toLocaleString()} tokens**. Please help keep context lean: mute/remove useless or finished files (\`<mute_files>\` / \`<remove_files_from_context>\`), or collapse large files into symbols (\`<manage_symbols path="..." activate="Sym1, Sym2" />\`) while keeping only the few symbols you need intact. If a file or symbol is too large, use \`<show_symbol>\` or sliced \`<peek_files>\` (when enabled) rather than re-unmuting the entire file.`
+                  ? `\n- **Optimize Your Context**: Current full context size is **~${totalEstimated.toLocaleString()} / ${maxTokens.toLocaleString()} tokens**. Please help keep context lean: mute/remove useless or finished files (<mute_files> / <remove_files_from_context>), or collapse large files into symbols (<manage_symbols path="..." activate="Sym1, Sym2" />) while keeping only the few symbols you need intact. If a file or symbol is too large, use <show_symbol> or sliced <peek_files> (when enabled) rather than re-unmuting the entire file.`
                   : '';
               compressionReport = `Automated context compression ran [${strategyLabel}] before sending because context exceeded budget (${initialTotalTokens.toLocaleString()} → ${totalEstimated.toLocaleString()} est. tokens; model limit: ${maxTokens.toLocaleString()}):\n${compressionSummaryLines.join('\n')}${phasedRuleLine}`;
               this.log(`[Context Compression] ${compressionReport.replace(/\n/g, ' | ')}`, 'INFO');
 
-              await this.addMessageToDiscussion({
-                  id: `ctx_compression_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-                  role: 'system',
-                  content: `🗜️ **Context Compression Applied — Chose: ${strategyLabel}** (~${initialTotalTokens.toLocaleString()} → ~${totalEstimated.toLocaleString()} tokens / ${maxTokens.toLocaleString()} limit)\n${compressionSummaryLines.join('\n')}`,
-                  skipInPrompt: true
-              });
+              const compressionBody = `🗜️ **Context Compression Applied — Chose: ${strategyLabel}** (~${initialTotalTokens.toLocaleString()} → ~${totalEstimated.toLocaleString()} tokens / ${maxTokens.toLocaleString()} limit)\n${compressionSummaryLines.join('\n')}`;
+              compressionCollapsible = `\n\n<details class="processing-block"><summary style="color:var(--vscode-charts-orange);"><i class="codicon codicon-warning"></i> Context Compression Applied — Chose: ${strategyLabel} (~${initialTotalTokens.toLocaleString()} → ~${totalEstimated.toLocaleString()} tokens)</summary><div class="processing-body">\n\n${compressionBody}\n\n</div></details>
+
+\n\n`;
+              if (!currentAssistantMessageId) {
+                  await this.addMessageToDiscussion({
+                      id: `ctx_compression_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                      role: 'system',
+                      content: compressionBody,
+                      skipInPrompt: true
+                  });
+              }
+          }
+
+          // Keep projectTree markers synchronized with shrunk [D] and muted [M] files
+          const syncTreeMarkers = (tree: string, files: string[], targetTag: '[D]' | '[M]'): string => {
+              let updated = tree;
+              for (const fp of files) {
+                  const base = path.basename(fp).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                  const lineRe = new RegExp(`^([ \\t]*(?:├──|└──|\\|──)[ \\t]+${base}[ \\t]+)\\[(?:C|D|M)\\]`, 'gm');
+                  updated = updated.replace(lineRe, `$1${targetTag}`);
+              }
+              return updated;
+          };
+          if (shrunkFilesList.length > 0) {
+              activeTreeText = syncTreeMarkers(activeTreeText, shrunkFilesList, '[D]');
+          }
+          if (mutedFilesList.length > 0) {
+              activeTreeText = syncTreeMarkers(activeTreeText, mutedFilesList, '[M]');
           }
 
           const newSelectedFilesContent = candidateBlocks
@@ -15953,7 +16437,8 @@ ${itemizedReports.join('\n\n---\n\n')}
               exploded: initialTotalTokens > triggerBudget,
               initialTotalTokens,
               triggerBudget,
-              maxTokens
+              maxTokens,
+              compressionCollapsible
           };
       }
 
@@ -16903,6 +17388,9 @@ Generate the surgical fix to resolve these errors.`;
    * Scans text for <project_memory> tags and delegates processing to the manager.
    */
   private async processProjectMemoryTags(content: string) {
+      if (this._discussionCapabilities.autoApplyMemories === false) {
+          return;
+      }
       const memManager = this.projectMemoryManager || this.agentManager?.projectMemoryManager;
       if (memManager) {
           await memManager.processTags(content);
@@ -16910,10 +17398,11 @@ Generate the surgical fix to resolve these errors.`;
   }
 
   /**
-   * Processes <mission_briefing> updates when autonomous/autoApply is active.
+   * Processes <mission_briefing> updates when autonomous/autoApplyDoctrine is active.
    */
   private async processMissionBriefingTags(content: string) {
-      if (!content || (!this._discussionCapabilities.autoApply && !this._discussionCapabilities.agentMode)) {
+      const isAutoDoctrine = this._discussionCapabilities.autoApplyDoctrine === true || (this._discussionCapabilities.autoApplyDoctrine !== false && (this._discussionCapabilities.autoApply || this._discussionCapabilities.agentMode));
+      if (!content || !isAutoDoctrine) {
           return;
       }
       const scanContent = this.stripProtectedRegionsForTagScan(content);

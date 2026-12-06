@@ -28,6 +28,13 @@ export interface Discussion {
     mutedDiagrams?: string[]; // List of diagram types deactivated specifically for this discussion
     appliedState?: Record<string, Record<number, number[]>>;
     discussion_data_zone?: string;
+    tokenUsage?: {
+        totalInputTokens: number;
+        totalOutputTokens: number;
+        totalTokens: number;
+        totalDurationMs: number;
+        taskCount: number;
+    };
     lastTokenMetrics?: {
         total: number;
         contextSize: number;
@@ -196,11 +203,13 @@ export class DiscussionManager {
             contextGovernorCropHistory: config.get<boolean>('contextGovernorCropHistory') ?? true,
             contextAggression: 'respect',
             tokenEconomyMode: false,
+            sparseMode: false,
             disableProjectContext: false,
             projectMemoryEnabled: true,
             gitWorkflow: false,
             gitAutoWorkflow: false,
             includeGitInfo: config.get<boolean>('git.includeGitInfo') ?? false,
+            peekEnabled: true,
             autoApply: false,
             autoExecuteScouting: false,
             autoExecuteCode: false,

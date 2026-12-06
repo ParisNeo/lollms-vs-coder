@@ -1192,6 +1192,7 @@ export class LollmsAPI {
                     .replace(/<details\s+class=["']lollms-form-block["']>[\s\S]*?<\/details>/gi, '')
                     .replace(/<lollms_tool\b[^>]*>[\s\S]*?<\/lollms_tool>/gi, '')
                     .replace(/<agent_git_diff\b[^>]*\/?>/gi, '')
+                    .replace(/<harness_stats\b[^>]*\/?>/gi, '')
                     .trim();
             };
 

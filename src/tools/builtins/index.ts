@@ -58,6 +58,8 @@ import { testWebPageTool } from './testWebPage';
 import { editCodeTool } from './editCode';
 import { updateFunctionTool } from './updateFunction';
 import { showSymbolTool } from './showSymbol';
+import { getTreeTool } from './getTree';
+import { showFileTool } from './showFile';
 
 export const allTools: ToolDefinition[] = [
     searchWebTool,
@@ -94,6 +96,8 @@ export const allTools: ToolDefinition[] = [
     updateCodeGraphTool,
     queryArchitectureTool,
     showSymbolTool,
+    getTreeTool,
+    showFileTool,
     readFileRelationsTool,
     executeCommandTool,
     executePythonScriptTool,

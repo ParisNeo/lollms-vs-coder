@@ -627,11 +627,11 @@ export const fileMutationPlugin: TagPlugin = {
     },
     render: (match, context) => {
         const attrStr = match[1] || "";
-        let rawContent = (match[2] || "").trim();
+        let rawContent = (match[2] || "").replace(/^\r?\n+|\r?\n+$/g, '');
 
         // Strip markdown code fences if model wrapped content inside <file> tag
-        if (/^```(?:\w+)?\r?\n([\s\S]*?)\r?\n```$/s.test(rawContent)) {
-            rawContent = rawContent.replace(/^```(?:\w+)?\r?\n([\s\S]*?)\r?\n```$/s, '$1').trim();
+        if (/^```(?:\w+)?\r?\n([\s\S]*?)\r?\n```$/s.test(rawContent.trim())) {
+            rawContent = rawContent.trim().replace(/^```(?:\w+)?\r?\n([\s\S]*?)\r?\n```$/s, '$1').replace(/^\r?\n+|\r?\n+$/g, '');
         }
 
         const fileAttrs = parseFileTagAttributes(attrStr, rawContent);
@@ -678,7 +678,10 @@ export const fileMutationPlugin: TagPlugin = {
             const delLines = cleanDelete.replace(/\r\n/g, '\n').split('\n');
             bodyHtml = `
             <div class="hunk-contents-wrapper">
-                <div class="aider-hunk-bubble">
+                <div class="aider-hunk-bubble" style="border-color: rgba(244, 71, 71, 0.35);">
+                    <div class="aider-hunk-header" style="background: rgba(244, 71, 71, 0.12); color: var(--vscode-charts-red, #f44336); font-size: 10.5px; font-weight: 700;">
+                        <span><i class="codicon codicon-diff-removed"></i> Lines to remove from file (${delLines.length} line${delLines.length === 1 ? '' : 's'})</span>
+                    </div>
                     <div class="aider-hunk-content">
                         <pre style="margin:0; padding:12px; background:var(--vscode-editor-background); border:none; overflow:auto; max-height:350px;">${renderDiffLines(delLines, 'removed')}</pre>
                     </div>
@@ -784,20 +787,24 @@ export const fileMutationPlugin: TagPlugin = {
 
         // Render open by default if not applied
         const openAttr = isApplied ? '' : 'open';
-        const applyBtnClass = isStreaming ? 'apply-btn' : (isApplied ? 'applied' : 'apply-btn');
-        const applyBtnIcon = isStreaming ? 'codicon-loading spin' : (isApplied ? 'codicon-check' : (isPatch ? 'codicon-arrow-swap' : 'codicon-tools'));
-        const applyBtnTitle = isStreaming ? 'Streaming code changes...' : (isApplied ? 'Successfully applied. Click to re-apply.' : (isPatch ? 'Review Diff & Apply Patch' : 'Apply File Content'));
+        const applyBtnClass = isStreaming ? 'apply-btn' : (isApplied ? 'applied' : (isDeleteCode ? 'delete-btn' : 'apply-btn'));
+        const applyBtnIcon = isStreaming ? 'codicon-loading spin' : (isApplied ? 'codicon-check' : (isDeleteCode ? 'codicon-trash' : (isPatch ? 'codicon-arrow-swap' : 'codicon-tools')));
+        const applyBtnTitle = isStreaming ? 'Streaming code changes...' : (isApplied ? (isDeleteCode ? 'Code deleted. Click to re-run.' : 'Successfully applied. Click to re-apply.') : (isDeleteCode ? 'Review Diff & Delete Code Block' : (isPatch ? 'Review Diff & Apply Patch' : 'Apply File Content')));
         const applyBtnDisabled = isStreaming ? 'disabled style="opacity:0.6;"' : '';
+        const cardBorderStyle = isDeleteCode ? 'style="border-left: 3px solid var(--vscode-charts-red, #e53935);"' : '';
+        const badgeStyle = isDeleteCode
+            ? 'font-size: 9px; padding: 1px 6px; margin-left: 6px; background: var(--vscode-charts-red, #e53935); color: white; border-color: var(--vscode-charts-red, #e53935);'
+            : 'font-size: 9px; padding: 1px 6px; margin-left: 6px;';
 
         return `
-        <details class="code-collapsible file-mutation-card" id="${blockId}" data-path="${safeFilePath}" data-action="${action}" data-symbol="${safeSymbol}" data-block-index="${blockIdx}" data-raw-code="${encodedRawCode}" ${openAttr}>
+        <details class="code-collapsible file-mutation-card${isDeleteCode ? ' delete-code-card' : ''}" id="${blockId}" data-path="${safeFilePath}" data-action="${action}" data-symbol="${safeSymbol}" data-block-index="${blockIdx}" data-raw-code="${encodedRawCode}" ${cardBorderStyle} ${openAttr}>
             <summary class="code-summary">
                 <div class="summary-lang-label">
                     <span class="lang-badge" data-lang="${escapeHtmlAttr(ext)}">${escapeHtmlAttr(ext)}</span>
                     <span class="path-display-label" style="font-family: var(--vscode-editor-font-family); font-size: 11px; font-weight: bold; margin-left: 8px; color: var(--vscode-textLink-foreground);">
-                        <i class="codicon ${actionIcon}"></i> ${safeFilePath}${safeSymbol ? ` (${safeSymbol})` : ''}
+                        <i class="codicon ${actionIcon}" ${isDeleteCode ? 'style="color:var(--vscode-charts-red, #e53935);"' : ''}></i> ${safeFilePath}${safeSymbol ? ` (${safeSymbol})` : ''}
                     </span>
-                    <span class="mode-badge active" style="font-size: 9px; padding: 1px 6px; margin-left: 6px;">${actionLabel}</span>
+                    <span class="mode-badge active" style="${badgeStyle}">${actionLabel}</span>
                     ${isStreaming ? '<span class="file-stream-indicator" style="display: inline-flex; align-items: center; gap: 4px; font-size: 10px; color: var(--vscode-charts-blue); font-weight: bold; margin-left: 6px;"><i class="codicon codicon-sync spin"></i> Streaming...</span>' : ''}
                     <button class="code-action-btn goto-file-btn" style="height: 18px; font-size: 9px; padding: 0 5px;" title="Goto: Open this file">Goto</button>
                 </div>
@@ -1415,6 +1422,100 @@ export const fileOpPlugin: TagPlugin = {
                 }
             };
         });
+    }
+};
+
+export const getTreePlugin: TagPlugin = {
+    id: 'get_tree',
+    tagPattern: /<get_tree\b([^>]*?)(?:\/>|>([\s\S]*?)<\/get_tree>)/gim,
+    render: (match, context) => {
+        const attrStr = match[1] || '';
+        const inner = (match[2] || '').trim();
+        const pathM = attrStr.match(/(?:path|dir|folder)=["']([^"']+)["']/i);
+        const targetPath = (pathM ? pathM[1] : inner).trim();
+
+        const blockId = `get-tree-${context.messageId}-${Math.random().toString(36).substring(7)}`;
+        const payload = targetPath ? { path: targetPath } : {};
+        const encodedPayload = encodeURIComponent(JSON.stringify(payload));
+
+        return `
+        <div class="file-operation-block assistant-executable-card get-tree-card" id="${blockId}" data-action-type="get_tree" data-payload="${encodedPayload}" style="background-color: var(--vscode-editor-inactiveSelectionBackground); border: 1.5px solid var(--vscode-charts-green); border-radius: 8px; margin: 10px 0; overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.15);">
+            <div class="file-operation-header" style="padding: 8px 12px; background: var(--vscode-sideBarSectionHeader-background); display: flex; align-items: center; justify-content: space-between; font-weight: 600; font-size: 12px; border-bottom: 1px solid var(--vscode-widget-border); flex-wrap: wrap; gap: 6px;">
+                <div style="display: flex; align-items: center; gap: 8px; min-width: 0;">
+                    <span class="codicon codicon-list-tree" style="color: var(--vscode-charts-green);"></span>
+                    <span>Project Tree Request${targetPath ? `: <code>${escapeHtmlForOp(targetPath)}</code>` : ''}</span>
+                </div>
+                <div style="display: flex; gap: 6px; align-items: center;">
+                    <button class="code-action-btn secondary-btn copy-scouting-action-btn" data-action-type="get_tree" data-payload="${encodedPayload}" style="height: 22px; font-size: 10px; padding: 0 8px;" title="Copy project tree to clipboard">
+                        <i class="codicon codicon-copy"></i> Copy Tree
+                    </button>
+                    <button class="code-action-btn secondary-btn exec-scouting-local-btn" data-action-type="get_tree" data-payload="${encodedPayload}" data-block-id="${blockId}" style="height: 22px; font-size: 10px; padding: 0 8px;">
+                        <i class="codicon codicon-eye"></i> Preview
+                    </button>
+                    <button class="code-action-btn apply-btn exec-scouting-reprompt-btn" data-action-type="get_tree" data-payload="${encodedPayload}" data-block-id="${blockId}" style="height: 22px; font-size: 10px; padding: 0 10px; font-weight: bold;">
+                        <i class="codicon codicon-play"></i> Get Tree &amp; Reprompt
+                    </button>
+                </div>
+            </div>
+            <div class="expansion-body" style="padding: 8px 12px; font-size: 11px;">
+                <div style="opacity: 0.85;">Fetch clean project tree${targetPath ? ` for <code>${escapeHtmlForOp(targetPath)}</code>` : ''}.</div>
+                <div class="card-output-preview markdown-body" style="display:none; margin-top:8px; max-height:240px; overflow-y:auto; font-size:11px; background:var(--vscode-editor-background); border:1px solid var(--vscode-widget-border); border-radius:4px; padding:8px;"></div>
+            </div>
+        </div>`;
+    },
+    initialize: (container, context) => {
+        bindGenericScoutingButtons(container, context, '.get-tree-card', 'get_tree');
+    }
+};
+
+export const showFilePlugin: TagPlugin = {
+    id: 'show_file',
+    tagPattern: /<show_file\b([^>]*?)(?:\/>|>([\s\S]*?)<\/show_file>)/gim,
+    render: (match, context) => {
+        const attrStr = match[1] || '';
+        const inner = (match[2] || '').trim();
+        const pathM = attrStr.match(/(?:path|file|target)=["']([^"']+)["']/i);
+        const filePath = (pathM ? pathM[1] : '').trim();
+        if (!filePath) return null;
+
+        const modeM = attrStr.match(/\bmode=["']([^"']+)["']/i);
+        const expandM = attrStr.match(/\b(?:expand|expanded_symbols|expanded|symbols)=["']([^"']+)["']/i);
+        const modeVal = modeM ? modeM[1].trim() : undefined;
+        const expandVal = expandM ? expandM[1].trim() : (inner || undefined);
+        const effectiveMode = expandVal ? 'symbols+expand' : (modeVal || 'full');
+
+        const blockId = `show-file-${context.messageId}-${Math.random().toString(36).substring(7)}`;
+        const payload = { path: filePath, mode: modeVal, expanded_symbols: expandVal };
+        const encodedPayload = encodeURIComponent(JSON.stringify(payload));
+
+        return `
+        <div class="file-operation-block assistant-executable-card show-file-card" id="${blockId}" data-action-type="show_file" data-payload="${encodedPayload}" style="background-color: var(--vscode-editor-inactiveSelectionBackground); border: 1.5px solid var(--vscode-charts-blue); border-radius: 8px; margin: 10px 0; overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.15);">
+            <div class="file-operation-header" style="padding: 8px 12px; background: var(--vscode-sideBarSectionHeader-background); display: flex; align-items: center; justify-content: space-between; font-weight: 600; font-size: 12px; border-bottom: 1px solid var(--vscode-widget-border); flex-wrap: wrap; gap: 6px;">
+                <div style="display: flex; align-items: center; gap: 8px; min-width: 0;">
+                    <span class="codicon codicon-file-code" style="color: var(--vscode-charts-blue);"></span>
+                    <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">Show File: <code>${escapeHtmlForOp(filePath)}</code></span>
+                    <span class="file-token-badge weight-light" style="font-size: 9px; padding: 1px 6px;">${escapeHtmlForOp(effectiveMode)}</span>
+                </div>
+                <div style="display: flex; gap: 6px; align-items: center;">
+                    <button class="code-action-btn secondary-btn copy-scouting-action-btn" data-action-type="show_file" data-payload="${encodedPayload}" style="height: 22px; font-size: 10px; padding: 0 8px;" title="Copy show_file output to clipboard">
+                        <i class="codicon codicon-copy"></i> Copy
+                    </button>
+                    <button class="code-action-btn secondary-btn exec-scouting-local-btn" data-action-type="show_file" data-payload="${encodedPayload}" data-block-id="${blockId}" style="height: 22px; font-size: 10px; padding: 0 8px;">
+                        <i class="codicon codicon-eye"></i> Preview
+                    </button>
+                    <button class="code-action-btn apply-btn exec-scouting-reprompt-btn" data-action-type="show_file" data-payload="${encodedPayload}" data-block-id="${blockId}" style="height: 22px; font-size: 10px; padding: 0 10px; font-weight: bold;">
+                        <i class="codicon codicon-play"></i> Show &amp; Reprompt
+                    </button>
+                </div>
+            </div>
+            <div class="expansion-body" style="padding: 8px 12px; font-size: 11px;">
+                <div style="opacity: 0.85;">Append <code>${escapeHtmlForOp(filePath)}</code> (${escapeHtmlForOp(effectiveMode)})${expandVal ? ` &middot; expand: <code>${escapeHtmlForOp(expandVal)}</code>` : ''} to conversation context.</div>
+                <div class="card-output-preview markdown-body" style="display:none; margin-top:8px; max-height:240px; overflow-y:auto; font-size:11px; background:var(--vscode-editor-background); border:1px solid var(--vscode-widget-border); border-radius:4px; padding:8px;"></div>
+            </div>
+        </div>`;
+    },
+    initialize: (container, context) => {
+        bindGenericScoutingButtons(container, context, '.show-file-card', 'show_file');
     }
 };
 

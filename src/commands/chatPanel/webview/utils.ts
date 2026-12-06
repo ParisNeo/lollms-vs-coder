@@ -944,6 +944,10 @@ export function parseFileTagAttributes(attrStr: string, rawContent?: string): Fi
         symbol = parts.slice(1).join(':').trim();
     }
 
+    if (actionRaw && !['write', 'create', 'overwrite', 'new', 'add', 'patch', 'update_symbol', 'delete_code', 'remove_code', 'remove', 'delete'].includes(actionRaw)) {
+        return null;
+    }
+
     let action: 'write' | 'patch' | 'update_symbol' | 'delete_code' = 'write';
     if (actionRaw === 'delete_code' || actionRaw === 'remove_code' || actionRaw === 'remove' || (actionRaw === 'delete' && rawContent && rawContent.trim().length > 0)) {
         action = 'delete_code';

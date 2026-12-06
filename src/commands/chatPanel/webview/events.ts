@@ -1247,10 +1247,11 @@ window.addEventListener('paste', (e: ClipboardEvent) => {
         dsTabContents.forEach(c => {
             (c as HTMLElement).style.display = 'block';
         });
+        const words = q.split(/\s+/).filter(Boolean);
         document.querySelectorAll('#ds-modal-body .modal-section').forEach(sec => {
             const el = sec as HTMLElement;
             const text = (el.textContent || '').toLowerCase();
-            el.style.display = text.includes(q) ? '' : 'none';
+            el.style.display = words.every(w => text.includes(w)) ? '' : 'none';
         });
     };
 
@@ -1411,6 +1412,7 @@ window.addEventListener('paste', (e: ClipboardEvent) => {
             const isIgnoreContextSize = ignoreContextSizeInput ? ignoreContextSizeInput.checked : false;
 
             const caps = {
+                userName: (document.getElementById('cap-userName') as HTMLInputElement)?.value?.trim() || undefined,
                 userPreferenceProfileId: selectedPrefProfileId,
                 ignoreContextSize: isIgnoreContextSize,
                 userPreferences: (document.getElementById('cap-userPreferences') as HTMLTextAreaElement)?.value?.trim() ?? '',
@@ -1421,7 +1423,6 @@ window.addEventListener('paste', (e: ClipboardEvent) => {
                 },
                 responseProfileId: selectedProfileId,
                 language: (document.getElementById('modal-language') as HTMLSelectElement)?.value || 'auto',
-                voice: (document.getElementById('modal-voice') as HTMLSelectElement)?.value || 'default',
                 enableTemperature: isTempEnabled,
                 temperature: isTempEnabled ? parseFloat((document.getElementById('modal-temperature') as HTMLInputElement)?.value || '0.7') : undefined,
                 enableMaxTokens: isMaxTokensEnabled,
@@ -1448,6 +1449,7 @@ window.addEventListener('paste', (e: ClipboardEvent) => {
                 projectMemoryEnabled: dom.capProjectMemory?.checked ?? true,
                 sparqlEnabled: (document.getElementById('cap-sparqlEnabled') as HTMLInputElement)?.checked ?? true,
                 grepEnabled: (document.getElementById('cap-grepEnabled') as HTMLInputElement)?.checked ?? true,
+                sparseMode: (document.getElementById('cap-sparseMode') as HTMLInputElement)?.checked ?? false,
                 tokenEconomyMode: (document.getElementById('cap-tokenEconomyMode') as HTMLInputElement)?.checked ?? false,
                 clipboardInsertRole: dom.capClipboardRole?.value || 'user',
                 monitoredLogPaths: (document.getElementById('cap-monitoredLogPaths') as HTMLInputElement)?.value.split('\n').map(p => p.trim()).filter(p => p),
@@ -1493,8 +1495,10 @@ window.addEventListener('paste', (e: ClipboardEvent) => {
                 autoApply: (document.getElementById('cap-autoExecuteTools') as HTMLInputElement)?.checked ?? dom.capAutoApply?.checked ?? false,
                 autoExecuteTools: (document.getElementById('cap-autoExecuteTools') as HTMLInputElement)?.checked ?? false,
                 autoMode: (document.getElementById('cap-autoExecuteTools') as HTMLInputElement)?.checked ?? false,
-                enableTTS: dom.capEnableTTS?.checked ?? true,
                 enableSTT: (document.getElementById('cap-enableSTT') as HTMLInputElement)?.checked ?? true,
+                multiAgentMode: (document.getElementById('cap-multiAgentMode') as HTMLInputElement)?.checked ?? false,
+                multiAgentMaxRounds: Math.max(1, parseInt((document.getElementById('cap-multiAgentMaxRounds') as HTMLInputElement)?.value || '5', 10) || 5),
+                multiAgentBuildOnSite: (document.getElementById('cap-multiAgentBuildOnSite') as HTMLInputElement)?.checked ?? false,
                 herdMode: dom.capHerdMode?.checked ?? false,
                 herdParallelGeneration: dom.capHerdParallelGeneration?.checked ?? false,
                 herdOrchestratorModel: dom.capHerdOrchestrator?.value || undefined,
@@ -3787,10 +3791,13 @@ window.addEventListener('paste', (e: ClipboardEvent) => {
                 const groupName = radioCard.dataset.group || radioInput.name;
                 const formBlock = radioCard.closest('.lollms-form-block');
                 if (formBlock) {
-                    formBlock.querySelectorAll(`.radio-option[data-group="${groupName}"]`).forEach((opt: any) => {
-                        opt.classList.remove('selected');
-                        opt.style.border = '1px solid var(--vscode-widget-border)';
-                        opt.style.background = 'rgba(0, 0, 0, 0.15)';
+                    formBlock.querySelectorAll('.radio-option').forEach((opt: any) => {
+                        const optGroup = opt.dataset.group || opt.querySelector('input[type="radio"]')?.name;
+                        if (optGroup === groupName) {
+                            opt.classList.remove('selected');
+                            opt.style.border = '1px solid var(--vscode-widget-border)';
+                            opt.style.background = 'rgba(0, 0, 0, 0.15)';
+                        }
                     });
                     radioCard.classList.add('selected');
                     radioCard.style.border = '1.5px solid var(--vscode-charts-blue)';
@@ -3799,7 +3806,28 @@ window.addEventListener('paste', (e: ClipboardEvent) => {
             }
         }
 
-        // --- 0.5. Form Submission (CRITICAL) ---
+        // --- 0.5. Form Submission (Supports multiple questions & multiple forms in one round) ---
+        const sendRecordedBtn = target.closest('.send-recorded-forms-btn') as HTMLButtonElement;
+        if (sendRecordedBtn) {
+            e.preventDefault();
+            e.stopPropagation();
+            const msgWrapper = sendRecordedBtn.closest('.message-wrapper') as any;
+            const pendingData = msgWrapper?._pendingFormAnswers;
+            if (pendingData && Object.keys(pendingData).length > 0) {
+                delete msgWrapper._pendingFormAnswers;
+                sendRecordedBtn.remove();
+                vscode.postMessage({
+                    command: 'sendMessage',
+                    message: {
+                        id: 'form_response_' + Date.now(),
+                        role: 'user',
+                        content: `FORM_SUBMISSION:${JSON.stringify(pendingData)}`
+                    }
+                });
+            }
+            return;
+        }
+
         const formBtn = target.closest('.lollms-form-submit-btn') as HTMLButtonElement;
         if (formBtn) {
             e.preventDefault();
@@ -3812,24 +3840,35 @@ window.addEventListener('paste', (e: ClipboardEvent) => {
             const formBlock = formBtn.closest('.lollms-form-block') as HTMLElement;
             if (!formBlock) return;
 
-            // Collect Data
-            const data: Record<string, string> = {};
-            const radios = Array.from(formBlock.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
-            radios.forEach((input) => {
-                if (input.checked) {
-                    const card = input.closest('.radio-option');
-                    const labelText = card?.querySelector('.radio-label-title')?.textContent?.trim() || input.value;
-                    data[input.name] = labelText;
-                }
+            const questionLabelMap: Record<string, string> = {};
+            formBlock.querySelectorAll('.form-question-block').forEach((qBlock: any) => {
+                const qName = qBlock.dataset.questionName;
+                const qLabel = qBlock.dataset.questionLabel;
+                if (qName && qLabel) questionLabelMap[qName] = qLabel;
             });
 
-            // If radio options exist and none was explicitly checked, auto-select the first one!
-            if (radios.length > 0 && !radios.some(r => r.checked)) {
-                radios[0].checked = true;
-                const card = radios[0].closest('.radio-option');
-                const labelText = card?.querySelector('.radio-label-title')?.textContent?.trim() || radios[0].value;
-                data[radios[0].name] = labelText;
-            }
+            // Collect Data (evaluating each radio group independently)
+            const data: Record<string, string> = {};
+            const radios = Array.from(formBlock.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
+            const radioByGroup = new Map<string, HTMLInputElement[]>();
+            radios.forEach((input) => {
+                const grp = input.name || 'decision';
+                if (!radioByGroup.has(grp)) radioByGroup.set(grp, []);
+                radioByGroup.get(grp)!.push(input);
+            });
+
+            radioByGroup.forEach((groupInputs, grpName) => {
+                let chosen = groupInputs.find(r => r.checked);
+                if (!chosen && groupInputs.length > 0) {
+                    chosen = groupInputs[0];
+                    chosen.checked = true;
+                }
+                if (chosen) {
+                    const card = chosen.closest('.radio-option');
+                    const labelText = card?.querySelector('.radio-label-title')?.textContent?.trim() || chosen.value;
+                    data[grpName] = labelText;
+                }
+            });
 
             const textInputs = Array.from(formBlock.querySelectorAll('input:not([type="radio"]):not([type="checkbox"]):not([type="submit"]):not([type="button"]):not([type="hidden"]), textarea, select')) as (HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement)[];
             textInputs.forEach(input => { if (input.name) data[input.name] = input.value; });
@@ -3839,7 +3878,9 @@ window.addEventListener('paste', (e: ClipboardEvent) => {
             checkboxes.forEach(input => {
                 if (input.checked && input.name) {
                     if (!checkboxGroups[input.name]) checkboxGroups[input.name] = [];
-                    checkboxGroups[input.name].push(input.value || 'yes');
+                    const card = input.closest('.checkbox-option');
+                    const cbTitle = card?.querySelector('.checkbox-label-title')?.textContent?.trim();
+                    checkboxGroups[input.name].push(cbTitle || input.value || 'yes');
                 }
             });
             Object.entries(checkboxGroups).forEach(([k, vals]) => {
@@ -3857,14 +3898,46 @@ window.addEventListener('paste', (e: ClipboardEvent) => {
             formBtn.dataset.submitting = 'true';
             formBtn.innerHTML = '<span class="codicon codicon-loading spin"></span> Validating...';
 
-            // Replace interactive form with a clean confirmed card in-place
+            // Replace interactive form with a clean confirmed card in-place using printed question labels
             const esc = (s: string) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-            const confirmedSummary = Object.entries(data).map(([k, v]) => `<strong>${esc(k)}</strong>: <code>${esc(v)}</code>`).join(', ');
+            const confirmedSummary = Object.entries(data)
+                .map(([k, v]) => `<strong>${esc(questionLabelMap[k] || k)}</strong>: <code>${esc(v)}</code>`)
+                .join(' &middot; ');
+
+            const msgWrapper = formBlock.closest('.message-wrapper') as any;
+            const remainingForms = msgWrapper
+                ? Array.from(msgWrapper.querySelectorAll('.lollms-form-block')).filter((el: any) => el !== formBlock) as HTMLElement[]
+                : [];
+
+            if (msgWrapper) {
+                if (!msgWrapper._pendingFormAnswers) msgWrapper._pendingFormAnswers = {};
+                Object.entries(data).forEach(([k, v]) => {
+                    const existingKey = k in msgWrapper._pendingFormAnswers ? `${k}_${Object.keys(msgWrapper._pendingFormAnswers).length + 1}` : k;
+                    msgWrapper._pendingFormAnswers[existingKey] = v;
+                });
+            }
+
             const confirmedCard = document.createElement('div');
             confirmedCard.className = 'form-confirmed-card';
-            confirmedCard.style.cssText = 'padding: 8px 12px; margin: 8px 0; background: rgba(56, 142, 60, 0.1); border: 1px solid var(--vscode-charts-green); border-radius: 6px; font-size: 11px; color: var(--vscode-charts-green); display: flex; align-items: center; gap: 8px;';
-            confirmedCard.innerHTML = `<i class="codicon codicon-check"></i> <span>Decision Confirmed: ${confirmedSummary || 'Validated'}</span>`;
+            confirmedCard.style.cssText = 'padding: 8px 12px; margin: 8px 0; background: rgba(56, 142, 60, 0.1); border: 1px solid var(--vscode-charts-green); border-radius: 6px; font-size: 11px; color: var(--vscode-charts-green); display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;';
 
+            if (remainingForms.length > 0) {
+                confirmedCard.innerHTML = `
+                    <span style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                        <i class="codicon codicon-check"></i>
+                        <span>Recorded: ${confirmedSummary || 'Validated'} <em>(${remainingForms.length} more question block${remainingForms.length > 1 ? 's' : ''} below)</em></span>
+                    </span>
+                    <button type="button" class="code-action-btn secondary-btn send-recorded-forms-btn" style="height:20px; font-size:10px; padding:0 8px;">Send Now</button>
+                `;
+                formBlock.replaceWith(confirmedCard);
+                remainingForms[0].scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                return;
+            }
+
+            const finalPayload = msgWrapper?._pendingFormAnswers ? { ...msgWrapper._pendingFormAnswers } : data;
+            if (msgWrapper) delete msgWrapper._pendingFormAnswers;
+
+            confirmedCard.innerHTML = `<span style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;"><i class="codicon codicon-check"></i> <span>Decision Confirmed: ${confirmedSummary || 'Validated'}</span></span>`;
             formBlock.replaceWith(confirmedCard);
 
             vscode.postMessage({
@@ -3872,7 +3945,7 @@ window.addEventListener('paste', (e: ClipboardEvent) => {
                 message: { 
                     id: 'form_response_' + Date.now(),
                     role: 'user', 
-                    content: `FORM_SUBMISSION:${JSON.stringify(data)}`
+                    content: `FORM_SUBMISSION:${JSON.stringify(finalPayload)}`
                 }
             });
             return;

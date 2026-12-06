@@ -90,7 +90,6 @@ const CATASTROPHIC_COMMAND_PATTERNS: Array<{ regex: RegExp; reason: string; fami
     { regex: /\bgit\s+reset\s+--hard\b/i, reason: 'Hard Git reset destroys uncommitted work and history.', family: 'git_destructive' },
     { regex: /\bgit\s+clean\s+-[a-zA-Z]*[fF][a-zA-Z]*[dD]/i, reason: 'git clean -fd permanently deletes untracked project files.', family: 'git_destructive' },
     { regex: /\bgit\s+clean\s+-[a-zA-Z]*[dD][a-zA-Z]*[fF]/i, reason: 'git clean -df permanently deletes untracked project files.', family: 'git_destructive' },
-    { regex: /(?:^|\s|\/|\\)\.git(?:\/|\\|\s|$)/i, reason: 'Direct shell manipulation or deletion of .git metadata is forbidden.', family: 'git_destructive' },
     { regex: /(?:curl|wget)\s+[^\n|]+\|\s*(?:sudo\s+)?(?:ba)?sh\b/i, reason: 'Piping remote scripts directly into a shell is forbidden.', family: 'network_access' },
     { regex: /\bpowershell(?:\.exe)?\s+-[eE](?:nc|ncodedCommand)\s+[A-Za-z0-9+/=]{12,}/i, reason: 'Encoded PowerShell execution is blocked for security.', family: 'system_admin' },
     { regex: /(?:~\/\.ssh|~\/\.aws|~\/\.kube|\/etc\/shadow|\/etc\/passwd|\bid_rsa\b)/i, reason: 'Access to host credentials or system authentication files is forbidden.', family: 'secrets_env' },
@@ -396,7 +395,7 @@ export class AgentSecurityGuard {
         if (lower === '.git' || lower.startsWith('.git/') || lower.includes('/.git/')) {
             return { protected: true, reason: `Modifying or deleting Git repository metadata ('${rawPath}') is forbidden.` };
         }
-        if (lower === '.lollms' || (lower.startsWith('.lollms/') && !lower.startsWith('.lollms/sandbox/') && !lower.startsWith('.lollms/assets/') && lower !== '.lollms/last_test_log.log')) {
+        if (lower === '.lollms' || (lower.startsWith('.lollms/') && !lower.startsWith('.lollms/scripts/') && !lower.startsWith('.lollms/sandbox/') && !lower.startsWith('.lollms/assets/') && lower !== '.lollms/last_test_log.log')) {
             return { protected: true, reason: `Modifying internal extension state ('${rawPath}') is protected.` };
         }
         const base = path.posix.basename(lower);
@@ -434,6 +433,21 @@ export class AgentSecurityGuard {
             if (rule.regex.test(cmd)) {
                 findings.push({ decision: AgentSecurityGuard.resolveFamilyDecision(rule.family, guardOptions), reason: rule.reason, severity: 'critical', family: rule.family });
             }
+        }
+
+        // Check for direct .git metadata manipulation, ignoring read-only scouting exclusions (e.g. -notmatch '\\.git\\', --exclude-dir=.git, :!.git)
+        const cmdWithoutExclusions = cmd
+            .replace(/-notmatch\s+(['"])(?:\\.|(?!\1).)*\1/gi, ' ')
+            .replace(/--exclude(?:-dir)?=\S+/gi, ' ')
+            .replace(/:![^\s'"]+/g, ' ')
+            .replace(/-not\s+-path\s+(['"])(?:\\.|(?!\1).)*\1/gi, ' ');
+        if (/(?:^|\s|\/|\\)\.git(?:\/|\\|\s|$)/i.test(cmdWithoutExclusions)) {
+            findings.push({
+                decision: AgentSecurityGuard.resolveFamilyDecision('git_destructive', guardOptions),
+                reason: 'Direct shell manipulation or deletion of .git metadata is forbidden.',
+                severity: 'critical',
+                family: 'git_destructive'
+            });
         }
 
         if (/(?:base64\s+(?:-d|--decode)\s*\|\s*(?:ba)?sh|\bInvoke-Expression\b|\biex\b\s+[^\r\n]*(?:http|iwr|irm|DownloadString))/i.test(cmd)) {

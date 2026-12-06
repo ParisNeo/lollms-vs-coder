@@ -127,7 +127,6 @@ import { handleExtensionMessage } from './extensionMessageHandler.js';
 
 // --- Local Voice Logic (HAL9000 Style) ---
 let isListening = false;
-let isSpeakingEnabled = false;
 const recognition = 'SpeechRecognition' in window || 'webkitSpeechRecognition' in window 
     ? new ((window as any).SpeechRecognition || (window as any).webkitSpeechRecognition)() 
     : null;
@@ -166,130 +165,7 @@ if (recognition) {
     };
 }
 
-let activeSpeakButton: HTMLElement | null = null;
-let originalSpeakButtonHtml: string = '';
 
-function resetActiveSpeakButton() {
-    if (activeSpeakButton) {
-        activeSpeakButton.innerHTML = originalSpeakButtonHtml;
-        activeSpeakButton.classList.remove('speaking');
-        activeSpeakButton = null;
-    }
-}
-
-(window as any).halSpeak = speakText;
-(window as any).resetActiveSpeakButton = resetActiveSpeakButton;
-
-function speakText(text: string, force: boolean = false, triggerButton?: HTMLElement) {
-    // 1. Global deactivation check
-    if (!state.capabilities?.enableTTS && !force) {
-        console.log("TTS is disabled in settings. Skipping speech.");
-        return;
-    }
-
-    // 2. If clicking the SAME button that is already speaking, treat as "Stop"
-    if (triggerButton && triggerButton === activeSpeakButton) {
-        window.speechSynthesis.cancel();
-        resetActiveSpeakButton();
-        return;
-    }
-
-    // 3. Stop any current speech
-    window.speechSynthesis.cancel();
-    resetActiveSpeakButton();
-    
-    const utterance = new SpeechSynthesisUtterance(text);
-    const voices = window.speechSynthesis.getVoices();
-    
-    if (voices.length === 0) {
-        console.warn("TTS: No OS voices available yet.");
-        return;
-    }
-
-    const preferredVoiceName = state.capabilities?.voice;
-    const preferredLang = state.capabilities?.language || 'en';
-
-    // 4. Voice Selection Logic
-    if (preferredVoiceName && preferredVoiceName !== 'default') {
-        const selected = voices.find(v => v.name === preferredVoiceName);
-        if (selected) utterance.voice = selected;
-    } else if (preferredLang !== 'auto') {
-        // Find best match for the specific language code (e.g., 'en' or 'en-US')
-        const langVoice = voices.find(v => v.lang.toLowerCase().startsWith(preferredLang.toLowerCase()));
-        if (langVoice) {
-            utterance.voice = langVoice;
-            utterance.lang = langVoice.lang;
-        } else {
-            utterance.lang = preferredLang;
-        }
-    }
-    if (preferredLang && preferredLang !== 'auto') {
-        utterance.lang = preferredLang;
-    }
-
-    utterance.rate = 0.9; 
-    utterance.pitch = 0.8;
-
-    if (triggerButton) {
-        activeSpeakButton = triggerButton;
-        originalSpeakButtonHtml = triggerButton.innerHTML;
-        
-        // Immediate visual feedback (don't wait for engine start)
-        triggerButton.innerHTML = '<div class="spinner"></div>';
-        triggerButton.classList.add('speaking');
-
-        utterance.onend = () => {
-            resetActiveSpeakButton();
-        };
-
-        utterance.onerror = (e) => {
-            console.error("TTS Error:", e);
-            resetActiveSpeakButton();
-        };
-    }
-
-    window.speechSynthesis.speak(utterance);
-}
-
-/**
- * Aggressively populates the voice selection list.
- */
-function populateVoiceList() {
-    const voiceSelect = document.getElementById('modal-voice') as HTMLSelectElement;
-    if (!voiceSelect) return;
-
-    let voices = window.speechSynthesis.getVoices();
-    const current = state.capabilities?.voice;
-
-    // Filter out duplicates and empty names
-    const uniqueVoices = voices.filter((v, index, self) => 
-        v.name && self.findIndex(t => t.name === v.name) === index
-    );
-
-    if (uniqueVoices.length === 0) {
-        // If empty, it might still be loading. Re-try in a bit.
-        return;
-    }
-
-    voiceSelect.innerHTML = '<option value="default">System Default</option>';
-    uniqueVoices.forEach(v => {
-        const opt = document.createElement('option');
-        opt.value = v.name;
-        opt.textContent = `${v.name} (${v.lang})`;
-        if (v.name === current) opt.selected = true;
-        voiceSelect.appendChild(opt);
-    });
-}
-
-// Expose to global so UI can trigger a refresh when modal opens
-(window as any).refreshVoiceList = populateVoiceList;
-
-// Event fired when browser/OS updates the voice registry
-if (window.speechSynthesis) {
-    window.speechSynthesis.onvoiceschanged = populateVoiceList;
-    // Initial attempt
-    populateVoiceList();
-}
 
 // Attach listeners
 document.getElementById('sttButton')?.addEventListener('click', () => {
@@ -310,14 +186,6 @@ document.getElementById('sttButton')?.addEventListener('click', () => {
         recognition.start();
     }
 });
-
-document.getElementById('ttsButton')?.addEventListener('click', () => {
-    isSpeakingEnabled = !isSpeakingEnabled;
-    const btn = document.getElementById('ttsButton');
-    btn?.classList.toggle('active', isSpeakingEnabled);
-    if (!isSpeakingEnabled) window.speechSynthesis.cancel();
-});
-
 
 // Add to global scope
 (window as any).saveSkill = (encodedContent: string, scope: 'global' | 'local', encodedTitle?: string, encodedDesc?: string, encodedCat?: string) => {

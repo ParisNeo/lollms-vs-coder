@@ -90,6 +90,7 @@ export async function registerChatCommands(context: vscode.ExtensionContext, ser
                 .replace(/<agent_git_diff\b[^>]*\/?>/gi, '')
                 .replace(/<details\s+class=["']processing-block["']>[\s\S]*?<\/details>/gi, '')
                 .replace(/<details\s+class=["']lollms-form-block["']>[\s\S]*?<\/details>/gi, '')
+                .replace(/<harness_stats\b[^>]*\/?>/gi, '')
                 .trim();
             if (cleaned) {
                 historyText += `### ${m.role.toUpperCase()}\n${cleaned}\n\n`;

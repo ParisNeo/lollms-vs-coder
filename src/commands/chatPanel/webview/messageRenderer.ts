@@ -19,7 +19,7 @@ import { renderAssistantMessage } from './renderers/assistant_message_renderer.j
 import { EditorState } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
-import { searchKeymap, openSearchPanel, search } from "@codemirror/search";
+import { searchKeymap, openSearchPanel, search, getSearchQuery } from "@codemirror/search";
 import { markdown } from "@codemirror/lang-markdown";
 import { oneDark } from "@codemirror/theme-one-dark";
 
@@ -31,7 +31,7 @@ import { projectMemoryPlugin } from './plugins/projectMemoryPlugin.js';
 import { milestonePlugin } from './plugins/milestonePlugin.js';
 import { processingPlugin, findBalancedProcessingBlockRanges } from './plugins/processingPlugin.js';
 import { formPlugin, parseAndRenderFormContent } from './plugins/formPlugin.js';
-import { fileOpPlugin, fileMutationPlugin, unpackDirectoryPlugin, peekFilesPlugin, loadStructurePlugin, showSymbolPlugin, runTestsPlugin, readExternalFilePlugin, executeCodePlugin, grepPlugin, manageSymbolsPlugin, readFullFilePlugin } from './plugins/fileOpPlugin.js';
+import { fileOpPlugin, fileMutationPlugin, getTreePlugin, showFilePlugin, unpackDirectoryPlugin, peekFilesPlugin, loadStructurePlugin, showSymbolPlugin, runTestsPlugin, readExternalFilePlugin, executeCodePlugin, grepPlugin, manageSymbolsPlugin, readFullFilePlugin } from './plugins/fileOpPlugin.js';
 import { breakpointPlugin } from './plugins/breakpointPlugin.js';
 import { imageAssetPlugin } from './plugins/imageAssetPlugin.js';
 import { imageGenPlugin } from './plugins/imageGenPlugin.js';
@@ -63,6 +63,8 @@ export function ensurePluginsInitialized() {
         processingPlugin,
         formPlugin,
         fileOpPlugin,
+        getTreePlugin,
+        showFilePlugin,
         unpackDirectoryPlugin,
         peekFilesPlugin,
         loadStructurePlugin,
@@ -276,7 +278,7 @@ const SANITIZE_CONFIG = {
         'data-content', 'data-importance', 'data-mem-id', 'data-path', 'data-symbol',
         'data-block-index', 'data-raw-code', 'data-code', 'data-lang', 'data-hunk-index', 'data-idx', 'data-closed',
         'data-base', 'data-label', 'data-branch', 'data-files-count', 'data-raw-instruction', 'data-title',
-        'data-start-ms', 'data-form-id', 'data-group', 'type', 'name', 'value', 'checked', 'placeholder', 'selected', 'rows',
+        'data-start-ms', 'data-form-id', 'data-group', 'data-question-name', 'data-question-label', 'type', 'name', 'value', 'checked', 'placeholder', 'selected', 'rows',
         'open', 'style'
     ],
     // IMPORTANT: Allow all classes for our custom UI blocks
@@ -981,6 +983,77 @@ function startEdit(messageDiv: HTMLElement, messageId: string, role: string) {
     actionsDiv.style.opacity = '0';
     actionsDiv.style.pointerEvents = 'none';
     
+    const updateCodeMirrorSearchCounter = (view: EditorView) => {
+        const searchPanel = view.dom.querySelector('.cm-search') as HTMLElement | null;
+        if (!searchPanel) return;
+
+        const mainInput = searchPanel.querySelector('input[main-field="true"]') as HTMLInputElement | null;
+        if (!mainInput) return;
+
+        let counterEl = searchPanel.querySelector('.cm-search-match-count') as HTMLSpanElement | null;
+        if (!counterEl) {
+            counterEl = document.createElement('span');
+            counterEl.className = 'cm-search-match-count';
+            counterEl.style.cssText = 'font-size: 11px; padding: 0 6px; font-family: var(--vscode-editor-font-family, monospace); white-space: nowrap; user-select: none; opacity: 0.85; align-self: center;';
+            mainInput.insertAdjacentElement('afterend', counterEl);
+        }
+
+        const query = getSearchQuery(view.state);
+        if (!query.search) {
+            counterEl.textContent = '';
+            counterEl.style.display = 'none';
+            return;
+        }
+
+        counterEl.style.display = 'inline-block';
+
+        if (!query.valid) {
+            counterEl.textContent = '0/0';
+            counterEl.style.color = 'var(--vscode-errorForeground, #f48771)';
+            return;
+        }
+
+        const { from, to } = view.state.selection.main;
+        const cursor = query.getCursor(view.state);
+        const MAX_MATCHES = 10000;
+        let total = 0;
+        let exactMatchIdx = 0;
+        let containingMatchIdx = 0;
+        let exceeded = false;
+        let prevFrom = -1;
+        let prevTo = -1;
+
+        let next = cursor.next();
+        while (!next.done) {
+            const m = next.value;
+            if (m.from === prevFrom && m.to === prevTo) {
+                break;
+            }
+            prevFrom = m.from;
+            prevTo = m.to;
+
+            total++;
+            if (exactMatchIdx === 0 && m.from === from && m.to === to) {
+                exactMatchIdx = total;
+            } else if (containingMatchIdx === 0 && m.from <= from && to <= m.to) {
+                containingMatchIdx = total;
+            }
+
+            if (total >= MAX_MATCHES) {
+                exceeded = true;
+                break;
+            }
+            next = cursor.next();
+        }
+
+        const currentIdx = exactMatchIdx || containingMatchIdx;
+        const totalLabel = exceeded ? `${MAX_MATCHES}+` : String(total);
+        counterEl.textContent = `${currentIdx}/${totalLabel}`;
+        counterEl.style.color = total === 0
+            ? 'var(--vscode-errorForeground, #f48771)'
+            : 'var(--vscode-descriptionForeground, #cccccc)';
+    };
+
     const editState = EditorState.create({
         doc: textContent,
         extensions: [
@@ -997,10 +1070,23 @@ function startEdit(messageDiv: HTMLElement, messageId: string, role: string) {
                 },
                 {
                     key: "Mod-f",
-                    run: openSearchPanel
+                    run: (view) => {
+                        const res = openSearchPanel(view);
+                        requestAnimationFrame(() => updateCodeMirrorSearchCounter(view));
+                        return res;
+                    }
                 }
             ]),
-            search({ top: true }), 
+            search({ top: true }),
+            EditorView.updateListener.of((update) => {
+                if (update.docChanged || update.selectionSet || update.transactions.some(tr => tr.effects.length > 0)) {
+                    if (update.view.dom.querySelector('.cm-search')) {
+                        updateCodeMirrorSearchCounter(update.view);
+                    } else if (update.transactions.some(tr => tr.effects.length > 0)) {
+                        requestAnimationFrame(() => updateCodeMirrorSearchCounter(update.view));
+                    }
+                }
+            }),
             history(),
             markdown(),
             oneDark,
@@ -2788,7 +2874,7 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
     // Precompute protected ranges in dependency order so <file>, processing-blocks, code fences, inline code, and <think> do not corrupt each other
     const protectedFileRanges = extractFileBlocks(mainProcessedContent).map(b => ({ start: b.start, end: b.end }));
     const protectedProcessingRanges = findBalancedProcessingBlockRanges(mainProcessedContent, protectedFileRanges);
-    const toolFenceTagRe = /^(?:add_files_to_context|remove_files_from_context|mute_files|unmute_files|delete_files|delete_file|load_knowledge|update_knowledge|unpack_directory|load_structure|read_definitions|show_symbol|get_symbol_code|read_symbol|peek_files|read_full_file|read_file|read_external_file|grep|grep_search|search_files|manage_symbols|query_architecture|sparql|run_tests|lollms_tool|execute_code|lollms_form)\b/i;
+    const toolFenceTagRe = /^(?:get_tree|show_file|add_files_to_context|remove_files_from_context|mute_files|unmute_files|delete_files|delete_file|load_knowledge|update_knowledge|unpack_directory|load_structure|read_definitions|show_symbol|get_symbol_code|read_symbol|peek_files|read_full_file|read_file|read_external_file|grep|grep_search|search_files|manage_symbols|query_architecture|sparql|run_tests|lollms_tool|execute_code|lollms_form)\b/i;
     const protectedCodeRanges = findProtectedCodeRangesInText(
         mainProcessedContent,
         [...protectedFileRanges, ...protectedProcessingRanges],
@@ -3079,90 +3165,9 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
     // Detect Multi-Step updates structure in the current response
     const detectedMultiSteps = detectMultiStepsInContent(sourceText);
 
-    // Always reserve slot for Scouting & Actions Queue card when finalized; populated strictly from verified rendered DOM cards after parsing
+    // Reserve compact discrete action-bar slot at the end of the message bubble
     if (isFinal) {
-        finalHtml += `<div class="tools-card-slot" id="tools-card-slot-${messageId}"></div>`;
-    }
-
-    if (totalActionableCount > 0 && isFinal) {
-        const fileCountText = totalActionableCount === 1 ? '1 file' : `${totalActionableCount} files`;
-
-        const touchedFilesMap = new Map<string, { path: string; action: string; symbol?: string; hunksCount?: number }>();
-        xmlFileBlocks.forEach((b: any) => {
-            const attrs = parseFileTagAttributes(b.attrStr, b.rawContent);
-            if (attrs && attrs.path && !/^block\s+\d+$/i.test(attrs.path.trim())) {
-                const hunks = parseAiderHunks(normalizeAiderContent(b.rawContent));
-                touchedFilesMap.set(attrs.path, {
-                    path: attrs.path,
-                    action: attrs.action,
-                    symbol: attrs.symbol,
-                    hunksCount: hunks.length > 0 ? hunks.length : undefined
-                });
-            }
-        });
-
-        globalBlockInfos.forEach((info: any) => {
-            if (info.path && !/^block\s+\d+$/i.test(info.path.trim()) && !touchedFilesMap.has(info.path)) {
-                touchedFilesMap.set(info.path, {
-                    path: info.path,
-                    action: info.type || 'patch'
-                });
-            }
-        });
-
-        const renderPill = (f: { path: string; action: string; symbol?: string; hunksCount?: number }) => {
-            const isPatch = f.action === 'patch' || f.action === 'replace';
-            const actionLabel = isPatch 
-                ? (f.hunksCount ? `Patch (${f.hunksCount} hunk${f.hunksCount > 1 ? 's' : ''})` : 'Patch') 
-                : (f.symbol ? `Symbol (${f.symbol})` : (f.action === 'write' ? 'Full File' : f.action.toUpperCase()));
-            const badgeClass = isPatch ? 'weight-medium' : 'weight-light';
-
-            return `
-                <div class="summary-file-pill" onclick="vscode.postMessage({command:'openFile', path:'${f.path}'})" style="cursor:pointer; display:inline-flex; align-items:center; gap:6px; padding:4px 9px; border-radius:4px; background:var(--vscode-editor-background); border:1px solid var(--vscode-widget-border); font-size:11px;" title="Click to open ${f.path}">
-                    <i class="codicon ${isPatch ? 'codicon-diff-modified' : 'codicon-file-code'}"></i>
-                    <span style="font-weight:600; color:var(--vscode-textLink-foreground);">${f.path}</span>
-                    <span class="file-token-badge ${badgeClass}" style="font-size:9px; padding:1px 5px;">${actionLabel}</span>
-                </div>
-            `;
-        };
-
-        const filePillsHtml = Array.from(touchedFilesMap.values()).map(renderPill).join('');
-
-        // Standard Unified Summary Card with Apply All Changes
-        const applyText = totalActionableCount === 1 ? 'Apply Changes' : 'Apply All Changes';
-        finalHtml += `
-        <div class="generation-summary-card" id="summary-card-${messageId}" style="margin-top: 18px; padding: 12px 14px; background: rgba(0, 122, 204, 0.08); border: 1.5px solid var(--vscode-charts-blue); border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.15);">
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-                <div style="font-weight:800; font-size:12px; color:var(--vscode-textLink-foreground); display:flex; align-items:center; gap:6px;">
-                    <i class="codicon codicon-checklist" style="color:var(--vscode-charts-green); font-size:14px;"></i>
-                    <span>Summary of What Was Done (${fileCountText})</span>
-                </div>
-                <span class="mode-badge active" style="font-size:9.5px; padding:2px 8px; background:var(--vscode-charts-green); color:white;">Implementation Ready</span>
-            </div>
-            <div style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px;">
-                ${filePillsHtml}
-            </div>
-            <div class="apply-all-wrapper" style="margin-top: 10px; padding: 0; display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-                <button class="apply-all-btn" id="apply-all-${messageId}" style="flex:1; min-width:200px;">
-                    <span class="codicon codicon-check-all"></span> ${applyText} (${fileCountText})
-                </button>
-                <button class="code-action-btn secondary-btn collapse-msg-bottom-btn" data-message-id="${messageId}" style="height:34px; padding:0 14px; font-size:11px; font-weight:600; display:inline-flex; align-items:center; gap:6px;" title="Collapse this message into a single-line summary bar (Scrolls to collapsed header)">
-                    <i class="codicon codicon-chevron-up"></i> Collapse Message
-                </button>
-                <div class="apply-progress-container" id="progress-container-${messageId}" style="width:100%; height:4px; background:var(--vscode-widget-border); border-radius:2px; margin-top:8px; overflow:hidden;">
-                    <div class="apply-progress-bar" id="progress-bar-${messageId}" style="width:0%; height:100%; background:var(--vscode-charts-blue); transition: width 0.3s ease;"></div>
-                </div>
-                <div class="apply-results-list" id="results-${messageId}" style="width:100%; margin-top:8px; display:flex; flex-direction:column; gap:4px;"></div>
-            </div>
-        </div>`;
-    } else if (isFinal && totalActionableCount === 0) {
-        // Subtle collapse from bottom button for long text responses / librarian reports
-        finalHtml += `
-            <div class="message-bottom-bar" style="display:flex; justify-content:flex-end; align-items:center; margin-top:12px; padding-top:6px; border-top:1px dashed rgba(255,255,255,0.06);">
-                <button class="code-action-btn secondary-btn collapse-msg-bottom-btn" data-message-id="${messageId}" style="height:22px; font-size:10px; padding:0 8px; opacity:0.75;" title="Collapse this message to top">
-                    <i class="codicon codicon-chevron-up"></i> Collapse Message
-                </button>
-            </div>`;
+        finalHtml += `<div class="message-action-pills-slot" id="msg-action-pills-${messageId}"></div>`;
     }
 
     // Update images and main body zones separately to keep the thoughts zone stable
@@ -3351,195 +3356,351 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
         checkAndSyncMessageAppliedState(messageId);
     }
 
-    // Populate Scouting & Tools Execution Card strictly from actual rendered DOM action cards in document order
-    if (isFinal) {
-        const toolsSlot = contentDiv.querySelector(`#tools-card-slot-${messageId}`) as HTMLElement;
-        if (toolsSlot) {
-            const realActions = getExecutableActionsForMessage(messageId);
-            const copyableTypes = new Set([
-                'add_context', 'unmute', 'read_full_file', 'show_symbol', 'load_structure',
-                'manage_symbols', 'peek', 'read_external_file', 'grep', 'sparql',
-                'unpack_directory', 'load_knowledge', 'mute', 'remove_context'
-            ]);
-            const copyableActions = realActions.filter(a => copyableTypes.has(a.type));
+    // Render collapsed-by-default Harness Performance Stats & Execution Summary if present
+    const statsMatch = sourceText.match(/<harness_stats\s+data=(?:'([^']*)'|"([^"]*)")\s*\/?>/i)
+        || sourceText.match(/<harness_stats\s+data=['"]([\s\S]*?)['"]\s*\/?>/i);
+    if (isFinal && statsMatch) {
+        try {
+            const rawAttr = statsMatch[1] ?? statsMatch[2] ?? '';
+            const rawJson = rawAttr
+                .replace(/&lt;/g, '<')
+                .replace(/&gt;/g, '>')
+                .replace(/&quot;/g, '"')
+                .replace(/&#39;/g, "'")
+                .replace(/&amp;/g, '&');
+            const stats = JSON.parse(rawJson);
+            const statsSlot = document.createElement('div');
+            statsSlot.className = 'harness-stats-slot';
+            const totalSec = ((stats.totalDurationMs || 0) / 1000).toFixed(1);
+            const perRound: any[] = Array.isArray(stats.perRound) ? stats.perRound : [];
+            const maxTok = Math.max(1, ...perRound.map(r => (r.inputTokens || 0) + (r.outputTokens || 0)));
 
-            const hasExecutableTools = realActions.length > 0;
-            const hasCopyableActions = copyableActions.length > 0;
+            const execSummary = stats.executionSummary || null;
+            const summaryRounds: any[] = Array.isArray(execSummary?.rounds) ? execSummary.rounds : [];
+            const discComp = stats.discussionComparison || null;
+            const objectiveText = typeof stats.objective === 'string' ? stats.objective.trim() : '';
 
-            if (hasExecutableTools || hasCopyableActions) {
-                const toolCountText = realActions.length === 1 ? '1 action' : `${realActions.length} actions`;
-                const execBtnText = realActions.length === 1 ? 'Apply &amp; Reprompt' : `Apply All in Order &amp; Reprompt (${realActions.length})`;
-                const applyOnlyText = realActions.length === 1 ? 'Apply Only' : `Apply All in Order (${realActions.length})`;
-                const copyBtnText = copyableActions.length > 1
-                    ? `Copy All (${copyableActions.length})`
-                    : `Copy Content`;
+            const barsSvg = perRound.map((r, i) => {
+                const inPct = Math.round(((r.inputTokens || 0) / maxTok) * 100);
+                const outPct = Math.round(((r.outputTokens || 0) / maxTok) * 100);
+                const x = i * 42 + 10;
+                return `<g transform="translate(${x},0)">
+                    <rect x="0" y="${100 - inPct}" width="14" height="${inPct}" fill="#3498db" rx="2"><title>R${r.round} Input: ${r.inputTokens}</title></rect>
+                    <rect x="16" y="${100 - outPct}" width="14" height="${outPct}" fill="#2ecc71" rx="2"><title>R${r.round} Output: ${r.outputTokens}</title></rect>
+                    <text x="15" y="114" font-size="9" fill="currentColor" text-anchor="middle">R${r.round}</text>
+                </g>`;
+            }).join('');
 
-                toolsSlot.innerHTML = DOMPurify.sanitize(`
-                <div class="tools-execution-card" id="tools-card-${messageId}" style="margin-top: 16px; padding: 12px 14px; background: rgba(155, 89, 182, 0.08); border: 1.5px solid var(--vscode-charts-purple, #9b59b6); border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.15);">
-                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-                        <div style="font-weight:800; font-size:12px; color:var(--vscode-charts-purple, #9b59b6); display:flex; align-items:center; gap:6px;">
-                            <i class="codicon codicon-tools" style="color:var(--vscode-charts-purple, #9b59b6); font-size:14px;"></i>
-                            <span>Scouting &amp; Actions Queue (<span id="tools-count-${messageId}">${toolCountText}</span>)</span>
-                        </div>
-                        <span class="mode-badge active tools-status-badge" id="tools-status-badge-${messageId}" style="font-size:9.5px; padding:2px 8px; background:var(--vscode-charts-purple, #9b59b6); color:white;">Ordered Queue</span>
+            const svgWidth = Math.max(200, perRound.length * 42 + 20);
+            const tableRows = perRound.map(r => `
+                <tr>
+                    <td style="padding:4px 8px; border-bottom:1px solid var(--vscode-widget-border);">R${r.round}</td>
+                    <td style="padding:4px 8px; border-bottom:1px solid var(--vscode-widget-border);">${(r.inputTokens || 0).toLocaleString()}</td>
+                    <td style="padding:4px 8px; border-bottom:1px solid var(--vscode-widget-border);">${(r.outputTokens || 0).toLocaleString()}</td>
+                    <td style="padding:4px 8px; border-bottom:1px solid var(--vscode-widget-border);">${((r.durationMs || 0) / 1000).toFixed(1)}s</td>
+                    <td style="padding:4px 8px; border-bottom:1px solid var(--vscode-widget-border);">${r.scoutingCount || 0} / ${r.patchesCount || 0}</td>
+                </tr>`).join('');
+
+            // Build Task vs Global Discussion Token Consumption Comparison Card
+            let comparisonHtml = '';
+            if (discComp) {
+                const taskTotal = Number(stats.totalTokens) || ((Number(stats.totalInputTokens) || 0) + (Number(stats.totalOutputTokens) || 0));
+                const globalTotal = Math.max(taskTotal, Number(discComp.globalTotalTokens) || taskTotal);
+                const priorTotal = Math.max(0, globalTotal - taskTotal);
+                const taskSharePct = globalTotal > 0 ? Math.min(100, Math.round((taskTotal / globalTotal) * 100)) : 100;
+                const priorSharePct = 100 - taskSharePct;
+                const activeCtxTok = Number(discComp.activeContextTokens) || 0;
+                const ctxWinSize = Number(discComp.contextWindowSize) || 128000;
+                const ctxOccPct = ctxWinSize > 0 ? Math.min(100, Math.round((activeCtxTok / ctxWinSize) * 100)) : 0;
+                const globalSec = ((Number(discComp.globalDurationMs) || Number(stats.totalDurationMs) || 0) / 1000).toFixed(1);
+
+                comparisonHtml = `
+                <div class="stats-comparison-card" style="padding:10px 12px; border:1px solid var(--vscode-widget-border); border-radius:6px; background:var(--vscode-sideBar-background); display:flex; flex-direction:column; gap:8px;">
+                    <div style="font-size:11px; font-weight:700; display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+                        <span><i class="codicon codicon-dashboard" style="color:var(--vscode-charts-purple);"></i> Token Consumption: Current Task vs. Global Discussion</span>
+                        <span style="font-size:10px; opacity:0.75;">Task is ${taskSharePct}% of ${discComp.globalTasksCount || 1} task(s)</span>
                     </div>
-                    <div class="tools-pills-container" id="tools-pills-${messageId}" style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px;"></div>
-                    <div class="tools-results-list" id="tools-results-${messageId}" style="width:100%; margin-top:8px; display:flex; flex-direction:column; gap:4px;"></div>
-                    <div class="execute-all-wrapper" style="margin-top: 10px; padding: 0; display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-                        ${hasExecutableTools ? `
-                        <button class="code-action-btn apply-btn execute-all-actions-btn" id="execute-all-actions-${messageId}" style="flex:1; min-width:190px; height:34px; font-weight:bold; justify-content:center; background:var(--vscode-charts-purple, #9b59b6) !important; color:white !important;" title="Execute all scouting &amp; action blocks sequentially in exact document order and send results back to the AI">
-                            <span class="codicon codicon-play"></span> ${execBtnText}
-                        </button>
-                        <button class="code-action-btn secondary-btn apply-only-actions-btn" id="apply-only-actions-${messageId}" style="height:34px; font-weight:bold; justify-content:center; padding:0 12px; border:1px solid var(--vscode-charts-purple, #9b59b6); color:var(--vscode-foreground); display:inline-flex; align-items:center; gap:6px;" title="Apply all scouting &amp; context blocks in exact document order without reprompting the AI">
-                            <i class="codicon codicon-check-all"></i> ${applyOnlyText}
-                        </button>` : ''}
-                        ${hasCopyableActions ? `
-                        <button class="code-action-btn secondary-btn copy-all-actions-btn" id="copy-all-actions-${messageId}" style="height:34px; font-weight:bold; justify-content:center; padding:0 14px; border:1px solid var(--vscode-charts-blue); color:var(--vscode-textLink-foreground); display:inline-flex; align-items:center; gap:6px;" title="Copy all requested files, symbols, structures, peeks, grep hits, and SPARQL outputs in order to clipboard">
-                            <i class="codicon codicon-copy"></i> ${copyBtnText}
-                        </button>` : ''}
-                        <div class="tools-progress-container" id="tools-progress-container-${messageId}" style="width:100%; height:4px; background:var(--vscode-widget-border); border-radius:2px; margin-top:8px; overflow:hidden; display:none;">
-                            <div class="tools-progress-bar" id="tools-progress-bar-${messageId}" style="width:0%; height:100%; background:var(--vscode-charts-purple, #9b59b6); transition: width 0.3s ease;"></div>
+                    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:8px;">
+                        <div style="padding:6px 8px; border-radius:4px; border:1px solid var(--vscode-widget-border); background:var(--vscode-editor-background);">
+                            <div style="font-size:9.5px; opacity:0.7;">Current Task Total</div>
+                            <div style="font-size:13px; font-weight:700; color:var(--vscode-charts-green);">${taskTotal.toLocaleString()} tok</div>
+                            <div style="font-size:9.5px; opacity:0.75;">${(stats.totalInputTokens || 0).toLocaleString()} in / ${(stats.totalOutputTokens || 0).toLocaleString()} out · ${totalSec}s</div>
+                        </div>
+                        <div style="padding:6px 8px; border-radius:4px; border:1px solid var(--vscode-widget-border); background:var(--vscode-editor-background);">
+                            <div style="font-size:9.5px; opacity:0.7;">Global Discussion Total</div>
+                            <div style="font-size:13px; font-weight:700; color:var(--vscode-charts-blue);">${globalTotal.toLocaleString()} tok</div>
+                            <div style="font-size:9.5px; opacity:0.75;">${(discComp.globalInputTokens || 0).toLocaleString()} in / ${(discComp.globalOutputTokens || 0).toLocaleString()} out · ${globalSec}s</div>
+                        </div>
+                        <div style="padding:6px 8px; border-radius:4px; border:1px solid var(--vscode-widget-border); background:var(--vscode-editor-background);">
+                            <div style="font-size:9.5px; opacity:0.7;">Prior Tasks in Discussion</div>
+                            <div style="font-size:13px; font-weight:700;">${priorTotal.toLocaleString()} tok</div>
+                            <div style="font-size:9.5px; opacity:0.75;">${discComp.priorTasksCount || 0} earlier task(s) (${priorSharePct}%)</div>
+                        </div>
+                        <div style="padding:6px 8px; border-radius:4px; border:1px solid var(--vscode-widget-border); background:var(--vscode-editor-background);">
+                            <div style="font-size:9.5px; opacity:0.7;">Active Context Window</div>
+                            <div style="font-size:13px; font-weight:700;">${ctxOccPct}%</div>
+                            <div style="font-size:9.5px; opacity:0.75;">${activeCtxTok.toLocaleString()} / ${ctxWinSize.toLocaleString()} tok</div>
                         </div>
                     </div>
-                </div>`, SANITIZE_CONFIG);
-
-                syncToolsListRows(messageId);
-
-                const dispatchOrderedBatch = (shouldReprompt: boolean) => {
-                    const actions = getExecutableActionsForMessage(messageId);
-                    if (!Array.isArray(actions) || actions.length === 0) return;
-
-                    const executeAllBtn = toolsSlot.querySelector(`#execute-all-actions-${messageId}`) as HTMLButtonElement | null;
-                    const applyOnlyBtn = toolsSlot.querySelector(`#apply-only-actions-${messageId}`) as HTMLButtonElement | null;
-                    if (executeAllBtn) executeAllBtn.disabled = true;
-                    if (applyOnlyBtn) applyOnlyBtn.disabled = true;
-                    const activeTrigger = shouldReprompt ? executeAllBtn : applyOnlyBtn;
-                    if (activeTrigger) {
-                        activeTrigger.innerHTML = `<span class="codicon codicon-sync spin"></span> Applying in Order (0/${actions.length})...`;
-                    }
-
-                    const progressContainer = toolsSlot.querySelector(`#tools-progress-container-${messageId}`) as HTMLElement;
-                    const progressBar = toolsSlot.querySelector(`#tools-progress-bar-${messageId}`) as HTMLElement;
-                    if (progressContainer) progressContainer.style.display = 'block';
-                    if (progressBar) {
-                        progressBar.style.width = '0%';
-                        progressBar.style.background = 'var(--vscode-charts-purple, #9b59b6)';
-                    }
-
-                    actions.forEach(a => {
-                        const row = toolsSlot.querySelector(`#tool-row-${messageId}-${a.index}`);
-                        if (row && !a.isExecuted) {
-                            const iconEl = row.querySelector('.status-icon');
-                            if (iconEl) iconEl.innerHTML = '<span class="codicon codicon-primitive-dot" style="opacity:0.5;"></span>';
-                        }
-                    });
-
-                    vscode.postMessage({
-                        command: 'executeAllMessageActions',
-                        messageId,
-                        reprompt: shouldReprompt,
-                        actions: actions.map(a => ({
-                            id: a.id,
-                            index: a.index,
-                            type: a.type,
-                            name: a.name,
-                            payload: a.payload,
-                            blockId: a.blockId
-                        }))
-                    });
-                };
-
-                const executeAllBtn = toolsSlot.querySelector(`#execute-all-actions-${messageId}`) as HTMLButtonElement;
-                if (executeAllBtn) {
-                    executeAllBtn.onclick = () => dispatchOrderedBatch(true);
-                }
-
-                const applyOnlyBtn = toolsSlot.querySelector(`#apply-only-actions-${messageId}`) as HTMLButtonElement;
-                if (applyOnlyBtn) {
-                    applyOnlyBtn.onclick = () => dispatchOrderedBatch(false);
-                }
-
-                const copyAllBtn = toolsSlot.querySelector(`#copy-all-actions-${messageId}`) as HTMLButtonElement;
-                if (copyAllBtn) {
-                    copyAllBtn.onclick = (e: MouseEvent) => {
-                        e.stopPropagation();
-                        const actionsToCopy = getExecutableActionsForMessage(messageId)
-                            .filter(a => copyableTypes.has(a.type));
-
-                        if (actionsToCopy.length > 0) {
-                            vscode.postMessage({
-                                command: 'copyAllMessageActions',
-                                actions: actionsToCopy.map(a => ({
-                                    type: a.type,
-                                    name: a.name,
-                                    payload: a.payload
-                                }))
-                            });
-
-                            const origHtml = copyAllBtn.innerHTML;
-                            copyAllBtn.classList.add('success');
-                            copyAllBtn.innerHTML = `<i class="codicon codicon-check"></i> Copied (${actionsToCopy.length})!`;
-                            setTimeout(() => {
-                                copyAllBtn.classList.remove('success');
-                                copyAllBtn.innerHTML = origHtml;
-                            }, 2000);
-                        }
-                    };
-                }
-            } else {
-                toolsSlot.innerHTML = '';
+                    <div style="display:flex; flex-direction:column; gap:3px;">
+                        <div style="display:flex; justify-content:space-between; font-size:9.5px; opacity:0.75;">
+                            <span>Cumulative Discussion Share (Blue = Prior ${priorSharePct}% · Green = Current Task ${taskSharePct}%)</span>
+                            <span>${globalTotal.toLocaleString()} tok</span>
+                        </div>
+                        <div style="display:flex; width:100%; height:7px; border-radius:4px; overflow:hidden; background:rgba(255,255,255,0.08);">
+                            ${priorSharePct > 0 ? `<div style="width:${priorSharePct}%; background:#3498db;" title="Prior tasks: ${priorTotal.toLocaleString()} tok"></div>` : ''}
+                            <div style="width:${taskSharePct}%; background:#2ecc71;" title="Current task: ${taskTotal.toLocaleString()} tok"></div>
+                        </div>
+                    </div>
+                </div>`;
             }
-        }
+
+            // Build Execution Summary & Rounds Tab HTML
+            let summaryPaneHtml = '';
+            const hasSummaryTab = !!(execSummary || objectiveText);
+            if (hasSummaryTab) {
+                const roundCardsHtml = summaryRounds.map(r => {
+                    const badges: string[] = [];
+                    if (Array.isArray(r.patchesApplied) && r.patchesApplied.length > 0) badges.push(`📝 ${r.patchesApplied.length} file(s) patched`);
+                    if (Array.isArray(r.patchesFailed) && r.patchesFailed.length > 0) badges.push(`❌ ${r.patchesFailed.length} failed`);
+                    if (Array.isArray(r.blockedFiles) && r.blockedFiles.length > 0) badges.push(`🛡️ ${r.blockedFiles.length} blocked`);
+                    if (Array.isArray(r.scoutingActions) && r.scoutingActions.length > 0) badges.push(`🔍 ${r.scoutingActions.length} scouting/tool action(s)`);
+                    if (badges.length === 0 && Array.isArray(r.notes) && r.notes.length > 0) badges.push(r.notes[0]);
+
+                    const lines: string[] = [];
+                    if (Array.isArray(r.patchesApplied) && r.patchesApplied.length > 0) {
+                        lines.push(`<div><strong>Applied Patches (${r.appliedCount || r.patchesApplied.length} block(s)):</strong> ${r.patchesApplied.map((fp: string) => `✅ <code>${escapeHtml(fp)}</code>`).join(', ')}</div>`);
+                    }
+                    if (Array.isArray(r.patchesFailed) && r.patchesFailed.length > 0) {
+                        r.patchesFailed.forEach((fp: any) => {
+                            lines.push(`<div style="color:var(--vscode-charts-red);">❌ <strong>Patch Failed</strong> (<code>${escapeHtml(fp.filePath || '')}</code>): ${escapeHtml(fp.error || '')}</div>`);
+                        });
+                    }
+                    if (Array.isArray(r.blockedFiles) && r.blockedFiles.length > 0) {
+                        lines.push(`<div style="color:var(--vscode-charts-orange);">🛡️ <strong>Blocked Blind Patch:</strong> ${r.blockedFiles.map((bf: string) => `<code>${escapeHtml(bf)}</code>`).join(', ')}</div>`);
+                    }
+                    if (Array.isArray(r.scoutingActions) && r.scoutingActions.length > 0) {
+                        r.scoutingActions.forEach((act: any) => {
+                            const icon = act.success ? '✅' : '❌';
+                            const detailText = act.detail ? `: <code>${escapeHtml(act.detail)}</code>` : '';
+                            lines.push(`<div>${icon} <strong>${escapeHtml(act.tag || act.name || 'action')}</strong>${detailText}</div>`);
+                        });
+                    }
+                    if (Array.isArray(r.notes) && r.notes.length > 0) {
+                        lines.push(`<div style="opacity:0.85; font-style:italic;">Outcome: ${r.notes.map((n: string) => escapeHtml(n)).join('; ')}</div>`);
+                    }
+
+                    return `
+                    <div style="padding:8px 10px; border:1px solid var(--vscode-widget-border); border-radius:4px; background:var(--vscode-sideBar-background); display:flex; flex-direction:column; gap:4px;">
+                        <div style="font-size:11px; font-weight:700; display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+                            <span>Round ${r.round}</span>
+                            ${badges.length > 0 ? `<span style="font-size:10px; font-weight:600; opacity:0.8;">${escapeHtml(badges.join(' · '))}</span>` : ''}
+                        </div>
+                        <div style="font-size:10.5px; display:flex; flex-direction:column; gap:2px; line-height:1.4;">
+                            ${lines.join('') || '<span style="opacity:0.6;">Completed</span>'}
+                        </div>
+                    </div>`;
+                }).join('');
+
+                const kpiLine = execSummary ? [
+                    `<span><strong>${execSummary.totalRounds || stats.rounds}</strong> Round(s)</span>`,
+                    `<span><strong>${execSummary.totalApplied || 0}</strong> Patch(es) Applied</span>`,
+                    `<span><strong>${execSummary.totalScouting || 0}</strong> Scouting/Tool Action(s)</span>`,
+                    execSummary.totalFailed > 0 ? `<span style="color:var(--vscode-charts-red);"><strong>${execSummary.totalFailed}</strong> Failed</span>` : '',
+                    execSummary.stoppedByMaxRounds ? `<span style="color:var(--vscode-charts-orange);">⚠️ Max Rounds Reached (${execSummary.maxRoundsLimit})</span>` : ''
+                ].filter(Boolean).join(' · ') : '';
+
+                summaryPaneHtml = `
+                <div class="stats-tab-pane stats-pane-summary" style="display:none; flex-direction:column; gap:8px;">
+                    ${objectiveText ? `<div style="padding:8px 10px; border-left:3px solid var(--vscode-charts-blue); background:var(--vscode-sideBar-background); border-radius:4px; font-size:11px;"><strong>🎯 Task Objective:</strong> ${escapeHtml(objectiveText)}</div>` : ''}
+                    ${kpiLine ? `<div style="font-size:11px; padding:4px 8px; border-radius:4px; background:var(--vscode-editor-inactiveSelectionBackground);">${kpiLine}</div>` : ''}
+                    <div style="display:flex; flex-direction:column; gap:6px; max-height:320px; overflow-y:auto;">
+                        ${roundCardsHtml || '<div style="opacity:0.6; font-size:11px;">No round actions recorded.</div>'}
+                    </div>
+                </div>`;
+            }
+
+            const summaryPieces = [
+                `${stats.rounds} Round(s)`,
+                `${(stats.totalTokens || 0).toLocaleString()} tok (${(stats.totalInputTokens || 0).toLocaleString()} in / ${(stats.totalOutputTokens || 0).toLocaleString()} out)`,
+                `${totalSec}s`
+            ];
+            if (execSummary) {
+                summaryPieces.push(`${execSummary.totalApplied || 0} Patch(es)`);
+                summaryPieces.push(`${execSummary.totalScouting || 0} Action(s)`);
+            }
+            if (discComp) {
+                summaryPieces.push(`Discussion Total: ${(discComp.globalTotalTokens || 0).toLocaleString()} tok`);
+            }
+
+            const detailsId = `harness-stats-${messageId}`;
+            const wasOpen = preservedOpenStates.get(detailsId) === true;
+
+            statsSlot.innerHTML = `
+            <details class="harness-stats-collapsible" id="${detailsId}" ${wasOpen ? 'open' : ''} style="margin-top:8px; border:1px solid var(--vscode-widget-border); border-radius:6px; background:var(--vscode-editor-background);">
+                <summary style="padding:6px 10px; cursor:pointer; font-size:11px; font-weight:600; display:flex; align-items:center; justify-content:space-between; user-select:none;">
+                    <span><i class="codicon codicon-graph-line" style="color:var(--vscode-charts-blue);"></i> Harness Stats: ${summaryPieces.join(' · ')}</span>
+                </summary>
+                <div style="padding:10px 12px; border-top:1px solid var(--vscode-widget-border); display:flex; flex-direction:column; gap:10px;">
+                    <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+                        <button type="button" class="code-action-btn apply-btn stats-tab-btn" data-tab="charts" style="height:22px; font-size:10px; padding:0 8px;">📊 Charts &amp; Tokens</button>
+                        ${hasSummaryTab ? `<button type="button" class="code-action-btn secondary-btn stats-tab-btn" data-tab="summary" style="height:22px; font-size:10px; padding:0 8px;">📋 Summary &amp; Rounds</button>` : ''}
+                        <button type="button" class="code-action-btn secondary-btn stats-tab-btn" data-tab="table" style="height:22px; font-size:10px; padding:0 8px;">📈 Per-Round Table</button>
+                        <div style="flex:1;"></div>
+                        <button type="button" class="code-action-btn secondary-btn stats-export-md-btn" style="height:22px; font-size:10px; padding:0 8px;"><i class="codicon codicon-markdown"></i> Export MD</button>
+                        <button type="button" class="code-action-btn secondary-btn stats-export-html-btn" style="height:22px; font-size:10px; padding:0 8px;"><i class="codicon codicon-code"></i> Export HTML / PDF</button>
+                    </div>
+                    <div class="stats-tab-pane stats-pane-charts" style="display:flex; flex-direction:column; gap:10px; overflow-x:auto;">
+                        ${comparisonHtml}
+                        <div>
+                            <div style="font-size:10px; opacity:0.75; margin-bottom:4px;">Per-Round Tokens (Blue = Input · Green = Output)</div>
+                            <svg width="${svgWidth}" height="122" style="display:block;">${barsSvg}</svg>
+                        </div>
+                    </div>
+                    ${summaryPaneHtml}
+                    <div class="stats-tab-pane stats-pane-table" style="display:none; overflow-x:auto;">
+                        <table style="width:100%; border-collapse:collapse; font-size:11px; text-align:left;">
+                            <thead><tr><th style="padding:4px 8px;">Round</th><th style="padding:4px 8px;">Input</th><th style="padding:4px 8px;">Output</th><th style="padding:4px 8px;">Time</th><th style="padding:4px 8px;">Scout/Patch</th></tr></thead>
+                            <tbody>${tableRows}</tbody>
+                            <tfoot>
+                                <tr style="font-weight:700; border-top:2px solid var(--vscode-widget-border);">
+                                    <td style="padding:5px 8px;">Task Total</td>
+                                    <td style="padding:5px 8px;">${(stats.totalInputTokens || 0).toLocaleString()}</td>
+                                    <td style="padding:5px 8px;">${(stats.totalOutputTokens || 0).toLocaleString()}</td>
+                                    <td style="padding:5px 8px;">${totalSec}s</td>
+                                    <td style="padding:5px 8px;">${execSummary ? `${execSummary.totalScouting || 0} / ${execSummary.totalApplied || 0}` : '-'}</td>
+                                </tr>
+                                ${discComp ? `
+                                <tr style="font-weight:700; color:var(--vscode-charts-blue);">
+                                    <td style="padding:5px 8px;">Global Discussion (${discComp.globalTasksCount || 1} task(s))</td>
+                                    <td style="padding:5px 8px;">${(discComp.globalInputTokens || 0).toLocaleString()}</td>
+                                    <td style="padding:5px 8px;">${(discComp.globalOutputTokens || 0).toLocaleString()}</td>
+                                    <td style="padding:5px 8px;">${(((discComp.globalDurationMs || 0)) / 1000).toFixed(1)}s</td>
+                                    <td style="padding:5px 8px;">${(discComp.globalTotalTokens || 0).toLocaleString()} tok total</td>
+                                </tr>` : ''}
+                            </tfoot>
+                        </table>
+                    </div>
+                </div>
+            </details>
+
+`;
+
+            bodyZone.appendChild(statsSlot);
+
+            statsSlot.querySelectorAll('.stats-tab-btn').forEach((btn: any) => {
+                btn.onclick = () => {
+                    const t = btn.dataset.tab;
+                    statsSlot.querySelectorAll('.stats-tab-btn').forEach((b: any) => {
+                        b.classList.toggle('apply-btn', b.dataset.tab === t);
+                        b.classList.toggle('secondary-btn', b.dataset.tab !== t);
+                    });
+                    const chartsEl = statsSlot.querySelector('.stats-pane-charts') as HTMLElement | null;
+                    const summaryEl = statsSlot.querySelector('.stats-pane-summary') as HTMLElement | null;
+                    const tableEl = statsSlot.querySelector('.stats-pane-table') as HTMLElement | null;
+                    if (chartsEl) chartsEl.style.display = t === 'charts' ? 'flex' : 'none';
+                    if (summaryEl) summaryEl.style.display = t === 'summary' ? 'flex' : 'none';
+                    if (tableEl) tableEl.style.display = t === 'table' ? 'block' : 'none';
+                };
+            });
+
+            statsSlot.querySelector('.stats-export-md-btn')?.addEventListener('click', () => {
+                const mdSections: string[] = [];
+                mdSections.push(`# Harness Performance & Execution Report`);
+                if (objectiveText) {
+                    mdSections.push(`\n## 🎯 Task Objective\n${objectiveText}`);
+                }
+                mdSections.push(`\n## 📊 Token Consumption & Performance\n- **Rounds**: ${stats.rounds}\n- **Current Task Total**: ${(stats.totalTokens || 0).toLocaleString()} tokens (${(stats.totalInputTokens || 0).toLocaleString()} in / ${(stats.totalOutputTokens || 0).toLocaleString()} out)\n- **Current Task Duration**: ${totalSec}s`);
+                if (discComp) {
+                    const taskTotal = Number(stats.totalTokens) || 0;
+                    const globalTotal = Math.max(taskTotal, Number(discComp.globalTotalTokens) || taskTotal);
+                    const sharePct = globalTotal > 0 ? Math.round((taskTotal / globalTotal) * 100) : 100;
+                    mdSections.push(`- **Global Discussion Total**: ${globalTotal.toLocaleString()} tokens across ${discComp.globalTasksCount || 1} task(s) (${(discComp.globalInputTokens || 0).toLocaleString()} in / ${(discComp.globalOutputTokens || 0).toLocaleString()} out)\n- **Current Task Share of Discussion**: ${sharePct}% (Prior tasks: ${(discComp.priorTotalTokens || 0).toLocaleString()} tokens)\n- **Active Context Occupancy**: ${(discComp.activeContextTokens || 0).toLocaleString()} / ${(discComp.contextWindowSize || 128000).toLocaleString()} tokens`);
+                }
+                if (execSummary) {
+                    mdSections.push(`\n## 📋 Multi-Turn Execution Summary\n- **Patches Applied**: ${execSummary.totalApplied || 0}\n- **Scouting / Tool Actions**: ${execSummary.totalScouting || 0}\n- **Failed Patches**: ${execSummary.totalFailed || 0}${execSummary.stoppedByMaxRounds ? `\n- **Stop Reason**: Max Auto-Mode Rounds Reached (${execSummary.maxRoundsLimit}/${execSummary.maxRoundsLimit})` : ''}`);
+                    if (summaryRounds.length > 0) {
+                        const rText = summaryRounds.map(r => {
+                            const items: string[] = [`### Round ${r.round}`];
+                            if (Array.isArray(r.patchesApplied) && r.patchesApplied.length > 0) {
+                                items.push(`- **Applied Patches (${r.appliedCount || r.patchesApplied.length})**: ${r.patchesApplied.map((fp: string) => `\`${fp}\``).join(', ')}`);
+                            }
+                            if (Array.isArray(r.patchesFailed) && r.patchesFailed.length > 0) {
+                                r.patchesFailed.forEach((fp: any) => items.push(`- **Patch Failed** (\`${fp.filePath || ''}\`): ${fp.error || ''}`));
+                            }
+                            if (Array.isArray(r.blockedFiles) && r.blockedFiles.length > 0) {
+                                items.push(`- **Blocked Blind Patch**: ${r.blockedFiles.map((bf: string) => `\`${bf}\``).join(', ')}`);
+                            }
+                            if (Array.isArray(r.scoutingActions) && r.scoutingActions.length > 0) {
+                                r.scoutingActions.forEach((act: any) => items.push(`- ${act.success ? '✅' : '❌'} **${act.tag || act.name}**${act.detail ? `: \`${act.detail}\`` : ''}`));
+                            }
+                            if (Array.isArray(r.notes) && r.notes.length > 0) {
+                                items.push(`- *Outcome*: ${r.notes.join('; ')}`);
+                            }
+                            return items.join('\n');
+                        }).join('\n\n');
+                        mdSections.push(`\n${rText}`);
+                    }
+                }
+                mdSections.push(`\n## 📈 Per-Round Metrics\n| Round | Input | Output | Duration | Scout/Patch |\n|---|---|---|---|---|\n` +
+                    perRound.map(r => `| R${r.round} | ${r.inputTokens} | ${r.outputTokens} | ${((r.durationMs || 0) / 1000).toFixed(1)}s | ${r.scoutingCount}/${r.patchesCount} |`).join('\n'));
+                vscode.postMessage({ command: 'saveCodeToFile', content: mdSections.join('\n'), language: 'markdown' });
+            });
+
+            statsSlot.querySelector('.stats-export-html-btn')?.addEventListener('click', () => {
+                const exportObjectiveHtml = objectiveText ? `<div class="box"><strong>🎯 Task Objective:</strong> ${escapeHtml(objectiveText)}</div>` : '';
+                const exportCompHtml = discComp ? `<div class="box"><strong>📊 Token Comparison:</strong> Current Task: <strong>${(stats.totalTokens || 0).toLocaleString()} tok</strong> (${(stats.totalInputTokens || 0).toLocaleString()} in / ${(stats.totalOutputTokens || 0).toLocaleString()} out) vs. Global Discussion: <strong>${(discComp.globalTotalTokens || 0).toLocaleString()} tok</strong> across ${discComp.globalTasksCount || 1} task(s) (Prior: ${(discComp.priorTotalTokens || 0).toLocaleString()} tok · Active Context: ${(discComp.activeContextTokens || 0).toLocaleString()} / ${(discComp.contextWindowSize || 128000).toLocaleString()})</div>` : '';
+                const exportRoundsHtml = summaryRounds.length > 0
+                    ? `<h2>📋 Execution Summary by Round</h2>` + summaryRounds.map(r => {
+                        const lis: string[] = [];
+                        if (Array.isArray(r.patchesApplied) && r.patchesApplied.length > 0) lis.push(`<li><strong>Applied (${r.appliedCount || r.patchesApplied.length}):</strong> ${r.patchesApplied.map((fp: string) => `<code>${escapeHtml(fp)}</code>`).join(', ')}</li>`);
+                        if (Array.isArray(r.patchesFailed) && r.patchesFailed.length > 0) r.patchesFailed.forEach((fp: any) => lis.push(`<li><strong>Failed</strong> (<code>${escapeHtml(fp.filePath || '')}</code>): ${escapeHtml(fp.error || '')}</li>`));
+                        if (Array.isArray(r.blockedFiles) && r.blockedFiles.length > 0) lis.push(`<li><strong>Blocked:</strong> ${r.blockedFiles.map((bf: string) => `<code>${escapeHtml(bf)}</code>`).join(', ')}</li>`);
+                        if (Array.isArray(r.scoutingActions) && r.scoutingActions.length > 0) r.scoutingActions.forEach((act: any) => lis.push(`<li>${act.success ? '✅' : '❌'} <code>${escapeHtml(act.tag || act.name)}</code>${act.detail ? `: <code>${escapeHtml(act.detail)}</code>` : ''}</li>`));
+                        if (Array.isArray(r.notes) && r.notes.length > 0) lis.push(`<li><em>${r.notes.map((n: string) => escapeHtml(n)).join('; ')}</em></li>`);
+                        return `<div class="round-card"><h3>Round ${r.round}</h3><ul>${lis.join('') || '<li>Completed</li>'}</ul></div>`;
+                    }).join('')
+                    : '';
+                const htmlDoc = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Harness Stats & Execution Summary</title><style>body{font-family:sans-serif;padding:24px;line-height:1.5;}table{border-collapse:collapse;width:100%;margin-top:16px;}th,td{border:1px solid #ccc;padding:8px;text-align:left;}.box{padding:10px 14px;border:1px solid #ddd;border-left:4px solid #3498db;border-radius:4px;margin:10px 0;background:#f9f9f9;}.round-card{padding:8px 12px;border:1px solid #ddd;border-radius:4px;margin:8px 0;}.round-card h3{margin:0 0 6px 0;font-size:14px;}code{background:#eee;padding:1px 4px;border-radius:3px;}@media print{.no-print{display:none;}}</style></head><body><button class="no-print" onclick="window.print()">Print / Save as PDF</button><h1>Harness Performance &amp; Execution Report</h1>${exportObjectiveHtml}<p><strong>Rounds:</strong> ${stats.rounds} | <strong>Task Tokens:</strong> ${(stats.totalTokens || 0).toLocaleString()} (${(stats.totalInputTokens || 0).toLocaleString()} in / ${(stats.totalOutputTokens || 0).toLocaleString()} out) | <strong>Duration:</strong> ${totalSec}s</p>${exportCompHtml}<svg width="${svgWidth}" height="122">${barsSvg}</svg>${exportRoundsHtml}<h2>📈 Per-Round Metrics</h2><table><thead><tr><th>Round</th><th>Input</th><th>Output</th><th>Time</th><th>Scout/Patch</th></tr></thead><tbody>${tableRows}</tbody></table></body></html>`;
+                vscode.postMessage({ command: 'saveCodeToFile', content: htmlDoc, language: 'html' });
+            });
+        } catch {}
     }
 
-    // Attach single unified listener for the Apply All / Apply All Steps button
-    const applyAllBtn = contentDiv.querySelector(`#apply-all-${messageId}`) as HTMLButtonElement;
-    if (applyAllBtn) {
-        applyAllBtn.onclick = () => {
-            // If clicked while active, cancel immediately
-            if (applyAllBtn.classList.contains('sequential-applying')) {
-                applyAllBtn.disabled = true;
-                applyAllBtn.innerHTML = '<span class="codicon codicon-sync spin"></span> Cancelling...';
-                vscode.postMessage({ command: 'stopGeneration' });
-                return;
+    // Render discrete footer buttons at the end of the message bubble (Patches, Scouting, Codes)
+    if (isFinal) {
+        const pillsSlot = contentDiv.querySelector(`#msg-action-pills-${messageId}`) as HTMLElement;
+        if (pillsSlot) {
+            const patches = getPatchesForMessage(messageId);
+            const scoutingActions = getExecutableActionsForMessage(messageId);
+            const execCards = Array.from(contentDiv.querySelectorAll('.execute-code-card'));
+            const alerts = ((state as any).messageAlerts?.[messageId] || []) as any[];
+
+            const pills: string[] = [];
+            if (patches.length > 0) {
+                pills.push(`<button type="button" class="code-action-btn secondary-btn msg-open-panel-btn" data-panel-type="patches" data-message-id="${messageId}" style="height:22px; font-size:10px; padding:0 8px; opacity:0.85;" title="Open Patches Panel (${patches.length} patch${patches.length > 1 ? 'es' : ''})"><i class="codicon codicon-diff-modified" style="color:var(--vscode-charts-blue);"></i> Apply All Patches (${patches.length})</button>`);
             }
-
-            const isUndo = applyAllBtn.classList.contains('undo-all-btn');
-            const changes = gatherChangesFromBlocks(messageId, isUndo);
-
-            if (changes.length > 0) {
-                applyAllBtn.disabled = false;
-                applyAllBtn.classList.add('sequential-applying', 'stop-btn-red');
-                applyAllBtn.style.setProperty('background-color', 'var(--vscode-charts-red, #e51400)', 'important');
-                applyAllBtn.style.setProperty('color', '#ffffff', 'important');
-                applyAllBtn.title = 'Click to stop applying';
-                const batchLabel = changes.length === 1 ? 'Change' : 'All Changes';
-                applyAllBtn.innerHTML = isUndo 
-                    ? `<div class="spinner" style="border-color: rgba(255,255,255,0.35); border-top-color: #ffffff;"></div> Stop Undoing ${batchLabel}` 
-                    : `<div class="spinner" style="border-color: rgba(255,255,255,0.35); border-top-color: #ffffff;"></div> Stop Applying ${batchLabel}`;
-
-                const resList = document.getElementById(`results-${messageId}`);
-                const progressContainer = document.getElementById(`progress-container-${messageId}`);
-
-                if (resList) {
-                    resList.style.display = 'block';
-                    resList.innerHTML = changes.map(c => `
-                        <div class="apply-row" data-block-index="${c.blockIndex}" ${c.hunkIndex !== undefined ? `data-hunk-index="${c.hunkIndex}"` : ''}>
-                            <span class="status-icon"><div class="spinner"></div></span>
-                            <span class="row-path clickable" onclick="vscode.postMessage({command:'openFile', path:'${c.path}'})">${c.path} ${c.hunkIndex !== undefined ? `(Hunk ${c.hunkIndex+1})` : ''}</span>
-                            <div class="row-actions" style="display:none"></div>
-                        </div>`).join('');
-                }
-
-                if (progressContainer) {
-                    progressContainer.style.display = 'block';
-                    const bar = progressContainer.querySelector('.apply-progress-bar') as HTMLElement;
-                    if (bar) bar.style.width = '0%';
-                }
-
-                vscode.postMessage({ command: 'applyAllChanges', changes, messageId, undo: isUndo });
+            if (scoutingActions.length > 0) {
+                pills.push(`<button type="button" class="code-action-btn secondary-btn msg-open-panel-btn" data-panel-type="scouting" data-message-id="${messageId}" style="height:22px; font-size:10px; padding:0 8px; opacity:0.85;" title="Open Scouting Tasks Panel (${scoutingActions.length} task${scoutingActions.length > 1 ? 's' : ''})"><i class="codicon codicon-search" style="color:var(--vscode-charts-purple);"></i> Execute All Scouting (${scoutingActions.length})</button>`);
             }
-        };
+            if (execCards.length > 0) {
+                pills.push(`<button type="button" class="code-action-btn secondary-btn msg-open-panel-btn" data-panel-type="exec" data-message-id="${messageId}" style="height:22px; font-size:10px; padding:0 8px; opacity:0.85;" title="Open Code Execution Panel (${execCards.length} script${execCards.length > 1 ? 's' : ''})"><i class="codicon codicon-terminal" style="color:var(--vscode-charts-green);"></i> Execute All Codes (${execCards.length})</button>`);
+            }
+            if (alerts.length > 0) {
+                pills.push(`<button type="button" id="msg-alerts-btn-${messageId}" class="code-action-btn secondary-btn msg-open-panel-btn" data-panel-type="alerts" data-message-id="${messageId}" style="height:22px; font-size:10px; padding:0 8px; opacity:0.85;" title="View Sovereign Shield alerts &amp; events for this round"><i class="codicon codicon-shield" style="color:var(--vscode-charts-orange);"></i> Alerts (${alerts.length})</button>`);
+            }
+            pills.push(`<button type="button" class="code-action-btn secondary-btn collapse-msg-bottom-btn" data-message-id="${messageId}" style="height:22px; font-size:10px; padding:0 8px; opacity:0.7; margin-left:auto;" title="Collapse this message"><i class="codicon codicon-chevron-up"></i></button>`);
+
+            pillsSlot.innerHTML = `<div class="message-bottom-bar" style="display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:10px; padding-top:6px; border-top:1px dashed rgba(255,255,255,0.08);">${pills.join('')}</div>`;
+
+            pillsSlot.querySelectorAll('.msg-open-panel-btn').forEach((btn: any) => {
+                btn.onclick = (e: MouseEvent) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    openMessageActionPanel(btn.dataset.messageId, btn.dataset.panelType);
+                };
+            });
+        }
     }
 
 
@@ -3569,7 +3730,7 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
 export interface ExecutableActionItem {
     id: string;
     index: number;
-    type: 'tool' | 'peek' | 'add_context' | 'unmute' | 'mute' | 'remove_context' | 'load_structure' | 'manage_symbols' | 'show_symbol' | 'read_full_file' | 'read_external_file' | 'grep' | 'unpack_directory' | 'sparql' | 'load_knowledge' | 'run_tests';
+    type: 'tool' | 'get_tree' | 'show_file' | 'peek' | 'add_context' | 'unmute' | 'mute' | 'remove_context' | 'load_structure' | 'manage_symbols' | 'show_symbol' | 'read_full_file' | 'read_external_file' | 'grep' | 'unpack_directory' | 'sparql' | 'load_knowledge' | 'run_tests';
     name: string;
     label: string;
     detail: string;
@@ -3626,6 +3787,46 @@ export function getExecutableActionsForMessage(messageId: string): ExecutableAct
                         isExecuted: !!isDone
                     });
                 }
+                return;
+            }
+
+            if (actionType === 'get_tree') {
+                const payload = JSON.parse(decodeURIComponent(node.dataset.payload || '{}'));
+                const btn = node.querySelector('.exec-scouting-local-btn, .exec-scouting-reprompt-btn');
+                const isDone = node.classList.contains('status-completed') || btn?.classList.contains('applied') || btn?.disabled;
+                actions.push({
+                    id: `get-tree-${messageId}-${actionIndex}`,
+                    index: actionIndex++,
+                    type: 'get_tree',
+                    name: 'get_tree',
+                    label: 'Get Tree',
+                    detail: payload.path || 'workspace root',
+                    icon: 'codicon-list-tree',
+                    color: 'var(--vscode-charts-green)',
+                    blockId: node.id,
+                    payload,
+                    isExecuted: !!isDone
+                });
+                return;
+            }
+
+            if (actionType === 'show_file') {
+                const payload = JSON.parse(decodeURIComponent(node.dataset.payload || '{}'));
+                const btn = node.querySelector('.exec-scouting-local-btn, .exec-scouting-reprompt-btn');
+                const isDone = node.classList.contains('status-completed') || btn?.classList.contains('applied') || btn?.disabled;
+                actions.push({
+                    id: `show-file-${messageId}-${actionIndex}`,
+                    index: actionIndex++,
+                    type: 'show_file',
+                    name: 'show_file',
+                    label: `Show File: ${payload.path || ''}`,
+                    detail: `${payload.path || ''} (${payload.expanded_symbols ? 'symbols+expand' : (payload.mode || 'full')})`,
+                    icon: 'codicon-file-code',
+                    color: 'var(--vscode-charts-blue)',
+                    blockId: node.id,
+                    payload,
+                    isExecuted: !!isDone
+                });
                 return;
             }
 
@@ -4200,7 +4401,9 @@ export function getPatchesForMessage(messageId: string): PatchItem[] {
                     blockIndex,
                     hunkIndex: undefined,
                     path: targetPath,
-                    label: `${rawPath}${symbol ? ` (${symbol})` : ''}`,
+                    label: action === 'delete_code'
+                        ? `${rawPath} (Delete Code)`
+                        : `${rawPath}${symbol ? ` (${symbol})` : ''}`,
                     content: codeText,
                     type: changeType,
                     blockId: block.id,
@@ -4328,23 +4531,6 @@ export function gatherChangesFromBlocks(messageId: string, isUndo: boolean = fal
     }
 }
 
-/**
- * Clean text for Text-to-Speech by removing code blocks and markdown artifacts.
- */
-function sanitizeForTTS(text: string): string {
-    if (typeof text !== 'string') return "";
-    // 0. Remove agent round fences entirely — rounds are UI chrome, not speech
-    let clean = text.replace(/<agent_round\b[^>]*>([\s\S]*?)<\/agent_round>/gi, (_m, inner) => ' ');
-    clean = clean.replace(/<\/?user_instruction\b[^>]*>/gi, ' ');
-    // 1. Remove triple backtick code blocks entirely
-    clean = clean.replace(/```[\s\S]*?```/g, ' [code block] ');
-    // 2. Remove inline code backticks
-    clean = clean.replace(/`[^`]+`/g, '');
-    // 3. Remove markdown formatting characters
-    clean = clean.replace(/[#*_~>\[\]\(\)]/g, ' ');
-    // 4. Clean up whitespace
-    return clean.replace(/\s+/g, ' ').trim();
-}
 
 export function addMessage(message: any, isFinal: boolean = true, options?: { skipScroll?: boolean }) {
     if (dom.welcomeMessage) {
@@ -9439,14 +9625,15 @@ export function syncResultsListRows(messageId: string) {
             </button>
         `;
 
+        const isDeleteRow = p.type === 'delete_code';
         const singleApplyBtn = !isDone ? `
-            <button class="code-action-btn secondary-btn row-single-apply-btn" 
+            <button class="code-action-btn ${isDeleteRow ? 'delete-btn' : 'secondary-btn'} row-single-apply-btn" 
                     data-patch-id="${p.id}"
                     data-block-index="${p.blockIndex}"
                     ${p.hunkIndex !== undefined ? `data-hunk-index="${p.hunkIndex}"` : ''}
-                    title="Apply only this change individually"
+                    title="${isDeleteRow ? 'Delete only this code block individually' : 'Apply only this change individually'}"
                     style="height:20px; font-size:9px; padding:0 6px; margin-left:4px; display:inline-flex; align-items:center; gap:3px;">
-                <i class="codicon codicon-play"></i> Apply
+                <i class="codicon ${isDeleteRow ? 'codicon-trash' : 'codicon-play'}"></i> ${isDeleteRow ? 'Delete' : 'Apply'}
             </button>
         ` : `
             <button class="code-action-btn secondary-btn row-single-redo-btn" 
@@ -9708,6 +9895,238 @@ function escapeHtml(str: string): string {
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#039;');
+}
+
+export function openMessageActionPanel(messageId: string, panelType: 'patches' | 'scouting' | 'exec' | 'alerts') {
+    const modal = document.getElementById('message-action-panel-modal');
+    const titleEl = document.getElementById('msg-action-panel-title');
+    const bodyEl = document.getElementById('msg-action-panel-body');
+    const footerEl = document.getElementById('msg-action-panel-footer');
+    const closeBtn = document.getElementById('msg-action-panel-close');
+    if (!modal || !titleEl || !bodyEl || !footerEl) return;
+
+    const close = () => {
+        modal.style.display = 'none';
+        modal.classList.remove('visible');
+    };
+    if (closeBtn) closeBtn.onclick = close;
+    modal.onclick = (e) => { if (e.target === modal) close(); };
+
+    if (panelType === 'patches') {
+        const patches = getPatchesForMessage(messageId);
+        const failedMap = state.failedPatches?.[messageId] || {};
+        if (!state.excludedPatches) state.excludedPatches = {};
+        if (!state.excludedPatches[messageId]) state.excludedPatches[messageId] = new Set<string>();
+        const excludedSet = state.excludedPatches[messageId];
+
+        titleEl.innerHTML = `<i class="codicon codicon-diff-modified" style="color:var(--vscode-charts-blue);"></i> <span>Apply All Patches (${patches.length})</span>`;
+
+        const renderPatchesBody = () => {
+            const currentPatches = getPatchesForMessage(messageId);
+            bodyEl.innerHTML = currentPatches.map(p => {
+                const isDone = p.isApplied;
+                const isExcluded = excludedSet.has(p.id);
+                const failedInfo = !isDone ? (failedMap[p.id] || (p.hunkIndex !== undefined ? failedMap[`${p.blockIndex}-full`] : undefined)) : undefined;
+                const statusBadge = isDone
+                    ? `<span style="color:var(--vscode-charts-green); font-size:10px; font-weight:bold;"><i class="codicon codicon-check"></i> Applied</span>`
+                    : (failedInfo
+                        ? `<span style="color:var(--vscode-charts-red); font-size:10px; font-weight:bold;" title="${escapeHtml(failedInfo.error)}"><i class="codicon codicon-error"></i> Failed</span>`
+                        : `<span style="opacity:0.65; font-size:10px;">Pending</span>`);
+                const cleanFilePath = p.path.includes(':') && !/^[a-zA-Z]:[\\/]/.test(p.path) ? p.path.split(':')[0] : p.path;
+                return `
+                <div style="display:flex; flex-direction:column; gap:4px; padding:8px 10px; border:1px solid var(--vscode-widget-border); border-radius:6px; background:var(--vscode-editor-background);">
+                    <div style="display:flex; align-items:center; gap:8px;">
+                        <input type="checkbox" class="panel-patch-check" data-patch-id="${p.id}" ${isDone || !isExcluded ? 'checked' : ''} ${isDone ? 'disabled' : ''} style="margin:0; cursor:pointer;">
+                        <span style="font-weight:600; font-size:11.5px; color:var(--vscode-textLink-foreground); flex:1; cursor:pointer;" onclick="vscode.postMessage({command:'openFile', path:'${cleanFilePath}'})">${escapeHtml(p.label)}</span>
+                        <button type="button" class="icon-btn panel-copy-path-btn" data-path="${escapeHtml(cleanFilePath)}" title="Copy file path" style="width:22px; height:22px; padding:0; opacity:0.8;"><i class="codicon codicon-copy" style="font-size:12px;"></i></button>
+                        <button type="button" class="icon-btn panel-jump-patch-btn" data-block-id="${escapeHtml(p.blockId)}" data-hunk-index="${p.hunkIndex !== undefined ? p.hunkIndex : ''}" title="Jump to patch in message" style="width:22px; height:22px; padding:0; opacity:0.8;"><i class="codicon codicon-link-external" style="font-size:12px; color:var(--vscode-textLink-foreground);"></i></button>
+                        ${statusBadge}
+                    </div>
+                    ${failedInfo ? `<div style="font-size:10.5px; color:var(--vscode-charts-red); padding-left:22px;">${escapeHtml(failedInfo.error)}</div>` : ''}
+                </div>`;
+            }).join('') || '<div style="opacity:0.6; text-align:center; padding:20px;">No patches found.</div>';
+
+            bodyEl.querySelectorAll('.panel-copy-path-btn').forEach((btn: any) => {
+                btn.onclick = (e: MouseEvent) => {
+                    e.stopPropagation();
+                    const fp = btn.dataset.path;
+                    if (fp) {
+                        vscode.postMessage({ command: 'copyToClipboard', text: fp });
+                        btn.innerHTML = '<i class="codicon codicon-check" style="font-size:12px; color:var(--vscode-charts-green);"></i>';
+                        setTimeout(() => { btn.innerHTML = '<i class="codicon codicon-copy" style="font-size:12px;"></i>'; }, 1500);
+                    }
+                };
+            });
+
+            bodyEl.querySelectorAll('.panel-jump-patch-btn').forEach((btn: any) => {
+                btn.onclick = (e: MouseEvent) => {
+                    e.stopPropagation();
+                    const blockId = btn.dataset.blockId;
+                    const hunkIdxStr = btn.dataset.hunkIndex;
+                    const blockEl = blockId ? document.getElementById(blockId) as HTMLDetailsElement | null : null;
+                    close();
+                    if (blockEl) {
+                        blockEl.open = true;
+                        if (hunkIdxStr !== undefined && hunkIdxStr !== '') {
+                            const tab = blockEl.querySelector(`.hunk-tab-${hunkIdxStr}`) as HTMLElement | null;
+                            if (tab) tab.click();
+                        }
+                        blockEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                        blockEl.classList.add('flash-highlight');
+                        setTimeout(() => blockEl.classList.remove('flash-highlight'), 1200);
+                    }
+                };
+            });
+
+            bodyEl.querySelectorAll('.panel-patch-check').forEach((cb: any) => {
+                cb.onchange = () => {
+                    const pid = cb.dataset.patchId;
+                    if (cb.checked) excludedSet.delete(pid);
+                    else excludedSet.add(pid);
+                };
+            });
+
+            const pending = currentPatches.filter(p => !p.isApplied && !excludedSet.has(p.id));
+            const failedList = currentPatches.filter(p => !p.isApplied && (failedMap[p.id] || (p.hunkIndex !== undefined && failedMap[`${p.blockIndex}-full`])));
+
+            footerEl.innerHTML = `
+                <span style="font-size:11px; opacity:0.75;">${pending.length} pending, ${failedList.length} failed</span>
+                <div style="display:flex; gap:8px;">
+                    ${failedList.length > 0 ? `<button type="button" id="panel-fix-failed-btn" class="code-action-btn apply-btn" style="background:var(--vscode-charts-purple) !important; color:white !important; height:28px; padding:0 12px;"><i class="codicon codicon-sparkle"></i> Fix All Failed (${failedList.length})</button>` : ''}
+                    <button type="button" id="panel-apply-all-patches-btn" class="code-action-btn apply-btn" style="height:28px; padding:0 14px;" ${pending.length === 0 ? 'disabled' : ''}><i class="codicon codicon-check-all"></i> Apply All (${pending.length})</button>
+                </div>`;
+
+            const applyBtn = footerEl.querySelector('#panel-apply-all-patches-btn') as HTMLButtonElement | null;
+            if (applyBtn) {
+                applyBtn.onclick = () => {
+                    const changes = gatherChangesFromBlocks(messageId, false);
+                    if (changes.length > 0) {
+                        vscode.postMessage({ command: 'applyAllChanges', changes, messageId, undo: false });
+                        close();
+                    }
+                };
+            }
+            const fixBtn = footerEl.querySelector('#panel-fix-failed-btn') as HTMLButtonElement | null;
+            if (fixBtn) {
+                fixBtn.onclick = () => {
+                    vscode.postMessage({
+                        command: 'requestFixFailedHunks',
+                        messageId,
+                        failedHunks: failedList.map(p => {
+                            const info = failedMap[p.id] || failedMap[`${p.blockIndex}-full`];
+                            return { filePath: p.path, label: p.label, blockIndex: p.blockIndex, hunkIndex: p.hunkIndex, type: p.type, content: p.content, error: info?.error || 'Patch failed.' };
+                        })
+                    });
+                    close();
+                };
+            }
+        };
+        renderPatchesBody();
+    } else if (panelType === 'scouting') {
+        const actions = getExecutableActionsForMessage(messageId);
+        const copyableTypes = new Set(['get_tree', 'show_file', 'add_context', 'unmute', 'read_full_file', 'show_symbol', 'load_structure', 'manage_symbols', 'peek', 'read_external_file', 'grep', 'sparql', 'unpack_directory', 'load_knowledge', 'mute', 'remove_context']);
+        const copyableActions = actions.filter(a => copyableTypes.has(a.type));
+
+        titleEl.innerHTML = `<i class="codicon codicon-search" style="color:var(--vscode-charts-purple);"></i> <span>Execute All Scouting Tasks (${actions.length})</span>`;
+        bodyEl.innerHTML = actions.map(act => `
+            <div style="display:flex; align-items:center; gap:8px; padding:7px 10px; border:1px solid var(--vscode-widget-border); border-radius:6px; background:var(--vscode-editor-background);">
+                <i class="codicon ${act.icon}" style="color:${act.color};"></i>
+                <span style="font-weight:600; font-size:11.5px;">${escapeHtml(act.name)}</span>
+                <span style="font-size:10.5px; opacity:0.75; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-family:var(--vscode-editor-font-family);">${escapeHtml(act.detail)}</span>
+                <span style="font-size:10px; color:${act.isExecuted ? 'var(--vscode-charts-green)' : 'var(--vscode-descriptionForeground)'};">${act.isExecuted ? 'Done' : 'Pending'}</span>
+            </div>`).join('') || '<div style="opacity:0.6; text-align:center; padding:20px;">No scouting tasks found.</div>';
+
+        footerEl.innerHTML = `
+            <span style="font-size:11px; opacity:0.75;">${actions.length} scouting task(s)</span>
+            <div style="display:flex; gap:8px;">
+                ${copyableActions.length > 0 ? `<button type="button" id="panel-copy-scouting-btn" class="code-action-btn secondary-btn" style="height:28px; padding:0 12px;"><i class="codicon codicon-copy"></i> Copy All (${copyableActions.length})</button>` : ''}
+                <button type="button" id="panel-scout-all-btn" class="code-action-btn apply-btn" style="height:28px; padding:0 14px; background:var(--vscode-charts-purple) !important; color:white !important;" ${actions.length === 0 ? 'disabled' : ''}><i class="codicon codicon-play"></i> Scout All &amp; Reprompt (${actions.length})</button>
+            </div>`;
+
+        const scoutBtn = footerEl.querySelector('#panel-scout-all-btn') as HTMLButtonElement | null;
+        if (scoutBtn) {
+            scoutBtn.onclick = () => {
+                vscode.postMessage({
+                    command: 'executeAllMessageActions',
+                    messageId,
+                    reprompt: true,
+                    actions: actions.map(a => ({ id: a.id, index: a.index, type: a.type, name: a.name, payload: a.payload, blockId: a.blockId }))
+                });
+                close();
+            };
+        }
+        const copyBtn = footerEl.querySelector('#panel-copy-scouting-btn') as HTMLButtonElement | null;
+        if (copyBtn) {
+            copyBtn.onclick = () => {
+                vscode.postMessage({
+                    command: 'copyAllMessageActions',
+                    actions: copyableActions.map(a => ({ type: a.type, name: a.name, payload: a.payload }))
+                });
+            };
+        }
+    } else if (panelType === 'exec') {
+        const wrapper = document.querySelector(`.message-wrapper[data-message-id='${messageId}']`);
+        const cards = wrapper ? Array.from(wrapper.querySelectorAll('.execute-code-card')) as HTMLElement[] : [];
+        const items = cards.map((card, idx) => {
+            const lang = card.getAttribute('data-lang') || 'bash';
+            const code = card.querySelector('pre code')?.textContent || card.getAttribute('data-code') || '';
+            return { idx, lang, code };
+        });
+
+        titleEl.innerHTML = `<i class="codicon codicon-terminal" style="color:var(--vscode-charts-green);"></i> <span>Execute All Codes (${items.length})</span>`;
+        bodyEl.innerHTML = items.map(it => `
+            <div style="display:flex; flex-direction:column; gap:4px; padding:8px 10px; border:1px solid var(--vscode-widget-border); border-radius:6px; background:var(--vscode-editor-background);">
+                <div style="display:flex; justify-content:space-between; font-size:10.5px; font-weight:700; opacity:0.85;">
+                    <span>#${it.idx + 1} · ${escapeHtml(it.lang)}</span>
+                </div>
+                <pre style="margin:0; padding:6px 8px; background:rgba(0,0,0,0.2); border-radius:4px; font-size:11px; max-height:110px; overflow:auto;">${escapeHtml(it.code)}</pre>
+            </div>`).join('') || '<div style="opacity:0.6; text-align:center; padding:20px;">No executable code blocks found.</div>';
+
+        footerEl.innerHTML = `
+            <span style="font-size:11px; opacity:0.75;">${items.length} script(s)</span>
+            <div style="display:flex; gap:8px;">
+                <button type="button" id="panel-copy-exec-btn" class="code-action-btn secondary-btn" style="height:28px; padding:0 12px;" ${items.length === 0 ? 'disabled' : ''}><i class="codicon codicon-copy"></i> Copy All</button>
+                <button type="button" id="panel-run-exec-all-btn" class="code-action-btn apply-btn" style="height:28px; padding:0 14px;" ${items.length === 0 ? 'disabled' : ''}><i class="codicon codicon-play"></i> Execute All (${items.length})</button>
+            </div>`;
+
+        const copyExecBtn = footerEl.querySelector('#panel-copy-exec-btn') as HTMLButtonElement | null;
+        if (copyExecBtn) {
+            copyExecBtn.onclick = () => {
+                const combined = items.map(it => `# --- ${it.lang} ---\n${it.code}`).join('\n\n');
+                vscode.postMessage({ command: 'copyToClipboard', text: combined });
+            };
+        }
+        const runAllBtn = footerEl.querySelector('#panel-run-exec-all-btn') as HTMLButtonElement | null;
+        if (runAllBtn) {
+            runAllBtn.onclick = () => {
+                items.forEach(it => {
+                    vscode.postMessage({ command: 'runScript', code: it.code, language: it.lang, reprompt: false });
+                });
+                close();
+            };
+        }
+    } else if (panelType === 'alerts') {
+        const alerts = ((state as any).messageAlerts?.[messageId] || []) as Array<{ level: string; title: string; detail: string; timestamp: number }>;
+        titleEl.innerHTML = `<i class="codicon codicon-shield" style="color:var(--vscode-charts-orange);"></i> <span>Round Alerts &amp; Events (${alerts.length})</span>`;
+        bodyEl.innerHTML = alerts.map(a => {
+            const color = a.level === 'error' ? 'var(--vscode-charts-red)' : (a.level === 'success' ? 'var(--vscode-charts-green)' : (a.level === 'warn' ? 'var(--vscode-charts-orange)' : 'var(--vscode-charts-blue)'));
+            const time = new Date(a.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+            return `
+            <div style="display:flex; flex-direction:column; gap:3px; padding:8px 10px; border:1px solid var(--vscode-widget-border); border-left:3px solid ${color}; border-radius:6px; background:var(--vscode-editor-background);">
+                <div style="display:flex; justify-content:space-between; font-size:11px; font-weight:700; color:${color};">
+                    <span>${escapeHtml(a.title)}</span>
+                    <span style="opacity:0.6; font-weight:normal;">${time}</span>
+                </div>
+                <div style="font-size:11px; opacity:0.85;">${escapeHtml(a.detail)}</div>
+            </div>`;
+        }).join('') || '<div style="opacity:0.6; text-align:center; padding:20px;">No alerts recorded for this round.</div>';
+        footerEl.innerHTML = `<span style="font-size:11px; opacity:0.75;">${alerts.length} event(s)</span><button type="button" class="code-action-btn secondary-btn" id="panel-alerts-close-btn" style="height:28px; padding:0 14px;">Close</button>`;
+        const cBtn = footerEl.querySelector('#panel-alerts-close-btn') as HTMLButtonElement | null;
+        if (cBtn) cBtn.onclick = close;
+    }
+
+    modal.style.display = 'flex';
+    modal.classList.add('visible');
 }
 
 export interface DetectedStep {

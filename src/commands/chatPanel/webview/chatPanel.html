@@ -440,6 +440,16 @@
                         </div>
                     </div>
 
+                    <div id="round-progress-bar-container" style="display: none; width: 100%; flex-direction: column; gap: 3px; padding-top: 4px;">
+                        <div style="display: flex; justify-content: space-between; align-items: center; font-size: 9.5px; opacity: 0.8; font-family: var(--vscode-editor-font-family);">
+                            <span id="round-progress-label">Round 1 / 12</span>
+                            <span id="round-progress-pct">0%</span>
+                        </div>
+                        <div style="width: 100%; height: 5px; border-radius: 3px; background: rgba(255,255,255,0.1); overflow: hidden;">
+                            <div id="round-progress-bar-fill" style="width: 0%; height: 100%; background: #2ecc71; transition: width 0.3s ease, background-color 0.3s ease;"></div>
+                        </div>
+                    </div>
+
                     <div id="fused-scout-loader-bar" style="display: none; flex-direction: column; gap: 4px; border-top: 1px solid var(--vscode-widget-border); padding-top: 6px;">
                         <div class="token-progress-container" style="height: 4px; border-radius: 2px; background: rgba(255,255,255,0.03);">
                             <div class="token-progress-bar calculating" id="scout-progress-fill" style="width: 0%;"></div>
@@ -555,6 +565,8 @@
                             <button class="toolbar-tool" data-wrap-type="code" title="Code Block"><i class="codicon codicon-code"></i><span>Code</span></button>
                             <select id="toolbar-tag-insert-select" class="toolbar-tool" title="Insert XML Tag" style="height: 22px; font-size: 11px; padding: 0 4px; background: var(--vscode-dropdown-background); color: var(--vscode-dropdown-foreground); border: 1px solid var(--vscode-dropdown-border); border-radius: 3px; cursor: pointer;">
                                 <option value="">🏷️ Insert Tag...</option>
+                                <option value="get_tree">🌳 &lt;get_tree /&gt;</option>
+                                <option value="show_file">📄 &lt;show_file&gt;</option>
                                 <option value="add_files">➕ &lt;add_files_to_context&gt;</option>
                                 <option value="remove_files">➖ &lt;remove_files_from_context&gt;</option>
                                 <option value="mute_files">🙈 &lt;mute_files&gt;</option>
@@ -835,6 +847,10 @@
                         <label for="cap-preferences-profile" style="font-size: 10px; font-weight: bold; opacity: 0.7; margin-bottom: 2px; display: block;">Preset Developer Profile</label>
                         <select id="cap-preferences-profile" class="menu-select" style="width: 100%; margin: 0;"></select>
                     </div>
+                    <div class="form-group" style="margin-bottom: 8px;">
+                        <label for="cap-userName" style="font-size: 10px; font-weight: bold; opacity: 0.7; margin-bottom: 2px; display: block;">Your Name (AI will address you by this name)</label>
+                        <input type="text" id="cap-userName" placeholder="Leave empty to use Settings (userInfo.name) or Project Memory" style="width: 100%; box-sizing: border-box; padding: 4px 8px; font-size: 12px; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border); border-radius: 4px;">
+                    </div>
                     <div class="form-group" style="margin: 0;">
                         <textarea id="cap-userPreferences" class="commit-textarea" style="height: 90px; width: 100%; box-sizing: border-box; font-family: var(--vscode-editor-font-family); font-size: 12px;" placeholder="e.g. Always use TypeScript strict mode. Prefer functional programming and immutability. Use Tailwind for styling. Keep explanations concise and never use placeholders in code."></textarea>
                     </div>
@@ -909,33 +925,21 @@
                     <h3>Language & Speech</h3>
                     <div class="checkbox-grid" style="margin-bottom: 12px;">
                         <div class="checkbox-container">
-                            <label class="switch"><input type="checkbox" id="cap-enableTTS"><span class="slider"></span></label>
-                            <label for="cap-enableTTS">Enable TTS (Megaphone)</label>
-                        </div>
-                        <div class="checkbox-container">
                             <label class="switch"><input type="checkbox" id="cap-enableSTT"><span class="slider"></span></label>
                             <label for="cap-enableSTT">Enable STT (Microphone)</label>
                         </div>
                     </div>
-                    <div style="display:grid; grid-template-columns: 1fr 1fr; gap:10px;">
-                        <div class="form-group">
-                            <label style="font-size: 11px; font-weight:bold;">Response Language</label>
-                            <select id="modal-language" class="menu-select" style="width:100%; margin:4px 0;">
-                                <option value="auto">Auto-detect</option>
-                                <option value="en">English</option>
-                                <option value="fr">French</option>
-                                <option value="es">Spanish</option>
-                                <option value="de">German</option>
-                                <option value="zh-cn">Chinese</option>
-                                <option value="ar">Arabic</option>
-                            </select>
-                        </div>
-                        <div class="form-group">
-                            <label style="font-size: 11px; font-weight:bold;">Speaker Voice</label>
-                            <select id="modal-voice" class="menu-select" style="width:100%; margin:4px 0;">
-                                <option value="default">System Default</option>
-                            </select>
-                        </div>
+                    <div class="form-group">
+                        <label style="font-size: 11px; font-weight:bold;">Response Language</label>
+                        <select id="modal-language" class="menu-select" style="width:100%; margin:4px 0;">
+                            <option value="auto">Auto-detect</option>
+                            <option value="en">English</option>
+                            <option value="fr">French</option>
+                            <option value="es">Spanish</option>
+                            <option value="de">German</option>
+                            <option value="zh-cn">Chinese</option>
+                            <option value="ar">Arabic</option>
+                        </select>
                     </div>
                 </div>
 
@@ -1018,6 +1022,10 @@
                         <label for="cap-projectMemoryEnabled"><strong>🧠 Project Memory:</strong> Discreetly save technical facts.</label>
                     </div>
                     <div class="checkbox-container">
+                        <label class="switch"><input type="checkbox" id="cap-sparseMode"><span class="slider"></span></label>
+                        <label for="cap-sparseMode"><strong>🪶 Sparse Mode (KV Cache):</strong> Omit preloaded tree/files; use append-only <code>&lt;get_tree /&gt;</code> and <code>&lt;show_file&gt;</code>.</label>
+                    </div>
+                    <div class="checkbox-container">
                         <label class="switch"><input type="checkbox" id="cap-tokenEconomyMode"><span class="slider"></span></label>
                         <label for="cap-tokenEconomyMode"><strong>💎 Token Economy:</strong> Purge-first & efficient patching.</label>
                     </div>
@@ -1027,6 +1035,20 @@
                     </div>
                     <div id="debug-config-section" style="display:none; margin: 8px 0 0 40px; border-left: 2px solid var(--vscode-charts-red); padding-left: 12px;">
                         <label style="font-size:11px;">Max Debug Steps: <input type="number" id="cap-maxDebugSteps" value="10" min="1" max="50" style="width:40px; float:right;"></label>
+                    </div>
+
+                    <div class="checkbox-container">
+                        <label class="switch"><input type="checkbox" id="cap-multiAgentMode"><span class="slider"></span></label>
+                        <label for="cap-multiAgentMode"><strong>🎭 Multi-Agents Mode:</strong> Spawn specialized persona sub-agents on the fly.</label>
+                    </div>
+                    <div id="multi-agent-config-section" style="display:none; margin: 8px 0 12px 40px; border-left: 2px solid var(--vscode-charts-blue); padding-left: 12px;">
+                        <div style="display:flex; flex-direction:column; gap:8px;">
+                            <label style="font-size:11px;">Sub-Agent Max Rounds: <input type="number" id="cap-multiAgentMaxRounds" value="5" min="1" max="20" style="width:45px; float:right;"></label>
+                            <div class="checkbox-container" style="margin:0; border:none; background:transparent; padding:0;">
+                                <label class="switch" style="width:24px; height:14px;"><input type="checkbox" id="cap-multiAgentBuildOnSite"><span class="slider"></span></label>
+                                <label for="cap-multiAgentBuildOnSite" style="font-size:11px; opacity:0.85;">Build Persona On-Site (synthesize custom persona when needed)</label>
+                            </div>
+                        </div>
                     </div>
 
                     <div class="checkbox-container">
@@ -2773,6 +2795,20 @@
                     <i class="codicon codicon-check-all"></i> Apply All Valid Files
                 </button>
             </div>
+        </div>
+    </div>
+
+    <!-- ⚡ MESSAGE ACTION PANEL MODAL (PATCHES / SCOUTING / CODE EXECUTION) -->
+    <div id="message-action-panel-modal" class="modal" style="z-index: 108000 !important;">
+        <div class="modal-content" style="max-width: 780px; width: 92%; max-height: 82vh; display: flex; flex-direction: column;">
+            <div class="modal-header" style="padding: 10px 16px; border-bottom: 1px solid var(--vscode-widget-border); display: flex; justify-content: space-between; align-items: center;">
+                <h2 id="msg-action-panel-title" style="margin: 0; font-size: 13.5px; display: flex; align-items: center; gap: 8px;">
+                    <i class="codicon codicon-tools"></i> <span>Action Panel</span>
+                </h2>
+                <span class="close-btn" id="msg-action-panel-close">&times;</span>
+            </div>
+            <div class="modal-body" id="msg-action-panel-body" style="flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 8px;"></div>
+            <div class="modal-footer" id="msg-action-panel-footer" style="padding: 10px 16px; border-top: 1px solid var(--vscode-widget-border); background: var(--vscode-editorWidget-background); display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;"></div>
         </div>
     </div>
 

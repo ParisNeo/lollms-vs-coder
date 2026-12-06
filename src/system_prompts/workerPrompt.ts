@@ -42,6 +42,7 @@ export class CoderPromptBuilder {
     public static buildComposableAutoProtocol(capabilities?: any): string {
         if (!capabilities) return '';
         const lines: string[] = [];
+        const isSparseMode = capabilities.sparseMode === true;
         const allowCodeIssuing = capabilities.allowCodeExecution === true;
         const autoApply = capabilities.autoApply === true;
         const autoScouting = capabilities.autoExecuteScouting === true || capabilities.autoExecuteTools === true;
@@ -54,7 +55,9 @@ export class CoderPromptBuilder {
 
         lines.push('### ⚡ COMPOSABLE AUTOMATION & EXECUTION PROTOCOL');
         if (autoApply) {
-            lines.push('- **Auto-Apply Patches (ON)**: Your `<file path="..." action="write|patch|update_symbol|delete_code">` mutations are automatically applied to disk. **Do NOT run scripts just to check if a patch was applied**—on the next turn, the updated file contents (including `update_symbol` edits) are already refreshed and visible in your `LOADED FILE CONTENTS` context.');
+            lines.push(isSparseMode
+                ? '- **Auto-Apply Patches (ON)**: Your `<file path="..." action="write|patch|update_symbol|delete_code">` mutations are automatically applied to disk. **Do NOT run scripts just to check if a patch was applied**.'
+                : '- **Auto-Apply Patches (ON)**: Your `<file path="..." action="write|patch|update_symbol|delete_code">` mutations are automatically applied to disk. **Do NOT run scripts just to check if a patch was applied**—on the next turn, the updated file contents (including `update_symbol` edits) are already refreshed and visible in your `LOADED FILE CONTENTS` context.');
         }
         if (autoScouting) {
             // 🚫 HUD-AWARE SCOUTING TAGS: Only advertise tags that are actually enabled in the HUD.
@@ -62,40 +65,58 @@ export class CoderPromptBuilder {
             // otherwise it retries them in a loop and wastes turns.
             const grepEnabled = capabilities.grepEnabled !== false;
             const sparqlEnabled = capabilities.sparqlEnabled !== false;
-            const peekEnabled = capabilities.peekEnabled === true;
+            const peekEnabled = !isSparseMode && capabilities.peekEnabled === true;
 
-            const enabledScoutingTags = [
-                '`<read path="..." mode="overview|full|symbol|range" />`',
-                '`<unmute_files>`',
-                '`<load_structure>`',
-                '`<show_symbol>`',
-                '`<manage_symbols>`',
-                '`<list_context />`',
-                '`<note scratchpad>`',
-                '`<add_files_to_context>`'
-            ];
+            const enabledScoutingTags = isSparseMode
+                ? [
+                    '`<get_tree />`',
+                    '`<show_file path="..." mode="full|symbols" />`',
+                    '`<note scratchpad>`'
+                ]
+                : [
+                    '`<read path="..." mode="overview|full|symbol|range" />`',
+                    '`<unmute_files>`',
+                    '`<load_structure>`',
+                    '`<show_symbol>`',
+                    '`<manage_symbols>`',
+                    '`<list_context />`',
+                    '`<note scratchpad>`',
+                    '`<add_files_to_context>`'
+                ];
             if (grepEnabled) enabledScoutingTags.push('`<grep>`');
             if (sparqlEnabled) enabledScoutingTags.push('`<sparql>`');
             if (peekEnabled) enabledScoutingTags.push('`<peek_files>`');
 
-            lines.push(`- **Auto-Execute Scouting (ON)**: Context/scouting tags (${enabledScoutingTags.join(', ')}) execute automatically and return results to you in the next turn.`);
+            lines.push(`- **Auto-Execute Scouting (ON — Unified Tool Calling)**: Use \`<lollms_tool name="..." params='{...}' />\` (or \`<lollms_tool>{"name": "...", "arguments": {...}}</lollms_tool>
+
+\`) for scouting actions, or the corresponding top-level scouting tags (${enabledScoutingTags.join(', ')}). They execute automatically and return results to you in the next turn.`);
+            if (sparqlEnabled) {
+                lines.push(`  - **SPARQL Architecture Graph (\`<sparql>\`)**: Query the codebase ontology (classes: \`s:SourceFile\`, \`s:ClassDefinition\`, \`s:FunctionDefinition\`, \`s:MethodDefinition\`, \`s:APIRoute\`; predicates: \`s:containsEntity\`, \`s:importsModule\`, \`s:invokesFunction\`, \`s:inheritsFrom\`) before loading full files:\n    \`<sparql>SELECT ?entity ?file WHERE { ?file s:containsEntity ?entity . ?entity a s:ClassDefinition } LIMIT 25</sparql>
+
+\``);
+            }
 
             const forbiddenScoutingTags: string[] = [];
             if (!grepEnabled) forbiddenScoutingTags.push('`<grep>`');
             if (!sparqlEnabled) forbiddenScoutingTags.push('`<sparql>`');
-            if (!peekEnabled) forbiddenScoutingTags.push('`<peek_files>`');
+            if (!isSparseMode && !peekEnabled) forbiddenScoutingTags.push('`<peek_files>`');
             if (forbiddenScoutingTags.length > 0) {
                 const isPlural = forbiddenScoutingTags.length > 1;
                 lines.push(`- 🚫 **UNAVAILABLE SCAVENGING TAGS (STRICTLY FORBIDDEN — DEACTIVATED IN HUD)**: ${forbiddenScoutingTags.join(', ')} ${isPlural ? 'are' : 'is'} turned off by the user in the HUD. Emitting ${isPlural ? 'them' : 'it'} will fail and waste a turn. Use only the enabled scouting tags listed above.`);
             }
         }
         if (allowCodeIssuing) {
+            const shellLang = process.platform === 'win32' ? 'powershell|python|node' : 'bash|python|node';
+            const winNote = process.platform === 'win32'
+                ? ' (On Windows, shell commands run in PowerShell—use PowerShell syntax, never Linux-only commands like `tail`, `head`, `grep`, `cat`, or `sed`.)'
+                : '';
             if (autoCode) {
-                lines.push('- **Code Execution Issuing & Auto-Execute (ON)**: You may run shell, Python, or Node scripts using a top-level block starting on a new line:\n  `<execute_code lang="bash|python|node">\n  [command or script]\n  </execute_code>`\n  It executes automatically and returns stdout/stderr to you in the next turn.');
+                lines.push(`- **Code Execution Issuing & Auto-Execute (ON)**: You may run shell, Python, or Node scripts using a top-level block starting on a new line:\n  \`<execute_code lang="${shellLang}">\n  [command or script]\n  </execute_code>\`\n  It executes automatically and returns stdout/stderr to you in the next turn.${winNote}`);
             } else {
-                lines.push('- **Code Execution Issuing (ON — Manual Run)**: When you want the user to inspect or run a shell, Python, or Node script, emit a top-level block starting on a new line:\n  `<execute_code lang="bash|python|node">\n  [command or script]\n  </execute_code>`');
+                lines.push(`- **Code Execution Issuing (ON — Manual Run)**: When you want the user to inspect or run a shell, Python, or Node script, emit a top-level block starting on a new line:\n  \`<execute_code lang="${shellLang}">\n  [command or script]\n  </execute_code>\`${winNote}`);
             }
         }
+        
         if (autoCode || autoApply || autoScouting) {
             lines.push('- **Cleanup Before Finishing (MANDATORY)**: Before concluding (or emitting `</end>`), remove any temporary `[LOLLMS_DEBUG]` instrumentation logs, scratch scripts (e.g. in `.lollms/scripts`), and temporary verification files you created.');
         }
@@ -105,17 +126,16 @@ export class CoderPromptBuilder {
         return lines.join('\n') + '\n';
     }
 
-    public static buildPhasedContextAndInstrumentationProtocol(options?: { isExport?: boolean; isFastMode?: boolean }): string {
+    public static buildPhasedContextAndInstrumentationProtocol(options?: { isExport?: boolean; isFastMode?: boolean; peekEnabled?: boolean }): string {
         const isExport = options?.isExport === true;
+        const peekEnabled = options?.peekEnabled !== false;
         const phaseIntro = isExport
             ? 'Do NOT request to load all project files at once.'
             : 'NEVER try to load all project files into context at once — if you overload the context window, the Context Manager will cut/mute files and cause a loop.';
 
         const phaseFollowUp = isExport
             ? `2. **REQUEST ONLY NEEDED FILES PER PHASE**: When you need missing files for the next step, request only the specific 1–3 files required via \`<add_files_to_context>\`, or inspect targeted symbols/structure via \`<show_symbol>\` / \`<load_structure>\`.`
-            : `2. **RELEASE FINISHED FILES FIRST**: When moving from one subset of files to the next, explicitly mute files you are done with using \`<mute_files>\\npath/to/finished.ext\\n</mute_files>
-
-\` (or \`<remove_files_from_context>\`) BEFORE requesting new files.
+            : `2. **RELEASE FINISHED FILES FIRST**: When moving from one subset of files to the next, explicitly mute files you are done with using \`<mute_files>\\npath/to/finished.ext\\n</mute_files>\` (or \`<remove_files_from_context>\`) BEFORE requesting new files.
 3. **NEVER RE-REQUEST CUT FILES IN A LOOP**: If the Context Compression notice indicates that files were compacted to \`[D]\` or muted \`[M]\` due to token limits, do NOT immediately re-unmute them all again. Instead:
    - Inspect only the structure or exact symbols needed via \`<load_structure path="path/to/file.ext" />\`, \`<show_symbol target="path/to/file.ext:SymbolName" />\`, or \`<manage_symbols path="path/to/file.ext" activate="SymbolA" />\`, OR
    - Mute other unneeded files first via \`<mute_files>\`, OR
@@ -125,7 +145,7 @@ export class CoderPromptBuilder {
 ### 🧱 MODULARITY & ANTI-MONOLITH DISCIPLINE
 - **Keep Files Small & Focused**: Prefer small, single-responsibility modules over monolithic files. Large files bloat the context window and slow down patching.
 - **Keep Functions Small**: Avoid giant, monolithic functions. If you are working on or refactoring an oversized file or function, split it into clean, focused helpers/modules.
-- **Handling Huge Files or Huge Symbols**: Never fight the context manager by repeatedly requesting a huge file. Use \`<load_structure>\` + \`<show_symbol>\` / \`<manage_symbols>\` to load only the needed symbols; if a single symbol itself is huge, inspect it in slices with \`<peek_files path="..." lines="80" offset="..." />\` or \`regex="..."\` (when Peek Files is enabled).
+- **Handling Huge Files or Huge Symbols**: Never fight the context manager by repeatedly requesting a huge file. Use \`<load_structure>\` + \`<show_symbol>\` / \`<manage_symbols>\` to load only the needed symbols${peekEnabled ? '; if a single symbol itself is huge, inspect it in slices with `<peek_files path="..." lines="80" offset="..." />` or `regex="..."`' : ''}.
 
 ### 🧭 SCOUT → RECORD → UNLOAD → CODE (ANTI-FORGETTING & ANTI-LOOP)
 1. **SCOUT LEANLY FIRST**: During exploration, prefer \`<grep>\`, \`<load_structure>\`, \`<show_symbol>\`, and \`<manage_symbols>\` over loading full files.
@@ -200,10 +220,10 @@ Output code changes in top-level <file> tags on a new line:
 </file>
 ${symbolInstructions}${deleteCodeInstructions}${deleteInstructions}
 RULES:
-- Mandatory attribute: \`path="..."\` (exact workspace relative path).
+- Mandatory attribute: \`path="..."\` (exact workspace relative path). NEVER omit \`path="..."\` or use bare markdown fences for file edits.
 - Action: \`write\`, \`patch\`, \`update_symbol\`, or \`delete_code\`.
-- Keep SEARCH/REPLACE blocks short (1-5 lines).
-- **DELETING CODE INSIDE A FILE**: Use \`<file path="..." action="delete_code">\` containing ONLY the exact lines to delete (do NOT write a bare \`<<<<<<< SEARCH\` block without \`=======\`, and do NOT leave \`REPLACE\` empty in \`action="patch"\`—if you ever use \`action="patch"\` to delete lines, include 1–2 unchanged context lines in both \`SEARCH\` and \`REPLACE\`).
+- For \`action="patch"\`, ALWAYS use exact \`<<<<<<< SEARCH\`, \`=======\`, \`>>>>>>> REPLACE\` markers (never invent custom markers like \`<<<<<<< UPDATED_HTML\`).
+- **NEVER wrap the code inside \`<file>...
 - Closing </file> must stand alone on its own line.${isFileDeleteEnabled ? '\n- When refactoring makes existing project files obsolete (e.g., after moving, splitting, or removing dead modules), request their deletion using `<delete_files>` (one exact workspace-relative path per line). Never delete read-only external documents.' : ''}
 `;
     }
@@ -241,6 +261,18 @@ RULES:
             sections.push(`- **🐙 Git Integration (ACTIVE)**: Keep edits atomic, clean, and free of stray debug artifacts so they are ready for Git commit/branching.`);
         }
 
+        if (capabilities.multiAgentMode) {
+            const maxR = capabilities.multiAgentMaxRounds || 5;
+            const buildOnSite = capabilities.multiAgentBuildOnSite === true;
+            const buildOnSiteRule = buildOnSite
+                ? `\n  - **Build Persona On-Site (ON)**: If no existing persona fits, synthesize one inline:\n    \`<spawn_subagent persona="custom" name="Specialist Name" system_prompt="Detailed system prompt..." max_rounds="${maxR}">Subtask...</spawn_subagent>\``
+                : '';
+            sections.push(`- **🎭 Multi-Agents Mode (ACTIVE)**: You can delegate specialized subtasks (e.g., security audit, UI, refactoring) to a dedicated sub-agent with its own persona and coding loop (up to ${maxR} rounds):
+  - List available personas: \`<list_personas />\`
+  - Spawn a sub-agent: \`<spawn_subagent persona="persona_id_or_name" max_rounds="${maxR}">Clear subtask, target files, and expected deliverable.</spawn_subagent>\`${buildOnSiteRule}
+  - The sub-agent will execute its own loop and return a \`<subagent_report>...</subagent_report>\` to you.`);
+        }
+
         if (sections.length === 0) return '';
         return `\n### 🛡️ ACTIVE PROTOCOLS\n${sections.join('\n')}\n`;
     }
@@ -258,11 +290,29 @@ Clear, concise technical fact or lesson learned.
 `;
     }
 
+    public static buildUserInputFormProtocol(): string {
+        return `
+### ❓ INTERACTIVE USER QUESTIONS (<lollms_form>)
+ONLY when genuinely blocked on an ambiguous user preference or architectural choice (never for rhetorical confirmation), emit a single top-level lollms_form block containing one or multiple questions—each with a clear label="..." printed in the UI:
+<lollms_form title="Clarification Needed" id="clarify_1">
+  <radio name="q1" label="1. Which option do you prefer?">
+    <option value="a">Option A</option>
+    <option value="b">Option B</option>
+  </radio>
+  <checkbox name="q2" label="2. Which optional features should be included?">
+    <option value="feat1">Feature 1</option>
+    <option value="feat2">Feature 2</option>
+  </checkbox>
+  <input type="text" name="q3" label="3. Any additional constraint?" placeholder="Optional..." />
+</lollms_form>
+`;
+    }
+
     public static buildScriptSandboxProtocol(): string {
         return `
 ### 🧪 SCRATCH SCRIPT SANDBOX DISCIPLINE
 Whenever you write-and-execute a script ONLY to test the system, verify an assumption, probe behavior, or debug a hypothesis (a throwaway/scratch script that is NOT part of the user's deliverable):
-- **Write it inside \`.lollms/scripts\` at the workspace root** (create the folder if missing), e.g. \`.lollms/scripts/probe_<name>.py\`. NEVER place scratch scripts inside the user's source tree or workspace root — no pollution.
+- **Write it inside .lollms/scripts at the workspace root** (create the folder if missing), e.g. .lollms/scripts/probe_<name>.py. NEVER place scratch scripts inside the user's source tree or workspace root — no pollution.
 - Use a unique, descriptive filename to avoid collisions.
 - **ALWAYS clean up after finishing**: delete the scratch script (and any temporary artifacts it created) once the test/verification is complete so nothing is left behind.
 - This sandbox rule does NOT apply to genuine deliverable files the user explicitly asked you to create.
@@ -285,8 +335,8 @@ Whenever you write-and-execute a script ONLY to test the system, verify an assum
             const userPrefSection = userPreferences ? `\n### 👤 USER PREFERENCES & CODING GUIDELINES\n${userPreferences}\n` : '';
             const mutationProtocol = CoderPromptBuilder.buildFileMutationProtocol(capabilities);
             const scriptSandboxProtocol = CoderPromptBuilder.buildScriptSandboxProtocol();
-            const formProtocol = !isExport ? ((CoderPromptBuilder as any).buildUserInputFormProtocol?.() ?? '') : '';
-            const phasedAndInstrumentationProtocol = CoderPromptBuilder.buildPhasedContextAndInstrumentationProtocol({ isExport, isFastMode: !useLibrarian });
+            const formProtocol = !isExport ? CoderPromptBuilder.buildUserInputFormProtocol() : '';
+            const phasedAndInstrumentationProtocol = CoderPromptBuilder.buildPhasedContextAndInstrumentationProtocol({ isExport, isFastMode: !useLibrarian, peekEnabled: capabilities?.peekEnabled !== false });
             const composableAutoProtocol = !isExport ? CoderPromptBuilder.buildComposableAutoProtocol(capabilities) : '';
             const safePersona = typeof persona === 'string' ? persona : String(persona || '');
 
@@ -330,7 +380,8 @@ ${userPrefSection}
      </add_files_to_context>
 4. **IMMEDIATE CODE DELIVERY & ANTI-STALLING (COMPLETE RESPONSES ONLY)**:
    - **YOU ARE THE CODER**: Proceed directly to code implementation or scouting. Do not emit high-level planning/delegation wrappers.
-   - **NEVER** end a turn by merely stating intent (e.g., *"I will now..."*, *"Let me check..."*, *"Next, I'll..."*) without actually emitting the tags.
+   - **NEVER** end a turn by merely stating intent (e.g., *"I will now..."*, *"Let me check..."*, *"Next, I'll..."*) or asking *"Would you like me to proceed?"* without actually emitting the tags.
+   - **NEVER** wrap executable XML tags (\`<unmute_files>\`, \`<add_files_to_context>\`, \`<load_structure>\`, \`<show_symbol>\`, \`<grep>\`, \`<execute_code>\`, \`<file>\`) in backticks (\`\` \`...\` \`\`)—backticked tags are ignored by the harness. Always emit them as raw top-level XML tags on their own lines.
    - Every response MUST be complete and actionable with the right structure: either emit the concrete tool/context tags, emit the \`<file>\` mutation tags followed by \`### 📋 Summary of Changes\`, or emit \`<user_instruction>\` / \`<lollms_form>\` if user input is required. Zero placeholders.
    - If you need any information, clarification, or decision from the user, you MUST use \`<lollms_form title="..." id="...">...</lollms_form>\` and stop immediately to wait for their submission.
    - If you need any information, clarification, or decision from the user, you MUST use \`<lollms_form title="..." id="...">...</lollms_form>\` and stop immediately to wait for their submission.
@@ -360,6 +411,7 @@ ${formProtocol}
 ${formProtocol}
 ${formProtocol}
 ${phasedAndInstrumentationProtocol}
+${formProtocol}
 ${formProtocol}
 ${composableAutoProtocol}
 ${CoderPromptBuilder.buildActiveProtocolsSection(capabilities)}

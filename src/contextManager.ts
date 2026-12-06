@@ -480,6 +480,10 @@ private _cachedTreeString: string | null = null;
           }
         }
 
+        if (!processedText || processedText.trim().length === 0) {
+          const totalLines = fullText.split('\n').length;
+          processedText = `(Empty slice for '${clean}': file has ${totalLines} lines; requested offset=${opts.offset ?? 0}, lines=${opts.lines ?? 'default'})`;
+        }
         results.push({ path: clean, content: processedText, sha });
       } catch (err: any) {
         results.push({ path: clean, content: "", error: err.message });
@@ -776,13 +780,19 @@ private _cachedTreeString: string | null = null;
     maxFilesInFolder: number = 30,
     mutedFiles: string[] = [],
     isExport: boolean = false,
-    discussionIncludedFiles?: { path: string; state?: any }[]
+    discussionIncludedFiles?: { path: string; state?: any }[],
+    options?: { hideContextMarkers?: boolean; maxColdFiles?: number }
   ): string {
     const lines: string[] = [];
     const { arePathsEqual } = require('./utils');
+    const hideMarkers = options?.hideContextMarkers === true;
+    const coldLimit = options?.maxColdFiles ?? 15;
 
     const getFileMetadata = (fileName: string, dirRelPath: string) => {
       const filePath = dirRelPath ? `${dirRelPath}/${fileName}` : fileName;
+      if (hideMarkers) {
+        return { fileName, filePath, tag: '', isActive: false };
+      }
       const namespacedPath = baseFolder ? `${baseFolder.name}/${filePath}` : filePath;
       const fileUri = vscode.Uri.joinPath(baseFolder.uri, filePath);
       let fileState = this.contextStateProvider?.getStateForUri(fileUri);
@@ -887,11 +897,12 @@ private _cachedTreeString: string | null = null;
       // 2. COLD / UNMARKED FILES: Compacted together to save vertical space
       if (coldFiles.length > 0) {
         const coldNames = coldFiles.map(c => c.fileName);
-        if (coldNames.length <= 15) {
+        if (coldNames.length <= coldLimit) {
           lines.push(`${childIndent}└── [${coldNames.join(', ')}]`);
         } else {
-          const preview = coldNames.slice(0, 10).join(', ');
-          lines.push(`${childIndent}└── [${preview}, ... +${coldNames.length - 10} more]`);
+          const previewCount = Math.min(10, coldLimit);
+          const preview = coldNames.slice(0, previewCount).join(', ');
+          lines.push(`${childIndent}└── [${preview}, ... +${coldNames.length - previewCount} more]`);
         }
       } else if (activeFiles.length === 0 && effDirs.length === 0) {
         lines.push(`${childIndent}└── (empty)`);
@@ -1059,6 +1070,143 @@ private _cachedTreeString: string | null = null;
           this._cachedIsolatedTrees.set(cacheKey, treeString);
       }
       return treeString;
+  }
+
+  public async getCleanProjectTree(options?: { path?: string; signal?: AbortSignal }): Promise<{ success: boolean; tree: string; error?: string }> {
+      const folders = vscode.workspace.workspaceFolders || [];
+      if (folders.length === 0) {
+          return { success: false, tree: '', error: 'No workspace folder open.' };
+      }
+
+      const rawSubPath = (options?.path || '').replace(/\\/g, '/').replace(/^\.?\//, '').replace(/\/+$/, '').trim();
+      const { isDangerousOrBlocked } = require('./commands/contextStateProvider');
+
+      const buildObjForFolder = async (folder: vscode.WorkspaceFolder, subRelPrefix?: string): Promise<any> => {
+          const treeObj: any = {};
+          const injectPath = (relPath: string) => {
+              const norm = relPath.replace(/\\/g, '/');
+              const parts = norm.split('/').filter(p => p.length > 0 && p !== '.' && p !== '..');
+              if (parts.length === 0) return;
+              if (isDangerousOrBlocked(norm)) return;
+              let current = treeObj;
+              let checkUri = folder.uri;
+              if (subRelPrefix) {
+                  for (const sp of subRelPrefix.split('/').filter(Boolean)) {
+                      checkUri = vscode.Uri.joinPath(checkUri, sp);
+                  }
+              }
+              for (let i = 0; i < parts.length; i++) {
+                  const part = parts[i];
+                  const isLast = i === parts.length - 1;
+                  checkUri = vscode.Uri.joinPath(checkUri, part);
+                  if (isDangerousOrBlocked(part)) return;
+                  const state = this.contextStateProvider?.getStateForUri(checkUri);
+                  if (this.contextStateProvider?.isStrictlyIgnored(checkUri) || state === 'fully-excluded') return;
+                  if (!current[part]) {
+                      current[part] = isLast ? null : {};
+                  } else if (!isLast && current[part] === null) {
+                      current[part] = {};
+                  }
+                  if (current[part] !== null) current = current[part];
+              }
+          };
+
+          const isMultiRoot = folders.length > 1;
+          const folderNameLower = folder.name.toLowerCase();
+
+          if (this.contextStateProvider && !subRelPrefix) {
+              const visibleFiles = await this.contextStateProvider.getAllVisibleFiles(options?.signal);
+              for (const file of visibleFiles) {
+                  if (options?.signal?.aborted) break;
+                  let rel = file;
+                  if (isMultiRoot) {
+                      const slash = file.indexOf('/');
+                      if (slash !== -1 && file.substring(0, slash).toLowerCase() === folderNameLower) {
+                          rel = file.substring(slash + 1);
+                      } else if (slash !== -1) {
+                          continue;
+                      }
+                  }
+                  injectPath(rel);
+              }
+          }
+
+          if (Object.keys(treeObj).length === 0) {
+              const startFsPath = subRelPrefix
+                  ? path.join(folder.uri.fsPath, subRelPrefix)
+                  : folder.uri.fsPath;
+              const walkDir = (dirFsPath: string, relPrefix: string = ''): void => {
+                  try {
+                      const entries = fs.readdirSync(dirFsPath, { withFileTypes: true });
+                      for (const entry of entries) {
+                          const name = entry.name;
+                          if (name.startsWith('.') && name !== '.gitignore' && name !== '.env.example') continue;
+                          if (['node_modules', 'venv', '.venv', 'env', '.env', 'dist', 'build', 'out', 'target', 'bin', 'obj', '__pycache__', '.lollms', '.git', '.idea', '.vscode'].includes(name.toLowerCase())) continue;
+                          const relChild = relPrefix ? `${relPrefix}/${name}` : name;
+                          if (entry.isFile()) {
+                              injectPath(relChild);
+                          } else if (entry.isDirectory()) {
+                              walkDir(path.join(dirFsPath, name), relChild);
+                          }
+                      }
+                  } catch {}
+              };
+              walkDir(startFsPath);
+          }
+
+          return treeObj;
+      };
+
+      if (rawSubPath && rawSubPath !== '.') {
+          const resolution = await this.resolveWorkspaceFromPath(rawSubPath);
+          if (!resolution || !resolution.folder) {
+              return { success: false, tree: '', error: `❌ Directory not found: "${options?.path}".` };
+          }
+          try {
+              const st = await vscode.workspace.fs.stat(resolution.uri);
+              if (st.type !== vscode.FileType.Directory) {
+                  return { success: false, tree: '', error: `❌ "${options?.path}" is a file, not a directory. Use <show_file path="${resolution.relativePath}" mode="full" /> to inspect it.` };
+              }
+          } catch {
+              return { success: false, tree: '', error: `❌ Directory not found: "${options?.path}".` };
+          }
+          const subObj = await buildObjForFolder(resolution.folder, resolution.relativePath);
+          const rendered = this.renderIndentedScopeHierarchy(
+              subObj,
+              resolution.folder,
+              resolution.relativePath,
+              Number.MAX_SAFE_INTEGER,
+              [],
+              true,
+              undefined,
+              { hideContextMarkers: true, maxColdFiles: Number.MAX_SAFE_INTEGER }
+          );
+          return {
+              success: true,
+              tree: `\`\`\`text\n${rendered || `${resolution.relativePath}/: (empty)`}\n\`\`\``
+          };
+      }
+
+      const isMultiRoot = folders.length > 1;
+      let out = '```text\n';
+      for (const folder of folders) {
+          const treeObj = await buildObjForFolder(folder);
+          const rendered = this.renderIndentedScopeHierarchy(
+              treeObj,
+              folder,
+              isMultiRoot ? folder.name : '',
+              25,
+              [],
+              true,
+              undefined,
+              { hideContextMarkers: true, maxColdFiles: 25 }
+          );
+          if (rendered.trim()) {
+              out += rendered + '\n';
+          }
+      }
+      out += '```';
+      return { success: true, tree: out };
   }
 
   public async generateProjectTree(
@@ -1456,7 +1604,8 @@ private _cachedTreeString: string | null = null;
     const mutedSkills = options?.mutedSkills || (options?.capabilities as any)?.mutedSkills || [];
     const mutedDiagrams = options?.mutedDiagrams || (options?.capabilities as any)?.mutedDiagrams || [];
     const enableVision = options?.capabilities?.enableImages !== false;
-    const includeTree = options?.includeTree !== false;
+    const isSparseMode = options?.capabilities?.sparseMode === true;
+    const includeTree = options?.includeTree !== false && !isSparseMode;
     const folderSettings = options?.capabilities?.folderSettings || {};
 
     if (!this.contextStateProvider || !vscode.workspace.workspaceFolders || vscode.workspace.workspaceFolders.length === 0) {
@@ -1501,11 +1650,15 @@ private _cachedTreeString: string | null = null;
       } catch (e) { console.error("RLM check failed:", e); }
     }
 
-    result.text = `# 🏢 SOVEREIGN WORKSPACE STRUCTURE\n`;
-    result.text += `You are operating in an environment with ${activeFolders.length} active project root(s).\n\n`;
+    if (isSparseMode) {
+      result.text = `# 🏢 SOVEREIGN WORKSPACE (SPARSE MODE)\n`;
+      result.text += `You are operating in an environment with ${activeFolders.length} active project root(s). Preloaded trees and file contents are disabled to preserve KV cache.\n\n`;
+    } else {
+      result.text = `# 🏢 SOVEREIGN WORKSPACE STRUCTURE\n`;
+      result.text += `You are operating in an environment with ${activeFolders.length} active project root(s).\n\n`;
 
-    const isExportContext = options?.capabilities?.isExport === true;
-    result.text += `### 🌐 HOW TO INTERACT\n`;
+      const isExportContext = options?.capabilities?.isExport === true;
+      result.text += `### 🌐 HOW TO INTERACT\n`;
     if (activeFolders.length > 1) {
         result.text += `1. **Addressing**: Address files using the namespaced path: \`ProjectName/path/to/file.ext\` matching the project header.\n`;
     } else {
@@ -1548,6 +1701,7 @@ private _cachedTreeString: string | null = null;
         result.text += `- **\`[D]\` (Structure / Definitions Only)**: Only signatures/structure are loaded for reference.\n`;
     }
     result.text += `- **(No Marker)**: File content is HIDDEN. Use <add_files_to_context> with the exact tree path to request it.\n\n`;
+    }
 
     if (options?.capabilities?.includeGitInfo) {
       let gitInfoText = "### 🐙 GIT ENVIRONMENT\n";
@@ -1649,6 +1803,7 @@ private _cachedTreeString: string | null = null;
       return { tree: true, content: true };
     };
 
+    if (!isSparseMode) {
     for (const folder of activeFolders) {
       if (signal?.aborted) throw new Error("Operation cancelled");
 
@@ -1801,9 +1956,7 @@ private _cachedTreeString: string | null = null;
           const cached = this._fileContentCache.get(cacheKey);
 
                     if (this.binaryExtensions.has(ext)) {
-            projectContentBuffer += `<file path="${headerPath}">\n(Binary file content excluded)\n</file>
-
-\n\n`;
+            projectContentBuffer += `<file path="${headerPath}">\n(Binary file content excluded)\n</file>\n\n`;
             filesInThisFolderCount++;
             continue;
           }
@@ -1848,51 +2001,50 @@ private _cachedTreeString: string | null = null;
                   let fileBuffer: Buffer;
                   const fileBytes = await vscode.workspace.fs.readFile(fileUri);
                   fileBuffer = Buffer.from(fileBytes);
-            if (this.imageExtensions.has(ext)) {
-              if (!enableVision) {
-                projectContentBuffer += `### 🖼️ \`${headerPath}\` [IMAGE MUTED]\n> Vision is disabled in settings.\n\n`;
-                filesInThisFolderCount++;
-                continue;
+                  if (this.imageExtensions.has(ext)) {
+                    if (!enableVision) {
+                      projectContentBuffer += `### 🖼️ \`${headerPath}\` [IMAGE MUTED]\n> Vision is disabled in settings.\n\n`;
+                      filesInThisFolderCount++;
+                      continue;
+                    }
+                    const base64Data = fileBuffer.toString('base64');
+                    let mime = ext.substring(1).replace('jpg', 'jpeg');
+                    if (ext === '.svg') mime = 'svg+xml';
+
+                    const dataUri = `data:image/${mime};base64,${base64Data}`;
+                    const imgIndex = result.images.length;
+                    result.images.push({ filePath: headerPath, data: dataUri });
+
+                    projectContentBuffer += `### 🖼️ \`${headerPath}\` [C]\n`;
+                    projectContentBuffer += `> [MULTIMODAL STATUS]: IMAGE LOADED IN VISION BUFFER.\n`;
+                    projectContentBuffer += `> [VISUAL CONTEXT INDEX]: ${imgIndex}\n`;
+                    projectContentBuffer += `> You can see this image directly in your vision stream. Do NOT use 'analyze_image' for this file.\n\n`;
+                    filesInThisFolderCount++;
+                    continue;
+                  }
+
+                  if (this.isBinary(fileBuffer)) {
+                    projectContentBuffer += `\`\`\`${languageId}:${headerPath}\n(Binary content detected and excluded)\n\`\`\`\n\n`;
+                    filesInThisFolderCount++;
+                    continue;
+                  }
+
+                  if (this.docExtensions.has(ext)) {
+                    fileContent = await this.processFile(relativePath, fileBuffer.toString('base64'), result.images);
+                  } else if (ext === '.ipynb') {
+                    const notebookJson = JSON.parse(fileBuffer.toString('utf8'));
+                    if (notebookJson.cells && Array.isArray(notebookJson.cells)) {
+                        notebookJson.cells.forEach((cell: any, index: number) => {
+                            const source = Array.isArray(cell.source) ? cell.source.join('') : (cell.source || '');
+                            if (cell.cell_type === 'code') fileContent += `--- Cell ${index + 1} (code) ---\n\`\`\`python\n${source}\n\`\`\`\n\n`;
+                            if (cell.cell_type === 'markdown') fileContent += `--- Cell ${index + 1} (markdown) ---\n${source}\n\n`;
+                        });
+                    }
+                  } else {
+                    fileContent = fileBuffer.toString('utf8');
+                  }
               }
-              const base64Data = fileBuffer.toString('base64');
-              let mime = ext.substring(1).replace('jpg', 'jpeg');
-              if (ext === '.svg') mime = 'svg+xml';
-
-              const dataUri = `data:image/${mime};base64,${base64Data}`;
-              const imgIndex = result.images.length;
-              result.images.push({ filePath: headerPath, data: dataUri });
-
-              projectContentBuffer += `### 🖼️ \`${headerPath}\` [C]\n`;
-              projectContentBuffer += `> [MULTIMODAL STATUS]: IMAGE LOADED IN VISION BUFFER.\n`;
-              projectContentBuffer += `> [VISUAL CONTEXT INDEX]: ${imgIndex}\n`;
-              projectContentBuffer += `> You can see this image directly in your vision stream. Do NOT use 'analyze_image' for this file.\n\n`;
-              filesInThisFolderCount++;
-              continue;
-            }
-
-            if (this.isBinary(fileBuffer)) {
-              projectContentBuffer += `\`\`\`${languageId}:${headerPath}\n(Binary content detected and excluded)\n\`\`\`\n\n`;
-              filesInThisFolderCount++;
-              continue;
-            }
-
-            if (this.docExtensions.has(ext)) {
-              fileContent = await this.processFile(relativePath, fileBuffer.toString('base64'), result.images);
-            } else if (ext === '.ipynb') {
-              const notebookJson = JSON.parse(fileBuffer.toString('utf8'));
-              if (notebookJson.cells && Array.isArray(notebookJson.cells)) {
-                  notebookJson.cells.forEach((cell: any, index: number) => {
-                      const source = Array.isArray(cell.source) ? cell.source.join('') : (cell.source || '');
-                      if (cell.cell_type === 'code') fileContent += `--- Cell ${index + 1} (code) ---\n\`\`\`python\n${source}\n\`\`\`\n\n`;
-                      if (cell.cell_type === 'markdown') fileContent += `--- Cell ${index + 1} (markdown) ---\n${source}\n\n`;
-                  });
-              }
-            } else {
-              fileContent = fileBuffer.toString('utf8');
-            }
           }
-        }
-
           if (fileContent.length < 300000) { // Cache loaded files under 300KB to prevent heap bloat
             if (this._fileContentCache.size >= 30) { // Limit to 30 most recent files (max ~9MB RAM)
               const oldestKey = this._fileContentCache.keys().next().value;
@@ -1910,6 +2062,18 @@ private _cachedTreeString: string | null = null;
           const formattedContent = fileContent.endsWith('\n') ? fileContent : fileContent + '\n';
           const lineCount = fileContent.split('\n').length;
           const isExternalDoc = headerPath.includes('.lollms/external_files') || !this.isProjectFile(headerPath);
+          const ignoreLimit = options?.capabilities?.ignoreContextSize === true;
+
+          // Auto-partition large project code files (>500 lines) into structure mode to prevent monolith bloat
+          if (!isExternalDoc && !ignoreLimit && isIncludedFull && lineCount > 500) {
+            const definitions = await this.extractDefinitions(fileUri);
+            if (definitions && definitions !== '(No definitions found)' && definitions !== '(No significant definitions found)') {
+              projectContentBuffer += `<!-- NOTE: Auto-partitioned ${headerPath} (${lineCount} lines > 500 line threshold) to prevent monolith bloat. Use <show_symbol>, <manage_symbols>, or <peek_files> to inspect specific implementations. -->\n<file path="${headerPath}" mode="structure">\n${definitions}\n</file>\n\n`;
+              filesInThisFolderCount++;
+              continue;
+            }
+          }
+
           const docTypeAttr = isExternalDoc ? ' read_only="true" mode="read-only-external-doc"' : '';
           const noticeComment = isExternalDoc ? ' [READ-ONLY EXTERNAL RESEARCH DOCUMENT - DO NOT MODIFY]' : '';
           projectContentBuffer += `<!-- START FILE: ${headerPath} (${lineCount} lines)${noticeComment} -->\n<file path="${headerPath}"${docTypeAttr}>\n${formattedContent}</file>\n<!-- END FILE: ${headerPath} -->\n\n`;
@@ -2020,6 +2184,7 @@ private _cachedTreeString: string | null = null;
         result.text += `\n## 📚 LINKED EXTERNAL FILES — LOADED FILE CONTENTS (READ-ONLY)\n\n${externalContentBuffer}`;
         result.selectedFilesContent += externalContentBuffer;
       }
+    }
     }
   }
 
@@ -2171,7 +2336,25 @@ private _cachedTreeString: string | null = null;
         return htmlRes.definitions;
       }
       const symbols = await vscode.commands.executeCommand<vscode.DocumentSymbol[]>('vscode.executeDocumentSymbolProvider', uri);
-      if (!symbols || symbols.length === 0) return "(No definitions found)";
+      if (!symbols || symbols.length === 0) {
+        // Fallback regex extraction for large files or when language server is not ready
+        try {
+          const bytes = await vscode.workspace.fs.readFile(uri);
+          const text = Buffer.from(bytes).toString('utf8');
+          const lines = text.split(/\r?\n/);
+          const fallbackDefs: string[] = [];
+          const defRe = /^\s*(?:(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:class|interface|enum|function|def)\s+[A-Za-z_$][\w$]*)/;
+          for (let i = 0; i < lines.length; i++) {
+            if (defRe.test(lines[i])) {
+              fallbackDefs.push(`L${i + 1}: ${lines[i].trim()}`);
+            }
+          }
+          if (fallbackDefs.length > 0) {
+            return fallbackDefs.join('\n');
+          }
+        } catch {}
+        return "(No definitions found)";
+      }
 
       const formatSymbol = (symbol: vscode.DocumentSymbol, indent: string = ''): string => {
         const kindMap: { [key: number]: string } = {
@@ -2751,12 +2934,8 @@ ${text.substring(0, 10000)}`;
       } catch (err: any) {
         if (signal?.aborted) return results;
 
-        // Git grep exit code 1 means: NO MATCHES FOUND. Return clean empty result without falling into slow fallback!
-        if (err && (err.code === 1 || err.code === '1' || err.exitCode === 1)) {
-          continue;
-        }
-
-        // Real failure (e.g. non-git repo or git missing): execute safe bounded file search
+        // Git grep exit code 1 means no matches in git-tracked files; fall back to disk search
+        // so untracked files or newly created files are never missed.
         await this.searchFolderFallback(folder, cleanQuery, options, results, maxResults, signal);
       }
     }
@@ -2820,7 +2999,7 @@ ${text.substring(0, 10000)}`;
       candidateUris = await vscode.workspace.findFiles(
         new vscode.RelativePattern(folder, includePattern),
         excludePattern,
-        500
+        5000
       );
     } catch {
       return;

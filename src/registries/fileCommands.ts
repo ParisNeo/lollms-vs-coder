@@ -1798,7 +1798,13 @@ ${originalContent}
         }
     }));
 
-    context.subscriptions.push(vscode.commands.registerCommand('lollms-vs-coder.deleteCodeBlock', async (filePath: string, content: string, options?: { silent?: boolean; autoSave?: boolean; messageId?: string; blockIndex?: number; hunkIndex?: number; blockId?: string }) => {
+    context.subscriptions.push(vscode.commands.registerCommand('lollms-vs-coder.deleteCodeBlock', async (filePath: string, content: string, options?: { silent?: boolean; autoSave?: boolean; undo?: boolean; messageId?: string; blockIndex?: number; hunkIndex?: number; blockId?: string }) => {
+        if (options?.undo) {
+            const err = 'Undo is not supported automatically for code block deletion. Use editor undo (Ctrl+Z) or Git to restore.';
+            if (!options?.silent) vscode.window.showWarningMessage(err);
+            return { success: false, error: err };
+        }
+
         const cleanPath = (filePath || '').replace(/\s*\(\d+\s*hunks?\)/i, '').trim();
         if (!isValidFilePath(cleanPath)) {
             const err = `Invalid file path: "${cleanPath}".`;
@@ -1816,7 +1822,15 @@ ${originalContent}
         const fileUri = resolution.uri;
         let blocksToDelete: string[] = [];
 
-        const raw = (content || '').trim();
+        let raw = (content || '').replace(/^\r?\n+|\r?\n+$/g, '');
+        if (/^```(?:\w+)?\r?\n([\s\S]*?)\r?\n```$/s.test(raw.trim())) {
+            raw = raw.trim().replace(/^```(?:\w+)?\r?\n([\s\S]*?)\r?\n```$/s, '$1').replace(/^\r?\n+|\r?\n+$/g, '');
+        }
+        const deleteTagMatch = raw.trim().match(/^<delete_code\b[^>]*>([\s\S]*?)<\/delete_code>$/i);
+        if (deleteTagMatch) {
+            raw = deleteTagMatch[1].replace(/^\r?\n+|\r?\n+$/g, '');
+        }
+
         if (raw.includes('<<<<<<< SEARCH')) {
             const hunks = parseAiderHunks(normalizeAiderContent(raw));
             if (hunks.length > 0) {
@@ -1843,6 +1857,9 @@ ${originalContent}
 
         try {
             const document = await vscode.workspace.openTextDocument(fileUri);
+            if (options?.autoSave && document.isDirty) {
+                await document.save();
+            }
             const originalContent = document.getText();
             const eol = originalContent.includes('\r\n') ? '\r\n' : '\n';
             let updatedNorm = originalContent.replace(/\r\n/g, '\n');
@@ -1912,6 +1929,7 @@ ${originalContent}
                     await vscode.workspace.fs.writeFile(fileUri, Buffer.from(newFullContent, 'utf8'));
                 }
                 services.contextManager.refreshFileInCache(fileUri);
+                services.contextManager.getContextStateProvider()?.addFilesToContext([cleanPath]).catch(() => {});
                 return { success: true, alreadyApplied: true };
             } else {
                 const discussionId = ChatPanel.currentPanel?.getCurrentDiscussion()?.id;
@@ -2211,6 +2229,13 @@ ${originalContent}
                         if (allApplied) results[key] = 'applied';
                         else if (allReady) results[key] = 'ready';
                         else results[key] = 'incompatible';
+                    }
+                } else if (change.type === 'delete_code') {
+                    const cleanTarget = rawContent.replace(/```\w*\n?/, '').replace(/\n?```$/, '').replace(/\s+/g, ' ').trim();
+                    if (!cleanTarget || !normalizedDoc.includes(cleanTarget)) {
+                        results[key] = 'applied';
+                    } else {
+                        results[key] = 'ready';
                     }
                 } else {
                     // Full file or snippet check

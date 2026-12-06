@@ -271,7 +271,7 @@ export interface DiscussionCapabilities {
     };
     responseProfileId: string;
     language: string;
-    voice: string;
+    voice?: string;
     explainCode: boolean;
     addPedagogicalInstruction: boolean;
     forceFullCodePath: boolean;
@@ -281,7 +281,7 @@ export interface DiscussionCapabilities {
     fileReset: boolean;
     imageGen: boolean;
     enableImages: boolean;
-    enableTTS: boolean;
+    enableTTS?: boolean;
     enableSTT: boolean;
     useImageModeForDocs: boolean;
     webSearch: boolean;
@@ -310,6 +310,10 @@ export interface DiscussionCapabilities {
     herdCriticEnabled?: boolean;         // Optional critique step
     // ---------------------------
 
+    multiAgentMode?: boolean;
+    multiAgentMaxRounds?: number;
+    multiAgentBuildOnSite?: boolean;
+
     includeGitInfo?: boolean;
     agentMode: boolean;
     agentSecurityLevel?: 'strict' | 'guarded' | 'relaxed';
@@ -327,6 +331,7 @@ export interface DiscussionCapabilities {
     selectedFolders?: string[];
     contextAggression: 'respect' | 'none' | 'minimal' | 'signatures';
     tokenEconomyMode: boolean;
+    sparseMode?: boolean;
     projectMemoryEnabled: boolean;
     enableTemperature?: boolean; // Added to enable/disable temperature control override
     temperature?: number; // Optional temperature value
@@ -520,7 +525,7 @@ export function isValidFilePath(filePath: string, options?: { allowExtensionless
 function isPureToolCallWrapperTagLine(trimmed: string): boolean {
     if (!trimmed || trimmed.length < 3) return false;
     if (trimmed[0] !== '<' || trimmed[trimmed.length - 1] !== '>') return false;
-    return /^<\/?(?:parameter|invoke|tool_call|tool_use|function_call|function_calls|tool|antml:parameter|antml:invoke|antml:function_calls|antml:tool_call|antml:tool_use)(?:\s[^<>]*)?\/?>$/i.test(trimmed);
+    return /^<\/?(?:(?:\uFF5C|\|)DSML(?:\uFF5C|\|)\s*)?(?:parameter|invoke|tool_call|tool_use|function_call|function_calls|tool|antml:parameter|antml:invoke|antml:function_calls|antml:tool_call|antml:tool_use)(?:\s[^<>]*)?\/?>$/i.test(trimmed);
 }
 
 /**
@@ -539,7 +544,7 @@ export function stripToolCallWrapperArtifacts(text: string): string {
         if (trimmed && isPureToolCallWrapperTagLine(trimmed)) {
             continue;
         }
-        const inlineParam = line.match(/^([ \t]*)<parameter\b[^>]*>([\s\S]*?)<\/parameter>[ \t]*$/i);
+        const inlineParam = line.match(/^([ \t]*)<(?:(?:\uFF5C|\|)DSML(?:\uFF5C|\|)\s*)?parameter\b[^>]*>([\s\S]*?)<\/(?:(?:\uFF5C|\|)DSML(?:\uFF5C|\|)\s*)?parameter>[ \t]*$/i);
         if (inlineParam) {
             out.push(inlineParam[1] + inlineParam[2]);
             continue;
@@ -1198,24 +1203,48 @@ export async function applyDiff(diffContent: string, targetFilePath?: string) {
 /**
  * Generates a standardized Environment Awareness block for all agent prompts.
  */
-export async function getEnvironmentAwarenessBlock(isExport: boolean = false): Promise<string> {
-    const config = vscode.workspace.getConfiguration('lollmsVsCoder');
-    const userName = config.get<string>('userInfo.name') || os.userInfo().username || 'Developer';
-    const shells = await getAvailableShells();
+let _cachedDetectedRuntimes: string | null = null;
+function getDetectedRuntimes(): string {
+    if (_cachedDetectedRuntimes !== null) return _cachedDetectedRuntimes;
+    const found: string[] = [];
+    const probe = (cmd: string, label: string) => {
+        try {
+            const out = execSync(cmd, { timeout: 1000, stdio: ['ignore', 'pipe', 'ignore'] }).toString('utf8').trim().split(/\r?\n/)[0];
+            if (out) found.push(`${label} (${out})`);
+        } catch {}
+    };
+    probe(process.platform === 'win32' ? 'python --version' : 'python3 --version', 'Python');
+    probe('node --version', 'Node.js');
+    _cachedDetectedRuntimes = found.length > 0 ? found.join(', ') : 'None detected';
+    return _cachedDetectedRuntimes;
+}
 
+export async function getEnvironmentAwarenessBlock(isExport: boolean = false, userNameOverride?: string, options?: { omitCurrentTime?: boolean }): Promise<string> {
+    const config = vscode.workspace.getConfiguration('lollmsVsCoder');
+    const configuredUserName = (userNameOverride && userNameOverride.trim()) || (config.get<string>('userInfo.name') || '').trim();
+    const userLine = configuredUserName
+        ? `\n    - **User**: ${configuredUserName} (Address the user by name naturally when appropriate.)`
+        : '';
+    const shells = await getAvailableShells();
+    const isWin = os.platform() === 'win32';
     const toolRule = isExport
         ? `- **Sovereign Rule**: This is a MULTILINGUAL environment. Verify the availability of tools or provide cross-platform solutions.`
         : `- **Sovereign Rule**: This is a MULTILINGUAL environment. DO NOT assume Python, Node.js, or any compiler is installed. You MUST use 'get_environment_details' or 'execute_command' to verify the availability of tools before proposing scripts.`;
+    const shellSyntaxRule = isWin
+        ? `\n    - **Windows Shell Rule (CRITICAL)**: Commands execute in **PowerShell**. **NEVER** use Linux/bash-only commands (e.g. \`tail\`, \`head\`, \`grep\`, \`cat\`, \`sed\`, \`awk\`, \`wc\`, \`rm -rf\`). Use PowerShell cmdlets (e.g. \`Get-Content -Tail 20\`, \`Select-String\`) or \`<execute_code lang="python">\` instead.`
+        : '';
+    const timeLine = options?.omitCurrentTime
+        ? ''
+        : `\n    - **Current Time**: ${new Date().toLocaleTimeString()}`;
 
     return `
-    ### 💻 ENVIRONMENT AWARENESS
-    - **User**: ${userName}
+    ### 💻 ENVIRONMENT AWARENESS${userLine}
     - **Operating System**: ${os.platform()} (${os.type()} ${os.release()})
-    - **Primary Shell**: ${os.platform() === 'win32' ? 'cmd / powershell' : 'bash / zsh'}
+    - **Primary Shell**: ${isWin ? 'powershell / cmd' : 'bash / zsh'}${shellSyntaxRule}
     - **Available Shells**: ${shells.join(', ')}
+    - **Detected Runtimes**: ${getDetectedRuntimes()}
     ${toolRule}
-    - **Current Date**: ${new Date().toLocaleDateString()}
-    - **Current Time**: ${new Date().toLocaleTimeString()}
+    - **Current Date**: ${new Date().toLocaleDateString()}${timeLine}
     - **Timezone**: ${Intl.DateTimeFormat().resolvedOptions().timeZone}
     - **Workspace Root**: The execution context is the WORKSPACE ROOT. Use relative paths.
     `.trim();
@@ -1258,8 +1287,9 @@ export async function getProcessedSystemPrompt(
         return PromptTemplates.buildExportSystemPrompt(finalPersona, capabilities);
     }
 
+    const isSparseMode = !isExport && capabilities?.sparseMode === true;
     const shells = await getAvailableShells();
-    const envAwareness = await getEnvironmentAwarenessBlock(isExport);
+    const envAwareness = await getEnvironmentAwarenessBlock(isExport, (capabilities as any)?.userName, { omitCurrentTime: isSparseMode });
 
     const fileMutationProtocol = `
 ### 📁 FILE MUTATION PROTOCOL (XML SPECIFICATION)
@@ -1360,7 +1390,14 @@ You are operating under strict **Agentic Engineering** constraints to prevent Th
 
     let operationalMandate = "";
 
-    if (!useLibrarian && !isExport && !isAutonomous && !isBuilder && promptType !== 'surgical_agent' && !isDynamic) {
+    if (isSparseMode && !isAutonomous && !isBuilder && promptType !== 'surgical_agent') {
+        operationalMandate = `
+    ### 🪶 SPARSE MODE (APPEND-ONLY KV CACHE)
+    - Use \`<get_tree />\` (or \`<get_tree path="subdir" />\`) and \`<show_file path="..." mode="full|symbols" ... />\` to explore and accumulate context in append-only conversation turns.
+    - Deliver code changes directly in \`<file path="..." action="write|patch|update_symbol|delete_code">\` tags after inspecting the target file via \`<show_file>\`.
+    - **If a Fix Fails in One Go**: Automatically instrument the code with \`[LOLLMS_DEBUG]\` logs to test your hypothesis and emit a \`<user_instruction title="..." type="instrumentation" hypothesis="...">\` block telling the user how to run and what output to report back.
+    `;
+    } else if (!useLibrarian && !isExport && !isAutonomous && !isBuilder && promptType !== 'surgical_agent' && !isDynamic) {
         operationalMandate = `
     ### 🛡️ DIRECT IMPLEMENTATION & PHASED CONTEXT
     - Deliver the implementation directly in <file> tags.
@@ -2132,6 +2169,10 @@ export function parseFileTagAttributes(attrStr: string, rawContent?: string): Fi
         symbol = parts.slice(1).join(':').trim();
     }
 
+    if (actionRaw && !['write', 'create', 'overwrite', 'new', 'add', 'patch', 'update_symbol', 'delete_code', 'remove_code', 'remove', 'delete'].includes(actionRaw)) {
+        return null;
+    }
+
     let action: 'write' | 'patch' | 'update_symbol' | 'delete_code' = 'write';
     if (actionRaw === 'delete_code' || actionRaw === 'remove_code' || actionRaw === 'remove' || (actionRaw === 'delete' && rawContent && rawContent.trim().length > 0)) {
         action = 'delete_code';
@@ -2771,7 +2812,7 @@ export function detectUserInteractionDemand(
         return { demanded: true, reason: 'form' };
     }
 
-    const userInstrRegex = /(?:^[ \t]*|(?<=>)[ \t]*)<user_instruction\b[^>]*>/gim;
+    const userInstrRegex = /<user_instruction\b[^>]*>/gim;
     let uiMatch: RegExpExecArray | null;
     while ((uiMatch = userInstrRegex.exec(text)) !== null) {
         if (!isProtected || !isProtected(uiMatch.index)) {

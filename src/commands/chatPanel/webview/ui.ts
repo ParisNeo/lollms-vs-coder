@@ -53,7 +53,7 @@ function classifyHudActivity(statusText?: string): HudActivityMode {
         'command', 'script', 'index', 'read', 'applying', 'apply ', 'scan',
         'analy', 'extract', 'research', 'librarian', 'fetch', 'sparql',
         'structure', 'symbol', 'context', 'skill', 'batch', 'repair', 'test',
-        'debug', 'verif'
+        'debug', 'verif', 'building', 'graph'
     ];
     return internalKeywords.some(k => lower.includes(k)) ? 'internal' : 'generating';
 }
@@ -2345,9 +2345,6 @@ export class BadgesBinder {
                 if (dom.discussionToolsModal) {
                     dom.discussionToolsModal.classList.add('visible');
                     renderProfilesInModal();
-                    if (typeof (window as any).refreshVoiceList === 'function') {
-                        (window as any).refreshVoiceList();
-                    }
                 }
                 menu.classList.remove('visible');
             };
@@ -2374,6 +2371,7 @@ export class BadgesBinder {
         const toolsList = [
             { label: '📚 Librarian Mode', icon: 'codicon-library', key: 'librarianMode', assistantOnly: true },
             { label: '⚡ Auto Mode', icon: 'codicon-zap', key: 'autoExecuteTools', assistantOnly: true },
+            { label: '🪶 Sparse Mode (KV Cache)', icon: 'codicon-layers', key: 'sparseMode', assistantOnly: false },
             { label: '📊 SPARQL Engine', icon: 'codicon-graph', key: 'sparqlEnabled', assistantOnly: false },
             { label: '🔍 GREP Indexer', icon: 'codicon-search', key: 'grepEnabled', assistantOnly: false },
             { label: '👁️ Peek Files', icon: 'codicon-eye', key: 'peekEnabled', assistantOnly: false },
@@ -2388,12 +2386,14 @@ export class BadgesBinder {
             { label: '🧪 Test Protocol', icon: 'codicon-beaker', key: 'testMode', assistantOnly: false },
             { label: '📖 Docs Protocol', icon: 'codicon-book', key: 'documentationMode', assistantOnly: false },
             { label: '🐙 Git Integration', icon: 'codicon-git-branch', key: 'gitAutoWorkflow', assistantOnly: false },
+            { label: '🎭 Multi-Agents', icon: 'codicon-organization', key: 'multiAgentMode', assistantOnly: false },
             { label: '🐂 Multi-Agent (Herd)', icon: 'codicon-organization', key: 'herdMode', assistantOnly: true }
         ].filter(o => !isAgent || !o.assistantOnly);
 
         const renderOptRow = (opt: { label: string; icon: string; key: string }) => {
             const checked = opt.key === 'librarianMode' ? caps.fastMode === false :
                             opt.key === 'autoExecuteTools' ? caps.autoExecuteTools === true :
+                            opt.key === 'sparseMode' ? caps.sparseMode === true :
                             opt.key === 'sparqlEnabled' ? caps.sparqlEnabled !== false :
                             opt.key === 'grepEnabled' ? caps.grepEnabled !== false :
                             opt.key === 'peekEnabled' ? caps.peekEnabled === true :
@@ -2413,12 +2413,28 @@ export class BadgesBinder {
             </div>`;
         };
 
+        const multiAgentSubHtml = caps.multiAgentMode === true ? `
+            <div style="margin: 2px 6px 4px 20px; padding: 6px 8px; border-left: 2px solid var(--vscode-charts-blue); background: rgba(0,0,0,0.12); border-radius: 4px; display: flex; flex-direction: column; gap: 6px; font-size: 11px;">
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+                    <label for="hud-multi-agent-rounds" style="margin: 0; opacity: 0.85;">Sub-Agent Max Rounds</label>
+                    <input type="number" id="hud-multi-agent-rounds" min="1" max="20" value="${caps.multiAgentMaxRounds || 5}" style="width: 48px; height: 20px; text-align: center; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border); border-radius: 4px; font-size: 11px;">
+                </div>
+                <div class="hud-opt-row" style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 0; cursor: pointer;">
+                    <span style="opacity: 0.85;">Build Persona On-Site</span>
+                    <label class="switch" style="width: 26px; height: 14px; margin: 0; flex-shrink: 0; cursor: pointer;">
+                        <input type="checkbox" id="hud-multi-agent-build" ${caps.multiAgentBuildOnSite === true ? 'checked' : ''} style="margin: 0; cursor: pointer;">
+                        <span class="slider" style="border-radius: 14px;"></span>
+                    </label>
+                </div>
+            </div>
+        ` : '';
+
         menu.innerHTML = `
             <div style="font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.5px; opacity: 0.6; padding: 2px 6px;">🛠️ Tools</div>
             ${toolsList.map(renderOptRow).join('')}
             <div style="height: 1px; background: var(--vscode-menu-separatorBackground); margin: 4px 0;"></div>
             <div style="font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.5px; opacity: 0.6; padding: 2px 6px;">🛡️ Protocols</div>
-            ${protocolsList.map(renderOptRow).join('')}
+            ${protocolsList.map(opt => renderOptRow(opt) + (opt.key === 'multiAgentMode' ? multiAgentSubHtml : '')).join('')}
         `;
 
         // Clicking the whole row toggles the checkbox
@@ -2503,11 +2519,39 @@ export class BadgesBinder {
                     command: 'updateDiscussionCapabilitiesPartial',
                     partial: partialUpdate
                 });
-                if (key === 'allowCodeExecution' || key === 'verifierMode') {
+                if (key === 'sparseMode' || key === 'allowCodeExecution' || key === 'verifierMode' || key === 'multiAgentMode') {
                     updateBadges();
                 }
             };
         });
+
+        const maRoundsInp = menu.querySelector('#hud-multi-agent-rounds') as HTMLInputElement | null;
+        if (maRoundsInp) {
+            maRoundsInp.onclick = (e) => e.stopPropagation();
+            maRoundsInp.onchange = (e) => {
+                e.stopPropagation();
+                const val = Math.max(1, Math.min(20, parseInt(maRoundsInp.value, 10) || 5));
+                maRoundsInp.value = String(val);
+                if (state.capabilities) state.capabilities.multiAgentMaxRounds = val;
+                vscode.postMessage({
+                    command: 'updateDiscussionCapabilitiesPartial',
+                    partial: { multiAgentMaxRounds: val }
+                });
+            };
+        }
+
+        const maBuildCb = menu.querySelector('#hud-multi-agent-build') as HTMLInputElement | null;
+        if (maBuildCb) {
+            maBuildCb.onchange = (e) => {
+                e.stopPropagation();
+                const checked = maBuildCb.checked;
+                if (state.capabilities) state.capabilities.multiAgentBuildOnSite = checked;
+                vscode.postMessage({
+                    command: 'updateDiscussionCapabilitiesPartial',
+                    partial: { multiAgentBuildOnSite: checked }
+                });
+            };
+        }
 
         menu.onclick = (e) => {
             e.stopPropagation();
@@ -2930,6 +2974,8 @@ export function updateBadges() {
         const allowCodeExecution = caps.allowCodeExecution === true;
         const callLibrarian = caps.useLibrarian === true;
         const autoApply = caps.autoApply === true;
+        const autoApplyDoctrine = caps.autoApplyDoctrine === true || (caps.autoApplyDoctrine !== false && autoApply);
+        const autoApplyMemories = caps.autoApplyMemories !== false;
         const autoScouting = caps.autoExecuteScouting === true;
         const autoCode = allowCodeExecution && caps.autoExecuteCode === true;
         if (!allowCodeExecution && caps.autoExecuteCode === true) {
@@ -3001,6 +3047,20 @@ export function updateBadges() {
                     <span>⚡ Auto-Execute Code</span>
                     <label class="switch" style="width:28px; height:16px; margin:0; flex-shrink:0; cursor:${allowCodeExecution ? 'pointer' : 'not-allowed'};">
                         <input type="checkbox" data-auto-key="autoExecuteCode" ${autoCode ? 'checked' : ''} ${allowCodeExecution ? '' : 'disabled'} style="margin:0; cursor:${allowCodeExecution ? 'pointer' : 'not-allowed'};">
+                        <span class="slider" style="border-radius:16px;"></span>
+                    </label>
+                </div>
+                <div class="hud-opt-row hud-auto-opt-row" data-key="autoApplyDoctrine" style="display:flex; align-items:center; justify-content:space-between; gap:12px; padding:4px 6px; border-radius:4px; font-size:12px; cursor:pointer;" title="Automatically apply &lt;mission_briefing&gt; doctrine updates">
+                    <span>🛡️ Auto-Apply Doctrine</span>
+                    <label class="switch" style="width:28px; height:16px; margin:0; flex-shrink:0; cursor:pointer;">
+                        <input type="checkbox" data-auto-key="autoApplyDoctrine" ${autoApplyDoctrine ? 'checked' : ''} style="margin:0; cursor:pointer;">
+                        <span class="slider" style="border-radius:16px;"></span>
+                    </label>
+                </div>
+                <div class="hud-opt-row hud-auto-opt-row" data-key="autoApplyMemories" style="display:flex; align-items:center; justify-content:space-between; gap:12px; padding:4px 6px; border-radius:4px; font-size:12px; cursor:pointer;" title="Automatically persist &lt;project_memory&gt; tags">
+                    <span>🧠 Auto-Apply Memories</span>
+                    <label class="switch" style="width:28px; height:16px; margin:0; flex-shrink:0; cursor:pointer;">
+                        <input type="checkbox" data-auto-key="autoApplyMemories" ${autoApplyMemories ? 'checked' : ''} style="margin:0; cursor:pointer;">
                         <span class="slider" style="border-radius:16px;"></span>
                     </label>
                 </div>
@@ -3163,6 +3223,8 @@ export function updateBadges() {
                     useLibrarian: enable,
                     allowCodeExecution: enable,
                     autoApply: enable,
+                    autoApplyDoctrine: enable,
+                    autoApplyMemories: enable,
                     autoExecuteScouting: enable,
                     autoExecuteCode: enable,
                     requireExplicitEndTag: enable,
@@ -3207,6 +3269,7 @@ export function updateBadges() {
     if (!isAgent && caps.fastMode === false) activeIcons.push('📚');
     if (!isAgent && caps.allowCodeExecution === true) activeIcons.push('💻');
     if (!isAgent && (caps.autoExecuteTools === true || (caps as any).autoMode === true)) activeIcons.push('⚡');
+    if (caps.sparseMode === true) activeIcons.push('🪶');
     if (caps.sparqlEnabled !== false) activeIcons.push('📊');
     if (caps.grepEnabled !== false) activeIcons.push('🔍');
     if (caps.peekEnabled === true) activeIcons.push('👁️');
@@ -3218,6 +3281,7 @@ export function updateBadges() {
     if (caps.testMode === true) activeIcons.push('🧪');
     if (caps.documentationMode === true) activeIcons.push('📖');
     if (caps.gitAutoWorkflow === true) activeIcons.push('🐙');
+    if (caps.multiAgentMode === true) activeIcons.push('🎭');
     if (!isAgent && caps.herdMode === true) activeIcons.push('🐂');
 
     const iconsLabel = activeIcons.length > 0 ? activeIcons.join(' ') : '⚙️';
@@ -7033,8 +7097,13 @@ export async function openStagingRevamp(messageId: string, changes: any[]) {
         applyOneBtn.disabled = true;
         applyOneBtn.innerHTML = '<div class="spinner"></div> Applying...';
 
+        const cmd = change.type === 'delete_code'
+            ? 'deleteCodeBlock'
+            : (change.type === 'replace'
+                ? 'replaceCode'
+                : (change.type === 'diff' ? 'applyPatchContent' : 'applyFileContent'));
         vscode.postMessage({
-            command: 'applyFileContent',
+            command: cmd,
             filePath: change.path,
             content: change.content,
             messageId: messageId,
@@ -7120,14 +7189,17 @@ function renderSplitDiff(oldText: string, patch: string) {
     const container = document.getElementById('staging-diff-content');
     if (!container) return;
 
-    
+    const activeChange = currentStagingChanges[currentStagingIdx];
 
     // 1. Calculate the final state as intended by the patch
     let newText = oldText;
     const normalizedPatch = typeof normalizeAiderContent === 'function' ? normalizeAiderContent(patch) : patch;
     const hunks = parseAiderHunks(normalizedPatch);
 
-    if (hunks.length > 0) {
+    if (activeChange?.type === 'delete_code') {
+        const res = applySearchReplace(newText, patch, '');
+        if (res.success) newText = res.result;
+    } else if (hunks.length > 0) {
         for (const hunk of hunks) {
             const res = applySearchReplace(newText, hunk.searchPart || "", hunk.replacePart || "");
             if (res.success) newText = res.result;

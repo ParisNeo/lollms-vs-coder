@@ -73,6 +73,7 @@ export interface DiscussionCapabilities {
     herdParallelGeneration: boolean;
     multiAgentMode?: boolean;
     multiAgentMaxRounds?: number;
+    multiAgentMaxParallel?: number;
     multiAgentBuildOnSite?: boolean;
     thinkingMode: boolean;
     thinkingBudget?: number;

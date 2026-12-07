@@ -1906,6 +1906,8 @@ export async function handleExtensionMessage(event: MessageEvent) {
                     if (multiAgentCheck) multiAgentCheck.checked = !!caps.multiAgentMode;
                     if (multiAgentSection) multiAgentSection.style.display = caps.multiAgentMode ? 'block' : 'none';
                     if (multiAgentRounds) multiAgentRounds.value = String(caps.multiAgentMaxRounds || 5);
+        const multiAgentParallel = document.getElementById('cap-multiAgentMaxParallel') as HTMLInputElement;
+        if (multiAgentParallel) multiAgentParallel.value = String(caps.multiAgentMaxParallel || 3);
                     if (multiAgentBuild) multiAgentBuild.checked = !!caps.multiAgentBuildOnSite;
                     
                     const debugConfig = document.getElementById('debug-config-section');

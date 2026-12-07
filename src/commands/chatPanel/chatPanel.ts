@@ -1775,6 +1775,81 @@ If you need to modify files, privilege using <unmute_files> to recover full cont
       const content = this._executionLogs.length > 0 ? this._executionLogs.join('\n') : 'No logs available for this session.';
       InfoPanel.createOrShow(this._extensionUri, "Discussion Log", `\`\`\`log\n${content}\n\`\`\``);
   }
+  /** Resolve a spawn_subagent descriptor into runnable options (or null if unresolvable). */
+  private buildSubAgentOptions(
+      attrStr: string,
+      subtask: string,
+      role: 'scout' | 'writer',
+      targetModel: string,
+      controller: any,
+      processId: string,
+      ctx: any,
+      idx: number
+  ): { label: string; systemPrompt: string; subtask: string; role: 'scout' | 'writer'; maxRounds: number; targetModel: string; controller: any; processId: string; agentId: string; contextTree: string; selectedContent: string } | null {
+      const personaAttr = attrStr.match(/\bpersona=["']([^"']+)["']/i)?.[1]?.trim() || '';
+      const customNameAttr = attrStr.match(/\bname=["']([^"']+)["']/i)?.[1]?.trim() || '';
+      const customSysAttr = attrStr.match(/\bsystem_prompt=["']([^"']+)["']/i)?.[1]?.trim() || '';
+      const maxRoundsAttr = parseInt(attrStr.match(/\bmax_rounds=["']?(\d+)["']?/i)?.[1] || '', 10);
+      const maxRounds = Math.min(20, Math.max(1, !isNaN(maxRoundsAttr) ? maxRoundsAttr : (this._discussionCapabilities.multiAgentMaxRounds || 5)));
+      if (!subtask) return null;
+      const personas = this._personalityManager?.getPersonalities() || [];
+      const matched = personas.find((p: any) =>
+          p.id?.toLowerCase() === personaAttr.toLowerCase() ||
+          p.name?.toLowerCase() === personaAttr.toLowerCase()
+      );
+      const canBuildOnSite = this._discussionCapabilities.multiAgentBuildOnSite === true;
+      let systemPrompt = matched?.systemPrompt || '';
+      const label = matched?.name || customNameAttr || personaAttr || 'Specialist Sub-Agent';
+      if (!systemPrompt && canBuildOnSite) systemPrompt = customSysAttr || `You are ${label}, an expert software engineering specialist.`;
+      if (!systemPrompt) return null;
+      return { label, systemPrompt, subtask, role, maxRounds, targetModel, controller, processId, agentId: `a${idx}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`, contextTree: ctx.projectTree, selectedContent: ctx.selectedFilesContent || '' };
+  }
+
+  /** Run a single sub-agent. Scouts are read-only; only writers apply file mutations. Streams per-agent rounds. */
+  private async runSubAgent(opts: { label: string; systemPrompt: string; subtask: string; role: 'scout' | 'writer'; maxRounds: number; targetModel: string; controller: any; processId: string; agentId: string; contextTree: string; selectedContent: string }): Promise<{ report: string }> {
+      const { label, systemPrompt, subtask, role, maxRounds, targetModel, controller, processId, agentId, contextTree, selectedContent } = opts;
+      const roleBadge = role === 'writer' ? '✍️ Writer' : '🔍 Scout';
+      const roundMsgId = `subagent_${agentId}`;
+      const post = (cmd: string, payload: any) => { try { this._panel?.webview?.postMessage({ command: cmd, agentId, label, role, ...payload }); } catch {} };
+      post('subAgentStart', { roleBadge, subtask });
+      const readOnlyNote = role === 'scout'
+          ? '\n- You are a READ-ONLY SCOUT: investigate and report findings. Do NOT emit any file mutation tags.'
+          : '\n- You are a WRITER: implement changes using file mutation tags.';
+      const subSysFull = `${systemPrompt}\n\n### 🎭 SUB-AGENT PROTOCOL\nYou are a specialized sub-agent (**${label}**, role: ${role}) spawned by the Main Agent to complete a focused subtask in up to ${maxRounds} rounds.${readOnlyNote}\n- When finished, you MUST output your final report inside:\n<subagent_report>\nSummary of what was done, files modified, and verification results.\n</subagent_report>`;
+      const subHistory: ChatMessage[] = [
+          { role: 'system', content: subSysFull },
+          { role: 'user', content: `### 🎯 SUBTASK\n${subtask}\n\n### 📂 CONTEXT\n${contextTree}\n\n${selectedContent || ''}` }
+      ];
+      await this.updateMessageContent(roundMsgId, `&lt;agent_round type="tool" title="${roleBadge}: ${label}" status="running">\nSub-agent working...\n&lt;/agent_round>`, false);
+      let finalReport = '';
+      for (let sr = 1; sr <= maxRounds; sr++) {
+          if (controller?.signal?.aborted) break;
+          this.processManager.updateDescription(processId, `${roleBadge} (${label}) Round ${sr}/${maxRounds}...`);
+          this.updateGeneratingState();
+          post('subAgentRound', { round: sr, maxRounds, status: 'running' });
+          const subResp = await this._lollmsAPI.sendChat(subHistory, null, controller.signal, targetModel, { thinking: false });
+          const cleanSub = stripThinkingTags(subResp).trim();
+          subHistory.push({ role: 'assistant', content: cleanSub });
+          post('subAgentChunk', { round: sr, text: cleanSub.slice(0, 2000) });
+          await this.updateMessageContent(roundMsgId, `APPEND_TAG:<agent_round type="tool" title="${roleBadge} (${label}) — Round ${sr}" status="done">\n${cleanSub}\n</agent_round>`, false);
+          if (role === 'writer' && this._discussionCapabilities.autoApply && (cleanSub.includes('<file') || cleanSub.includes('<<<<<<< SEARCH'))) {
+              await this.executeAutomationPipeline(cleanSub, this._activeAgentAnswerId || roundMsgId, controller.signal, processId, { skipContextTools: true, skipGuardianRepairLoop: true });
+          }
+          const reportMatch = cleanSub.match(/<subagent_report\b[^>]*>([\s\S]*?)<\/subagent_report>/i);
+          if (reportMatch) {
+              finalReport = reportMatch[1].trim();
+              break;
+          }
+          if (sr === maxRounds) {
+              finalReport = cleanSub;
+          } else {
+              subHistory.push({ role: 'user', content: `Continue or emit <subagent_report>...</subagent_report> to report back to the Main Agent.` });
+          }
+      }
+      post('subAgentDone', { report: finalReport || '(No report returned)' });
+      return { report: finalReport };
+  }
+
   public async updateMessageContent(messageId: string, newContent: string, persist: boolean = true) {
       if (!this._currentDiscussion) return;
 
@@ -5480,6 +5555,7 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
         const fileActivationCounts = new Map<string, number>();
         const cutByCompressionFiles = new Set<string>();
         let consecutiveCompressionLoopCount = 0;
+        let consecutiveEmptyTurns = 0;
         let forceFinalAnswerNoTools = false;
         let patchesAppliedInLoop = false;
         let formDetectedInTurn = false;
@@ -6430,6 +6506,37 @@ The user has CONFIRMED and VALIDATED your plan.
                 const turnJustAddedFiles: string[] = [];
                 let toolModifiedContext = false;
                 let anySuccess = false;
+
+                // Pre-scan: run scout sub-agents in parallel (bounded). Writers stay serialized in the main loop.
+                const scoutResults = new Map<number, string>();
+                {
+                    const parallelLimit = Math.max(1, Math.min(8, this._discussionCapabilities.multiAgentMaxParallel || 3));
+                    const scoutJobs: { idx: number; opts: any }[] = [];
+                    for (let si = 0; si < discoveredActions.length; si++) {
+                        const a = discoveredActions[si];
+                        if (a.tag === 'spawn_subagent') {
+                            const at = a.attrStr || '';
+                            const roleAttr = (at.match(/\brole=["']?(scout|writer)["']?/i)?.[1] || 'scout').toLowerCase();
+                            if (roleAttr === 'scout') {
+                                const opts = this.buildSubAgentOptions(at, (a.params || '').trim(), 'scout', targetModel, controller, processId, currentContextPayload, si);
+                                if (opts) scoutJobs.push({ idx: si, opts });
+                            }
+                        }
+                    }
+                    if (scoutJobs.length > 0) {
+                        try { this._panel?.webview?.postMessage({ command: 'subAgentPanelOpen', total: scoutJobs.length }); } catch {}
+                        for (let i = 0; i < scoutJobs.length; i += parallelLimit) {
+                            const batch = scoutJobs.slice(i, i + parallelLimit);
+                            const results = await Promise.all(batch.map(j =>
+                                this.runSubAgent(j.opts)
+                                    .then(r => ({ idx: j.idx, report: r.report }))
+                                    .catch(e => ({ idx: j.idx, report: `Error: ${e?.message || e}` }))
+                            ));
+                            for (const r of results) scoutResults.set(r.idx, r.report);
+                        }
+                        try { this._panel?.webview?.postMessage({ command: 'subAgentPanelCollapse' }); } catch {}
+                    }
+                }
 
                 for (let aIdx = 0; aIdx < discoveredActions.length; aIdx++) {
                     if (controller?.signal.aborted) break;
@@ -7518,74 +7625,27 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                             completedDynamicActions.push('Listed available personas');
                         } else if (action.tag === 'spawn_subagent') {
                             const attrStr = action.attrStr || '';
-                            const personaAttr = attrStr.match(/\bpersona=["']([^"']+)["']/i)?.[1]?.trim() || '';
-                            const customNameAttr = attrStr.match(/\bname=["']([^"']+)["']/i)?.[1]?.trim() || '';
-                            const customSysAttr = attrStr.match(/\bsystem_prompt=["']([^"']+)["']/i)?.[1]?.trim() || '';
-                            const maxRoundsAttr = parseInt(attrStr.match(/\bmax_rounds=["']?(\d+)["']?/i)?.[1] || '', 10);
-                            const subMaxRounds = Math.min(20, Math.max(1, !isNaN(maxRoundsAttr) ? maxRoundsAttr : (this._discussionCapabilities.multiAgentMaxRounds || 5)));
+                            const roleAttr = (attrStr.match(/\brole=["']?(scout|writer)["']?/i)?.[1] || 'scout').toLowerCase();
                             const subtask = action.params.trim();
 
-                            const personas = this._personalityManager?.getPersonalities() || [];
-                            const matchedPersona = personas.find((p: any) =>
-                                p.id?.toLowerCase() === personaAttr.toLowerCase() ||
-                                p.name?.toLowerCase() === personaAttr.toLowerCase()
-                            );
-
-                            const canBuildOnSite = this._discussionCapabilities.multiAgentBuildOnSite === true;
-                            let subSystemPrompt = matchedPersona?.systemPrompt || '';
-                            let subLabel = matchedPersona?.name || customNameAttr || personaAttr || 'Specialist Sub-Agent';
-
-                            if (!subSystemPrompt && canBuildOnSite) {
-                                subSystemPrompt = customSysAttr || `You are ${subLabel}, an expert software engineering specialist.`;
-                            }
-
-                            if (!subSystemPrompt) {
-                                toolResult = `Error: Persona '${personaAttr}' not found and 'Build Persona On-Site' is disabled. Use <list_personas /> to see available personas.`;
-                                isSuccess = false;
-                            } else if (!subtask) {
-                                toolResult = 'Error: Empty subtask in <spawn_subagent>.';
-                                isSuccess = false;
-                            } else {
-                                toolDisplayName = subLabel;
-                                this.processManager.updateDescription(processId, `🎭 Sub-Agent (${subLabel}): Working...`);
-                                this.updateGeneratingState();
-
-                                const subSysFull = `${subSystemPrompt}\n\n### 🎭 SUB-AGENT PROTOCOL\nYou are a specialized sub-agent (**${subLabel}**) spawned by the Main Agent to complete a focused subtask in up to ${subMaxRounds} rounds.\n- Output code changes using \`<file path="..." action="write|patch|update_symbol|delete_code">\` tags.\n- When finished, you MUST output your final report inside:\n<subagent_report>\nSummary of what was done, files modified, and verification results.\n</subagent_report>`;
-
-                                const subHistory: ChatMessage[] = [
-                                    { role: 'system', content: subSysFull },
-                                    { role: 'user', content: `### 🎯 SUBTASK\n${subtask}\n\n### 📂 CONTEXT\n${currentContextPayload.projectTree}\n\n${currentContextPayload.selectedFilesContent || ''}` }
-                                ];
-
-                                let finalReport = '';
-                                for (let sr = 1; sr <= subMaxRounds; sr++) {
-                                    if (controller.signal.aborted) break;
-                                    this.processManager.updateDescription(processId, `🎭 Sub-Agent (${subLabel}) Round ${sr}/${subMaxRounds}...`);
-                                    this.updateGeneratingState();
-
-                                    const subResp = await this._lollmsAPI.sendChat(subHistory, null, controller.signal, targetModel, { thinking: false });
-                                    const cleanSub = stripThinkingTags(subResp).trim();
-                                    subHistory.push({ role: 'assistant', content: cleanSub });
-
-                                    if (this._discussionCapabilities.autoApply && (cleanSub.includes('<file') || cleanSub.includes('<<<<<<< SEARCH'))) {
-                                        await this.executeAutomationPipeline(cleanSub, assistantMessageId, controller.signal, processId, { skipContextTools: true, skipGuardianRepairLoop: true });
-                                    }
-
-                                    const reportMatch = cleanSub.match(/<subagent_report\b[^>]*>([\s\S]*?)<\/subagent_report>/i);
-                                    if (reportMatch) {
-                                        finalReport = reportMatch[1].trim();
-                                        break;
-                                    }
-                                    if (sr === subMaxRounds) {
-                                        finalReport = cleanSub;
-                                    } else {
-                                        subHistory.push({ role: 'user', content: `Continue or emit <subagent_report>...</subagent_report> to report back to the Main Agent.` });
-                                    }
-                                }
-
-                                toolResult = `### 🎭 SUB-AGENT REPORT (${subLabel})\n${finalReport || '(No report returned)'}`;
+                            if (roleAttr === 'scout' && scoutResults.has(aIdx)) {
+                                toolResult = `### 🎭 SCOUT REPORT\n${scoutResults.get(aIdx) || '(No report returned)'}`;
                                 isSuccess = true;
-                                completedDynamicActions.push(`Sub-agent ${subLabel} completed subtask`);
+                                completedDynamicActions.push('Scout sub-agent completed (parallel)');
+                            } else {
+                                const opts = this.buildSubAgentOptions(attrStr, subtask, roleAttr as 'scout' | 'writer', targetModel, controller, processId, currentContextPayload, aIdx);
+                                if (!opts) {
+                                    toolResult = `Error: Could not resolve sub-agent (missing persona/system prompt or empty subtask). Use <list_personas /> to see available personas.`;
+                                    isSuccess = false;
+                                } else {
+                                    toolDisplayName = opts.label;
+                                    this.processManager.updateDescription(processId, `🎭 ${opts.role === 'writer' ? '✍️ Writer' : '🔍 Scout'} (${opts.label}): Working...`);
+                                    this.updateGeneratingState();
+                                    const { report } = await this.runSubAgent(opts);
+                                    toolResult = `### 🎭 SUB-AGENT REPORT (${opts.label})\n${report || '(No report returned)'}`;
+                                    isSuccess = true;
+                                    completedDynamicActions.push(`Sub-agent ${opts.label} completed subtask`);
+                                }
                             }
                         } else if (action.tag === 'lollms_tool') {
                             const attrStr = action.attrStr || "";
@@ -7794,8 +7854,6 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                         });
                         loopTransientTurns = [];
                     }
-                } else {
-                    consecutiveFailsCount++;
                 }
 
                 const cleanTurnText = stripThinkingTags(turnResponse).trim();
@@ -7970,6 +8028,26 @@ Keep each phase focused on a small subset (1–3 files${requestedTargetsList.len
 
                 await runTurn(isInsideMultiPhaseExecution);
             } else if (requiresEndTagCap && !turnEndTagged && !forceFinalAnswerNoTools) {
+                // Empty-response storm guard: if the model returns nothing (no end tag, no actions, no edits)
+                // we must NOT recurse forever re-sending the request. Stop after 2 consecutive empties.
+                const cleanEmptyCheck = stripThinkingTags(turnResponse).trim();
+                if (cleanEmptyCheck.length === 0 && discoveredActions.length === 0 && !turnHasFileUpdates) {
+                    consecutiveEmptyTurns++;
+                    if (consecutiveEmptyTurns >= 2) {
+                        roundEntry.notes.push('Stopped: model produced repeated empty responses (no output)');
+                        this.log('[Auto Mode] Stopped: model returned empty responses twice in a row (no output).', 'WARN');
+                        const emptyStopNotice = `\n\n> ⚠️ **Stopped: No Output From Model** — the model returned an empty response with no tool calls, file edits, or end tag twice in a row. This usually indicates a stalled provider or an exhausted context. Try reducing context (mute files) or retry manually.`;
+                        if (assistantMessageId) {
+                            currentFullResponseBuffer += emptyStopNotice;
+                            fullResponse = currentFullResponseBuffer;
+                            await this.updateMessageContent(assistantMessageId, currentFullResponseBuffer, true);
+                        }
+                        await finalizeAndSaveTurn(currentFullResponseBuffer, isSparseMode ? cleanEmptyCheck : undefined);
+                        return;
+                    }
+                } else {
+                    consecutiveEmptyTurns = 0;
+                }
                 const canAutoExecCode = this._discussionCapabilities.allowCodeExecution === true && this._discussionCapabilities.autoExecuteCode === true;
                 const toolExamples = canAutoExecCode
                     ? '(<execute_code>, <unmute_files>, <load_structure>, etc.)'
@@ -8036,7 +8114,7 @@ Respond immediately.`
                     .map(fp => `- \`${fp.filePath}\`: ${fp.error}`)
                     .join('\n');
                 roundEntry.notes.push(`Patch failure reported to coder (${roundEntry.patchesFailed.length} failed)`);
-                this.log(`[Auto Mode] ${roundEntry.patchesFailed.length} patch(es) failed to apply. Reporting to coder for next round (${consecutiveFailsCount}/${maxFailsAllowed}).`, 'WARN');
+                this.log(`[Auto Mode] ${roundEntry.patchesFailed.length} patch(es) failed to apply. Reporting to coder for next round.`, 'WARN');
 
                 const cleanFailTurn = stripThinkingTags(turnResponse).trim();
                 await finalizeAndSaveTurn(currentFullResponseBuffer, isSparseMode ? cleanFailTurn : undefined);
@@ -15655,6 +15733,207 @@ ${itemizedReports.join('\n\n---\n\n')}
    * Compresses conversation history up through the previous LLM assistant response,
    * preserving the UI messages intact while updating llmHistory for outbound prompts.
    */
+  /**
+   * Builds a compact, authoritative "spine" of preserved facts that must survive compaction:
+   * the originating objective/directives, enduring decisions (mission briefing & project memory),
+   * the project structure (paths + [C]/[D]/[M] markers), and recent durable notes.
+   * Guarantees structure and objective never vanish even if the LLM summary is weak.
+   */
+  private buildHistoryPreservationSpine(messages: ChatMessage[], maxChars: number = 6000): string {
+      if (!messages || messages.length === 0) return '';
+
+      const extractText = (m: ChatMessage): string => {
+          const sanitized = this.sanitizeMessageContentForPrompt(m.content);
+          if (typeof sanitized === 'string') return sanitized;
+          if (Array.isArray(sanitized)) {
+              return sanitized.map((p: any) => (p?.type === 'text' ? p.text || '' : '')).join('\n');
+          }
+          return '';
+      };
+
+      const directivePattern = /\b(objective|goal|mission|task|requirement|please|implement|build|fix|refactor|add|create|must|do not|important)\b/i;
+
+      // 1. Originating objective: first user turn + later directive-laden user turns.
+      const userTurns = messages.filter(m => m.role === 'user');
+      const objectiveParts: string[] = [];
+      const seen = new Set<string>();
+      const pushObjective = (raw: string) => {
+          const clean = raw.replace(/\s+/g, ' ').trim();
+          if (!clean) return;
+          const key = clean.slice(0, 80);
+          if (seen.has(key)) return;
+          seen.add(key);
+          objectiveParts.push(clean.slice(0, 500));
+      };
+      if (userTurns[0]) pushObjective(extractText(userTurns[0]));
+      for (const ut of userTurns.slice(1)) {
+          if (objectiveParts.join(' ').length > 1600) break;
+          const txt = extractText(ut);
+          if (directivePattern.test(txt)) pushObjective(txt);
+      }
+
+      // 2. Enduring structured blocks: mission briefing, project memory, recent notes.
+      const fullText = messages.map(extractText).join('\n\n');
+      const collectBlocks = (re: RegExp, limit: number): string[] => {
+          const out: string[] = [];
+          const rx = new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g');
+          let m: RegExpExecArray | null;
+          while ((m = rx.exec(fullText)) !== null && out.length < limit) {
+              out.push(m[0].trim());
+          }
+          return out;
+      };
+      const briefings = collectBlocks(/<mission_briefing\b[^>]*>[\s\S]*?<\/mission_briefing>/i, 8);
+      const memories = collectBlocks(/<project_memory\b[^>]*>[\s\S]*?<\/project_memory>/i, 8);
+      const recentNotes = collectBlocks(/<note>[\s\S]*?<\/note>/i, 40).slice(-6);
+
+      // 3. Project structure: any tree-glyph line or file carrying a [C]/[D]/[M] scope marker.
+      const structureLines: string[] = [];
+      for (const line of fullText.split('\n')) {
+          if (/[\u2500-\u257F]/.test(line) || /\[(?:C|D|M)\]/.test(line)) {
+              structureLines.push(line.replace(/\s+$/, ''));
+          }
+      }
+      const structureBlock = structureLines.slice(-80).join('\n');
+
+      // 4. Assemble in priority order (objective first so truncation never drops it).
+      const sections: string[] = [];
+      if (objectiveParts.length > 0) {
+          sections.push(`**Objective / Directives:**\n${objectiveParts.map(o => `- ${o}`).join('\n')}`);
+      }
+      if (briefings.length > 0 || memories.length > 0) {
+          sections.push(`**Enduring Decisions & Briefing (keep intact):**\n${[...briefings, ...memories].join('\n')}`);
+      }
+      if (structureBlock) {
+          sections.push(`**Project Structure (paths preserved):**\n\`\`\`\n${structureBlock}\n\`\`\``);
+      }
+      if (recentNotes.length > 0) {
+          sections.push(`**Recent Durable Notes:**\n${recentNotes.join('\n')}`);
+      }
+
+      let spine = sections.join('\n\n');
+      if (spine.length > maxChars) {
+          spine = spine.slice(0, maxChars) + '\n... [spine truncated to budget; objective preserved first]';
+      }
+      return spine;
+  }
+
+  /**
+   * Summarizes one transcript chunk via the LLM with a hard timeout + abort race.
+   * Guarantees the returned promise always settles (success, timeout, or abort),
+   * so a stalled provider can never block the send loop indefinitely.
+   */
+  /**
+   * Sends a chat completion racing against a hard timeout + parent-abort signal.
+   * Always settles (success / timeout / abort), so a stalled provider can never hang the send loop.
+   */
+  private async sendWithTimeout(messages: ChatMessage[], signal: AbortSignal, targetModel: string, timeoutMs: number): Promise<string> {
+      const timeoutController = new AbortController();
+      const onParentAbort = () => timeoutController.abort();
+      if (signal.aborted) {
+          timeoutController.abort();
+      } else {
+          signal.addEventListener('abort', onParentAbort, { once: true });
+      }
+      let timer: any;
+      const timeoutPromise = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+              timeoutController.abort();
+              const e: any = new Error(`LLM call timed out after ${timeoutMs}ms`);
+              e.name = 'TimeoutError';
+              reject(e);
+          }, timeoutMs);
+      });
+      try {
+          const call = this._lollmsAPI.sendChat(messages, null, timeoutController.signal, targetModel, { thinking: false });
+          const raw = await Promise.race([call, timeoutPromise]);
+          return stripThinkingTags(raw).trim();
+      } finally {
+          clearTimeout(timer);
+          signal.removeEventListener('abort', onParentAbort);
+      }
+  }
+
+  private async summarizeChunkWithTimeout(transcript: string, signal: AbortSignal, targetModel: string, timeoutMs: number): Promise<string> {
+      const compressionPrompt = LibrarianPromptBuilder.getHistoryCompressionPrompt(transcript);
+      return this.sendWithTimeout([
+          { role: 'system', content: 'You are a concise technical summarization assistant. Output only the requested summary.' },
+          { role: 'user', content: compressionPrompt }
+      ], signal, targetModel, timeoutMs);
+  }
+
+  /**
+   * Deterministic fallback plan used when the planner LLM call stalls or yields no usable output.
+   * Protects the most recent exchange verbatim and compresses everything before it.
+   */
+  private buildHeuristicCompressionPlan(messages: ChatMessage[]): Array<{ startIndex: number; endIndex: number; action: 'keep' | 'compress'; reason?: string }> {
+      const total = messages.length;
+      if (total === 0) return [];
+      const keepFrom = Math.max(0, total - 2);
+      const plan: Array<{ startIndex: number; endIndex: number; action: 'keep' | 'compress'; reason?: string }> = [];
+      if (keepFrom > 0) plan.push({ startIndex: 0, endIndex: keepFrom - 1, action: 'compress', reason: 'heuristic: older context' });
+      plan.push({ startIndex: keepFrom, endIndex: total - 1, action: 'keep', reason: 'heuristic: recent turns' });
+      return plan;
+  }
+
+  /**
+   * Agentic compression planner: the "main compressor" inspects the conversation and emits a plan
+   * marking contiguous ranges as KEEP-verbatim (important/protected) or COMPRESS (delegated to a
+   * sub-agent summarizer). Ranges are clamped and gap-filled so they always cover the whole slice.
+   */
+  private async planHistoryCompression(messages: ChatMessage[], signal: AbortSignal, targetModel: string, timeoutMs: number): Promise<Array<{ startIndex: number; endIndex: number; action: 'keep' | 'compress'; reason?: string }> | null> {
+      if (!messages || messages.length < 3) return null;
+      const oneLine = (m: ChatMessage): string => {
+          const c = this.sanitizeMessageContentForPrompt(m.content);
+          const t = typeof c === 'string' ? c : (Array.isArray(c) ? c.map((p: any) => (p?.type === 'text' ? p.text || '' : '[image]')).join(' ') : '');
+          const flat = t.replace(/\s+/g, ' ').trim();
+          return flat.length > 220 ? flat.slice(0, 220) + '…' : flat;
+      };
+      const listing = messages.map((m, i) => `[${i}] ${m.role}: ${oneLine(m)}`).join('\n');
+      const prompt = `You are the main context compressor. Decide, per CONTIGUOUS range of messages, whether to KEEP it VERBATIM (because it carries the live objective, an unresolved question, critical code/decisions, or actionable state that must survive) or COMPRESS it (older/narrative/redundant context a sub-agent can summarize tightly).
+
+Rules:
+- Cover ALL indices from 0 to ${messages.length - 1} contiguously, in order, with no gaps or overlaps.
+- Output ONLY lines in this exact format (one per range):
+KEEP <start>-<end> <short reason>
+COMPRESS <start>-<end> <short reason>
+- Prefer COMPRESS for old bulk; prefer KEEP for the current objective and any still-needed specifics.
+
+MESSAGES:
+${listing}`;
+      try {
+          const raw = await this.sendWithTimeout([
+              { role: 'system', content: 'You are a compression planner. Output only KEEP/COMPRESS planning lines, nothing else.' },
+              { role: 'user', content: prompt }
+          ], signal, targetModel, timeoutMs);
+          const parsed: Array<{ startIndex: number; endIndex: number; action: 'keep' | 'compress'; reason?: string }> = [];
+          const re = /(KEEP|COMPRESS)\s+(\d+)\s*[-–]\s*(\d+)\s*(.*)/gi;
+          let mm: RegExpExecArray | null;
+          while ((mm = re.exec(raw)) !== null) {
+              const s = parseInt(mm[2], 10);
+              const e = Math.min(messages.length - 1, parseInt(mm[3], 10));
+              if (!Number.isFinite(s) || !Number.isFinite(e) || e < s) continue;
+              parsed.push({ startIndex: Math.max(0, s), endIndex: e, action: mm[1].toUpperCase() === 'KEEP' ? 'keep' : 'compress', reason: (mm[4] || '').trim().slice(0, 120) });
+          }
+          if (parsed.length === 0) return null;
+          parsed.sort((a, b) => a.startIndex - b.startIndex);
+          const filled: Array<{ startIndex: number; endIndex: number; action: 'keep' | 'compress'; reason?: string }> = [];
+          let cursor = 0;
+          for (const seg of parsed) {
+              if (seg.startIndex > cursor) filled.push({ startIndex: cursor, endIndex: seg.startIndex - 1, action: 'compress', reason: 'auto-fill gap' });
+              const st = Math.max(cursor, seg.startIndex);
+              if (seg.endIndex >= st) filled.push({ startIndex: st, endIndex: seg.endIndex, action: seg.action, reason: seg.reason });
+              cursor = Math.max(cursor, seg.endIndex + 1);
+          }
+          if (cursor <= messages.length - 1) filled.push({ startIndex: cursor, endIndex: messages.length - 1, action: 'compress', reason: 'auto-fill tail' });
+          return filled;
+      } catch (e: any) {
+          if (signal.aborted || e?.name === 'AbortError') throw e;
+          this.log(`[Context Compression] Planner failed, using heuristic plan: ${e?.message}`, 'WARN');
+          return null;
+      }
+  }
+
   private async compressHistoryUpTillPreviousAnswer(
       activeHistory: ChatMessage[],
       targetModel: string,
@@ -15683,6 +15962,8 @@ ${itemizedReports.join('\n\n---\n\n')}
       const trailingHistory = activeHistory.slice(splitEndIdx);
 
       if (sliceToCompress.length === 0) return null;
+
+      const preservedSpine = this.buildHistoryPreservationSpine(sliceToCompress);
 
       const extractMsgText = (m: ChatMessage): string => {
           const sanitized = this.sanitizeMessageContentForPrompt(m.content);
@@ -15713,40 +15994,125 @@ ${itemizedReports.join('\n\n---\n\n')}
               });
       };
 
-      let transcript = sliceToCompress
-          .map(m => `### ${m.role.toUpperCase()}\n${abbreviateLargeBlocks(extractMsgText(m)).trim()}`)
-          .join('\n\n');
+      // Hard timeout + chunk sizing for all summarization calls.
+      const summarizeTimeoutMs = Math.max(20000, Math.min(90000, Math.floor(maxTokens / 4)));
+      const chunkChars = Math.max(8000, Math.floor(maxTokens * 0.25 * 3.5));
 
-      const maxTranscriptChars = Math.max(12000, Math.floor(maxTokens * 0.55 * 3.5));
-      if (transcript.length > maxTranscriptChars) {
-          const headSize = Math.floor(maxTranscriptChars * 0.25);
-          const tailSize = Math.floor(maxTranscriptChars * 0.70);
-          transcript = `${transcript.substring(0, headSize)}\n\n... [middle ${transcript.length - headSize - tailSize} chars omitted for summarization budget] ...\n\n${transcript.substring(transcript.length - tailSize)}`;
+      // --- Agentic compression ---
+      // 1) Main compressor builds a plan: which contiguous ranges to KEEP verbatim vs COMPRESS.
+      // 2) Sub-agent summarizer compresses only the COMPRESS ranges (chunked if oversized).
+      // 3) We concatenate the results in original order, interleaving preserved facts between summaries.
+      let plan = await this.planHistoryCompression(sliceToCompress, signal, targetModel, summarizeTimeoutMs);
+      if (!plan || plan.length === 0) {
+          plan = this.buildHeuristicCompressionPlan(sliceToCompress);
       }
+
+      const summarizeGroup = async (groupMsgs: ChatMessage[]): Promise<string> => {
+          const groupTranscript = groupMsgs
+              .map(m => `### ${m.role.toUpperCase()}\n${abbreviateLargeBlocks(extractMsgText(m)).trim()}`)
+              .join('\n\n');
+          if (groupTranscript.length <= chunkChars) {
+              return await this.summarizeChunkWithTimeout(groupTranscript, signal, targetModel, summarizeTimeoutMs);
+          }
+          const subSummaries: string[] = [];
+          let off = 0;
+          while (off < groupTranscript.length) {
+              if (signal.aborted) {
+                  const abortErr: any = new Error('AbortError');
+                  abortErr.name = 'AbortError';
+                  throw abortErr;
+              }
+              const end = Math.min(groupTranscript.length, off + chunkChars);
+              try {
+                  const s = await this.summarizeChunkWithTimeout(groupTranscript.substring(off, end), signal, targetModel, summarizeTimeoutMs);
+                  if (s.trim()) subSummaries.push(s.trim());
+              } catch (ce: any) {
+                  if (signal.aborted || ce?.name === 'AbortError') throw ce;
+                  this.log(`[Context Compression] Segment sub-chunk failed: ${ce?.message}`, 'WARN');
+              }
+              off = end;
+          }
+          return subSummaries.join('\n');
+      };
 
       let summaryText = '';
       try {
-          const compressionPrompt = LibrarianPromptBuilder.getHistoryCompressionPrompt(transcript);
-          const rawSummary = await this._lollmsAPI.sendChat([
-              { role: 'system', content: 'You are a concise technical summarization assistant. Output only the requested summary.' },
-              { role: 'user', content: compressionPrompt }
-          ], null, signal, targetModel, { thinking: false });
-          summaryText = stripThinkingTags(rawSummary).trim();
+          const segmentBlocks: string[] = [];
+          for (const seg of plan) {
+              if (signal.aborted) {
+                  const abortErr: any = new Error('AbortError');
+                  abortErr.name = 'AbortError';
+                  throw abortErr;
+              }
+              const groupMsgs = sliceToCompress.slice(seg.startIndex, seg.endIndex + 1);
+              if (groupMsgs.length === 0) continue;
+              if (seg.action === 'keep') {
+                  const verbatim = groupMsgs
+                      .map(m => `### ${m.role.toUpperCase()}\n${abbreviateLargeBlocks(extractMsgText(m)).trim()}`)
+                      .join('\n\n');
+                  segmentBlocks.push(`#### [PRESERVED ${seg.startIndex}-${seg.endIndex}]${seg.reason ? ` (${seg.reason})` : ''}\n${verbatim}`);
+              } else {
+                  const compressed = await summarizeGroup(groupMsgs);
+                  segmentBlocks.push(`#### [COMPRESSED ${seg.startIndex}-${seg.endIndex}]${seg.reason ? ` (${seg.reason})` : ''}\n${compressed.trim() || '_(no content)_'}`);
+              }
+          }
+          summaryText = segmentBlocks.join('\n\n');
       } catch (err: any) {
           if (signal.aborted || err?.name === 'AbortError' || err?.message === 'AbortError') {
               throw err;
           }
-          this.log(`[Context Compression] LLM history summarization fallback triggered: ${err?.message}`, 'WARN');
+          this.log(`[Context Compression] Plan-aware summarization fallback triggered: ${err?.message}`, 'WARN');
+      }
+
+      // Safety net: if the agentic path yields nothing usable, fall back to whole/chunk summarization.
+      if (!summaryText.trim()) {
+          try {
+              const transcript = (preservedSpine ? `### PRESERVED FACTS (must be retained in the summary)\n${preservedSpine}\n\n` : '')
+                  + sliceToCompress
+                      .map(m => `### ${m.role.toUpperCase()}\n${abbreviateLargeBlocks(extractMsgText(m)).trim()}`)
+                      .join('\n\n');
+              if (transcript.length <= chunkChars) {
+                  summaryText = await this.summarizeChunkWithTimeout(transcript, signal, targetModel, summarizeTimeoutMs);
+              } else {
+                  const chunkSummaries: string[] = [];
+                  const totalChunks = Math.ceil(transcript.length / chunkChars);
+                  let offset = 0;
+                  let chunkIdx = 0;
+                  while (offset < transcript.length) {
+                      if (signal.aborted) break;
+                      const end = Math.min(transcript.length, offset + chunkChars);
+                      try {
+                          const s = await this.summarizeChunkWithTimeout(transcript.substring(offset, end), signal, targetModel, summarizeTimeoutMs);
+                          if (s.trim()) chunkSummaries.push(`#### Segment ${chunkIdx + 1}/${totalChunks}\n${s.trim()}`);
+                      } catch (ce: any) {
+                          if (signal.aborted || ce?.name === 'AbortError') throw ce;
+                          this.log(`[Context Compression] Fallback segment failed: ${ce?.message}`, 'WARN');
+                      }
+                      offset = end;
+                      chunkIdx++;
+                  }
+                  summaryText = chunkSummaries.join('\n\n');
+              }
+          } catch (e2: any) {
+              if (signal.aborted || e2?.name === 'AbortError') throw e2;
+              this.log(`[Context Compression] Fallback summarization failed: ${e2?.message}`, 'WARN');
+          }
       }
 
       if (!summaryText) {
-          summaryText = sliceToCompress
+          const recentOneLiners = sliceToCompress
+              .slice(-8)
               .map(m => {
                   const txt = extractMsgText(m).replace(/\s+/g, ' ').trim();
-                  return `- **${m.role.toUpperCase()}**: ${txt.substring(0, 180)}${txt.length > 180 ? '...' : ''}`;
+                  return `- **${m.role.toUpperCase()}**: ${txt.substring(0, 160)}${txt.length > 160 ? '...' : ''}`;
               })
-              .slice(-10)
               .join('\n');
+          summaryText = `_(LLM summarization unavailable - structured fallback)_\n${recentOneLiners}`;
+      }
+
+      // Guarantee the objective, structure and decisions survive regardless of summary quality.
+      if (preservedSpine) {
+          summaryText = `### PRESERVED STATE (authoritative - objective & structure retained)\n${preservedSpine}\n\n### NARRATIVE SUMMARY\n${summaryText}`;
       }
 
       let scratchpadRef = '';

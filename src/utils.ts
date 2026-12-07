@@ -312,6 +312,7 @@ export interface DiscussionCapabilities {
 
     multiAgentMode?: boolean;
     multiAgentMaxRounds?: number;
+    multiAgentMaxParallel?: number;
     multiAgentBuildOnSite?: boolean;
 
     includeGitInfo?: boolean;

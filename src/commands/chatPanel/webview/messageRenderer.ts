@@ -26,6 +26,7 @@ import { oneDark } from "@codemirror/theme-one-dark";
 
 // 🛠️ PLUGINS REGISTRY
 import { registerPlugin, pluginRegistry, PluginContext } from './pluginSystem.js';
+import { initSubAgentPanel } from './plugins/subAgentPlugin.js';
 import { contextExpansionPlugin } from './plugins/contextExpansionPlugin.js';
 import { projectMemoryPlugin } from './plugins/projectMemoryPlugin.js';
 import { milestonePlugin } from './plugins/milestonePlugin.js';
@@ -97,6 +98,7 @@ export function ensurePluginsInitialized() {
             registerPlugin(p);
         }
     });
+    try { initSubAgentPanel(); } catch { /* panel is optional; never block rendering */ }
     if (pluginRegistry.length > 0) {
         pluginsInitialized = true;
     }

@@ -1498,6 +1498,7 @@ window.addEventListener('paste', (e: ClipboardEvent) => {
                 enableSTT: (document.getElementById('cap-enableSTT') as HTMLInputElement)?.checked ?? true,
                 multiAgentMode: (document.getElementById('cap-multiAgentMode') as HTMLInputElement)?.checked ?? false,
                 multiAgentMaxRounds: Math.max(1, parseInt((document.getElementById('cap-multiAgentMaxRounds') as HTMLInputElement)?.value || '5', 10) || 5),
+            multiAgentMaxParallel: Math.max(1, Math.min(8, parseInt((document.getElementById('cap-multiAgentMaxParallel') as HTMLInputElement)?.value || '3', 10) || 3)),
                 multiAgentBuildOnSite: (document.getElementById('cap-multiAgentBuildOnSite') as HTMLInputElement)?.checked ?? false,
                 herdMode: dom.capHerdMode?.checked ?? false,
                 herdParallelGeneration: dom.capHerdParallelGeneration?.checked ?? false,

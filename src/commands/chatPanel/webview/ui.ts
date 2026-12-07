@@ -2419,6 +2419,10 @@ export class BadgesBinder {
                     <label for="hud-multi-agent-rounds" style="margin: 0; opacity: 0.85;">Sub-Agent Max Rounds</label>
                     <input type="number" id="hud-multi-agent-rounds" min="1" max="20" value="${caps.multiAgentMaxRounds || 5}" style="width: 48px; height: 20px; text-align: center; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border); border-radius: 4px; font-size: 11px;">
                 </div>
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+                    <label for="hud-multi-agent-parallel" style="margin: 0; opacity: 0.85;">Max Parallel Agents</label>
+                    <input type="number" id="hud-multi-agent-parallel" min="1" max="8" value="${caps.multiAgentMaxParallel || 3}" style="width: 48px; height: 20px; text-align: center; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border); border-radius: 4px; font-size: 11px;">
+                </div>
                 <div class="hud-opt-row" style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 0; cursor: pointer;">
                     <span style="opacity: 0.85;">Build Persona On-Site</span>
                     <label class="switch" style="width: 26px; height: 14px; margin: 0; flex-shrink: 0; cursor: pointer;">
@@ -2536,6 +2540,21 @@ export class BadgesBinder {
                 vscode.postMessage({
                     command: 'updateDiscussionCapabilitiesPartial',
                     partial: { multiAgentMaxRounds: val }
+                });
+            };
+        }
+
+        const maParallelInp = menu.querySelector('#hud-multi-agent-parallel') as HTMLInputElement | null;
+        if (maParallelInp) {
+            maParallelInp.onclick = (e) => e.stopPropagation();
+            maParallelInp.onchange = (e) => {
+                e.stopPropagation();
+                const val = Math.max(1, Math.min(8, parseInt(maParallelInp.value, 10) || 3));
+                maParallelInp.value = String(val);
+                if (state.capabilities) state.capabilities.multiAgentMaxParallel = val;
+                vscode.postMessage({
+                    command: 'updateDiscussionCapabilitiesPartial',
+                    partial: { multiAgentMaxParallel: val }
                 });
             };
         }
@@ -6338,9 +6357,13 @@ export function populateWizardModelSelect(models?: any[], selectedModel?: string
     wizardModelSelect.innerHTML = '';
 
     const modelList = (models && models.length > 0) ? models : ((state as any).models || []);
+    // Prefer any explicitly provided model, then the configured DEFAULT model profile,
+    // and only fall back to the currently-active model. This ensures a brand-new
+    // discussion selects the default profile instead of the first/active model.
+    const defaultModelName = (state as any).defaultModelName || '';
     const targetModel = (prevSelected && modelList.some((m: any) => (m.id || m) === prevSelected))
         ? prevSelected
-        : (selectedModel || state.currentModelName || '');
+        : (selectedModel || defaultModelName || state.currentModelName || '');
 
     if (modelList.length > 0) {
         const serverGroups = new Map<string, any[]>();

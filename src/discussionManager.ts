@@ -288,8 +288,11 @@ export class DiscussionManager {
 
         // Check if the model has a bound optimal temperature setting
         const config = vscode.workspace.getConfiguration('lollmsVsCoder');
+        // A brand-new discussion must start with the configured DEFAULT model profile,
+        // never the last-used model nor the first entry of the model list.
+        const configuredDefaultModel = config.get<string>('modelName') || '';
         const lastUsedModel = this.context.globalState.get<string>('lollms_last_used_model');
-        const defaultModel = lastUsedModel || config.get<string>('modelName') || '';
+        const defaultModel = configuredDefaultModel || lastUsedModel || '';
         const optimalSettings = config.get<Record<string, { enableTemperature: boolean, temperature?: number }>>('modelOptimalSettings') || {};
         const rawModelName = defaultModel.includes('::') ? defaultModel.split('::')[1] : defaultModel;
         const bound = optimalSettings[defaultModel] || optimalSettings[rawModelName];
@@ -312,7 +315,7 @@ export class DiscussionManager {
             timestamp: Date.now(),
             groupId,
             plan: null,
-            model: lastUsedModel || undefined,
+            model: defaultModel || undefined,
             capabilities: caps,
             personalityId: activePersonality,
             importedSkills: [],

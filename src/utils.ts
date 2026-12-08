@@ -4,6 +4,7 @@ import * as os from 'os';
 import { MemoryManager } from './memoryManager';
 import { execSync } from 'child_process';
 import { PromptTemplates } from './promptTemplates';
+import { Logger } from './logger';
 import * as crypto from 'crypto';
 
 export function stripLibrarianReferences(text: string): string {
@@ -247,6 +248,9 @@ export {
 } from './registries/profiles';
 
 export interface DiscussionCapabilities {
+    profileType?: 'vibe' | 'agentic';
+    workerType?: 'builder' | 'worker';
+    sparqlEnabled?: boolean;
     generationFormats: {
         fullFile: boolean;
         partialFormat: 'aider' | 'diff';
@@ -526,7 +530,7 @@ export function isValidFilePath(filePath: string, options?: { allowExtensionless
 function isPureToolCallWrapperTagLine(trimmed: string): boolean {
     if (!trimmed || trimmed.length < 3) return false;
     if (trimmed[0] !== '<' || trimmed[trimmed.length - 1] !== '>') return false;
-    return /^<\/?(?:(?:\uFF5C|\|)DSML(?:\uFF5C|\|)\s*)?(?:parameter|invoke|tool_call|tool_use|function_call|function_calls|tool|antml:parameter|antml:invoke|antml:function_calls|antml:tool_call|antml:tool_use)(?:\s[^<>]*)?\/?>$/i.test(trimmed);
+    return /^<\/?(?:(?:\uFF5C|\|)DSML(?:\uFF5C|\|)\s*)?(?:parameter|invoke|tool_call|tool_use|function_call|function_calls|tool|antml:parameter|antml:invoke|antml:function_calls|antml:tool_call|antml:tool_use|calls|call)(?:\s[^<>]*)?\/?>$/i.test(trimmed);
 }
 
 /**
@@ -552,7 +556,10 @@ export function stripToolCallWrapperArtifacts(text: string): string {
         }
         out.push(line);
     }
-    return out.join('\n');
+    const joined = out.join('\n');
+    // Defensive: strip any residual DSML tool-call sentinel tokens (fullwidth/pipe bars)
+    // that leaked from the provider into script bodies (prevents SyntaxError in temp scripts).
+    return joined.replace(/[\uFF5C|]\s*DSML[\uFF5C|][^\n]*?calls?\s*>/gi, '').replace(/\n?[\uFF5C|]DSML[\uFF5C|][^\n]*/gi, '');
 }
 
 export function sanitizeAiderMarkers(text: string): string {
@@ -1346,6 +1353,21 @@ You are STRICTLY FORBIDDEN from using colon-delimited markdown backticks (like \
     // --- WORKER BASE PROMPT INITIALIZATION ---
     let finalizedBasePrompt = basePrompt;
 
+    if (capabilities?.sparqlEnabled !== false) {
+        finalizedBasePrompt += `
+### 📊 SPARQL-FIRST ARCHITECTURAL SCOUTING (MANDATORY)
+The SPARQL code-graph engine is LIVE and indexes the WHOLE codebase. Treat it as your PRIMARY way to understand architecture — BEFORE \`<grep>\`, BEFORE reading many files, and INSTEAD OF writing custom scripts.
+- **Default rule**: To locate a class, function, method, import, call site, dependency, or file, ask the graph FIRST via the native \`query_architecture\` tool (XML: \`<query_architecture>...</query_architecture>\`). Use \`<grep>\` / \`<peek_files>\` / \`<show_symbol>\` only to CONFIRM or inspect a specific hit the graph pointed you to.
+- **Structured questions → no raw SPARQL needed**: use \`query_type="outline"\` (file/symbol outline), \`query_type="dependencies"\` (what a file imports/requires), or \`query_type="usages"\` (where a symbol is called), passing the target path/symbol in \`target\`.
+- **Ad-hoc questions → SPARQL-lite**: pass \`query_type="sparql"\` with a SELECT/ASK/CONSTRUCT query in \`target\`. Ontology: types \`s:File\`, \`s:Class\`, \`s:Function\`, \`s:Method\`; predicates include \`s:type\`, \`s:name\`, \`s:path\`, \`s:signature\`, \`s:docstring\`, \`s:linesCount\`, plus relationship edges. Examples:
+  - Classes: \`SELECT ?c ?name WHERE { ?c s:type s:Class . ?c s:name ?name }\`
+  - Functions in a module: \`SELECT ?f ?name WHERE { ?f s:type s:Function . ?f s:path ?p . FILTER(CONTAINS(?p, "auth")) . ?f s:name ?name }\`
+  - Find symbol by name: \`SELECT ?x ?name WHERE { ?x s:name ?name . FILTER(CONTAINS(LCASE(?name), "render")) }\`
+- **HARD PROHIBITION**: NEVER write or execute Python/Node/bash scripts (or ad-hoc shell commands) to emulate SPARQL, build RDF triples, or regex-parse the tree to answer an architecture question. If this graph is active, a custom script is ALWAYS the wrong tool. Answer only from real \`query_architecture\` results.
+- **Iterate**: run several graph queries until you have the full picture, THEN add/edit files.
+`;
+    }
+
     // --- CONDITIONAL WEB SEARCH DEACTIVATION ---
     if (capabilities?.webSearch === false) {
         finalizedBasePrompt = finalizedBasePrompt
@@ -1396,14 +1418,14 @@ You are operating under strict **Agentic Engineering** constraints to prevent Th
     ### 🪶 SPARSE MODE (APPEND-ONLY KV CACHE)
     - Use \`<get_tree />\` (or \`<get_tree path="subdir" />\`) and \`<show_file path="..." mode="full|symbols" ... />\` to explore and accumulate context in append-only conversation turns.
     - Deliver code changes directly in \`<file path="..." action="write|patch|update_symbol|delete_code">\` tags after inspecting the target file via \`<show_file>\`.
-    - **If a Fix Fails in One Go**: Automatically instrument the code with \`[LOLLMS_DEBUG]\` logs to test your hypothesis and emit a \`<user_instruction title="..." type="instrumentation" hypothesis="...">\` block telling the user how to run and what output to report back.
+    - **REFLEX: If a Fix Fails in One Go / Bug Is Runtime-Only**: Do NOT guess across rounds. Immediately add \`[LOLLMS_DEBUG]\` logs, rebuild if needed, and END the turn with a \`<user_instruction title="..." type="instrumentation" hypothesis="...">\` asking the user how to run/reproduce and which exact log lines to paste back.
     `;
     } else if (!useLibrarian && !isExport && !isAutonomous && !isBuilder && promptType !== 'surgical_agent' && !isDynamic) {
         operationalMandate = `
     ### 🛡️ DIRECT IMPLEMENTATION & PHASED CONTEXT
     - Deliver the implementation directly in <file> tags.
     - **Work in Phases (Prevent Context Loops)**: Never try to load all files at once. Load only a small subset (1–3 files) per phase via \`<add_files_to_context>\` / \`<unmute_files>\`, release finished files with \`<mute_files>\` before loading more, and use \`<show_symbol>\` / \`<peek_files>\` / \`<load_structure>\` for targeted lookups.
-    - **If a Fix Fails in One Go**: Automatically instrument the code with \`[LOLLMS_DEBUG]\` logs to test your hypothesis and emit a \`<user_instruction title="..." type="instrumentation" hypothesis="...">\` block telling the user how to run and what output to report back.
+    - **REFLEX: If a Fix Fails in One Go / Bug Is Runtime-Only**: Do NOT guess across rounds. Immediately add \`[LOLLMS_DEBUG]\` logs, rebuild if needed, and END the turn with a \`<user_instruction title="..." type="instrumentation" hypothesis="...">\` asking the user how to run/reproduce and which exact log lines to paste back.
     `;
     } else if (isExport) {
         operationalMandate = `
@@ -1426,6 +1448,7 @@ You are operating under strict **Agentic Engineering** constraints to prevent Th
 
         const sparqlDynamicRule = isSparqlActive ? `
     ### 🧱 LIGHTWEIGHT ARCHITECTURAL EXPLORATION (MANDATORY ORDER OF OPERATIONS)
+    - **DIRECT SPARQL TOOL ROUTING**: If the user asks to use SPARQL tools or analyze code with SPARQL, your FIRST action MUST be \`<query_architecture>SELECT ... WHERE { ... }</query_architecture>\`. NEVER create or execute a Python/Node script to emulate SPARQL, build RDF triples, or parse source files for this request. After receiving the tool result, issue additional architecture queries as needed and answer from those results.
     - **SPARQL FIRST**: When asked to locate classes, verify imports, check method signatures, or find where a function is called, you **MUST** use the \`<query_architecture>\` tag to perform a fast, token-efficient SPARQL-lite query on the codebase map first.
     - **NO PREMATURE CONTEXT BLOAT**: Do **NOT** use \`<add_files_to_context>\` to search for definitions. Adding files with full contents uses your token budget. Use SPARQL queries to inspect the ontology nodes first, and only add files via \`<add_files_to_context>\` when you are 100% sure you need to edit or review their detailed inner logic.
 ` : "";
@@ -2535,7 +2558,8 @@ export function extractFileBlocks(text: string): ExtractedFileBlock[] {
                             openBlock = {
                                 start: lineStart + col,
                                 bodyStart: lineStart + col + nextOpenMatch[0].length,
-                                attrStr: nextOpenMatch[1] || ''
+                                attrStr: nextOpenMatch[1] || '',
+                                startedAtLineStart: !seenNonWhitespace
                             };
                             inAiderHunk = false;
                             col += nextOpenMatch[0].length;
@@ -2557,6 +2581,7 @@ export function extractFileBlocks(text: string): ExtractedFileBlock[] {
                             start: wrapper ? wrapper.start : lineStart + col,
                             bodyStart: lineStart + col + openMatch[0].length,
                             attrStr: openMatch[1] || '',
+                            startedAtLineStart: !seenNonWhitespace,
                             wrapperFence: wrapper
                         };
                         inAiderHunk = false;

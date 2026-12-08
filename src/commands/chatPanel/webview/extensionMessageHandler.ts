@@ -3537,6 +3537,13 @@ export async function handleExtensionMessage(event: MessageEvent) {
                     // Support SPARQL block spinner and results rendering resolution
                     const sparqlBlock = document.getElementById(message.blockIndex) as HTMLElement;
                     if (sparqlBlock && sparqlBlock.classList.contains('sparql-block')) {
+                        const status = sparqlBlock.querySelector('.sparql-execution-status') as HTMLElement | null;
+                        if (status) {
+                            status.style.color = message.success ? 'var(--vscode-charts-green)' : 'var(--vscode-charts-red)';
+                            status.innerHTML = message.success
+                                ? '<i class="codicon codicon-check"></i> Query execution completed.'
+                                : '<i class="codicon codicon-error"></i> Query execution failed.';
+                        }
                         // Unlock all action buttons
                         sparqlBlock.querySelectorAll('.run-local-sparql-btn, .run-reprompt-sparql-btn').forEach((btn: any) => {
                             btn.disabled = false;

@@ -272,7 +272,7 @@ try {
 
 const sanitizer = typeof DOMPurify === 'function' ? (DOMPurify as any)(window) : DOMPurify;
 const SANITIZE_CONFIG = {
-    ADD_TAGS: ['iframe', 'script', 'style', 'button', 'i', 'span', 'details', 'summary', 'b', 'strong', 'code', 'pre', 'ul', 'ol', 'li', 'div', 'input', 'textarea', 'select', 'option', 'label'],
+    ADD_TAGS: ['iframe', 'script', 'style', 'button', 'i', 'span', 'details', 'summary', 'b', 'strong', 'code', 'pre', 'ul', 'ol', 'li', 'div', 'input', 'textarea', 'select', 'option', 'label', 'svg', 'path', 'circle'],
     ADD_ATTR: [
         'target', 'allow', 'allowfullscreen', 'frameborder', 'scrolling', 
         'onclick', 'data-value', 'data-type', 'data-message-id', 'data-pid',
@@ -281,7 +281,7 @@ const SANITIZE_CONFIG = {
         'data-block-index', 'data-raw-code', 'data-code', 'data-lang', 'data-hunk-index', 'data-idx', 'data-closed',
         'data-base', 'data-label', 'data-branch', 'data-files-count', 'data-raw-instruction', 'data-title',
         'data-start-ms', 'data-form-id', 'data-group', 'data-question-name', 'data-question-label', 'type', 'name', 'value', 'checked', 'placeholder', 'selected', 'rows',
-        'open', 'style'
+        'open', 'style', 'viewBox', 'd', 'cx', 'cy', 'r', 'fill', 'stroke', 'stroke-width', 'stroke-dasharray', 'stroke-dashoffset', 'stroke-linecap', 'stroke-linejoin', 'pathLength', 'aria-hidden', 'width', 'height'
     ],
     // IMPORTANT: Allow all classes for our custom UI blocks
     ADD_CLASSES: { 
@@ -2865,7 +2865,12 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
     if (bodyZone &&
         bodyZone.getAttribute('data-last-source-text') === sourceText &&
         bodyZone.getAttribute('data-last-is-final') === String(isFinal)) {
-        return;
+        // Never short-circuit when a harness-stats dashboard is due but absent from the DOM,
+        // otherwise the collapsible stats panel silently fails to appear at end-of-turn.
+        const statsDue = /<harness_stats\b/i.test(sourceText);
+        if (!statsDue || bodyZone.querySelector('.harness-stats-slot')) {
+            return;
+        }
     }
 
     // 2. EXTRACT VALID XML TAG PLUGINS (WITH FENCE, THINK, AND PROCESSING-BLOCK ISOLATION)
@@ -3311,6 +3316,11 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
             bodyZone.innerHTML = sanitized;
         }
 
+        // Defense-in-depth: strip orphaned closing-tag runs that leaked into text
+        // nodes (e.g. a closing code fence fused into `\`\`\`</div></details>`).
+        // DOMPurify keeps such escaped text verbatim, so we scrub it post-insert.
+        scrubLeakedClosers(bodyZone);
+
         // Secure Auto-render invocation for Math expressions (only when final and math delimiters exist)
 
         bodyZone.setAttribute('data-last-rendered-html', sanitized);
@@ -3359,11 +3369,28 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
     }
 
     // Render collapsed-by-default Harness Performance Stats & Execution Summary if present
-    const statsMatch = sourceText.match(/<harness_stats\s+data=(?:'([^']*)'|"([^"]*)")\s*\/?>/i)
-        || sourceText.match(/<harness_stats\s+data=['"]([\s\S]*?)['"]\s*\/?>/i);
-    if (isFinal && statsMatch) {
+    // Bulletproof extraction (index-based; robust to huge escaped payloads & regex edge cases)
+    let statsRawAttr = '';
+    {
+        const hsIdx = sourceText.indexOf('<harness_stats');
+        if (hsIdx !== -1) {
+            const afterTag = sourceText.slice(hsIdx);
+            const dq1 = afterTag.indexOf("data='");
+            const dq2 = afterTag.indexOf('data="');
+            let qStart = -1; let qChar = "'";
+            if (dq1 !== -1 && (dq2 === -1 || dq1 < dq2)) { qStart = dq1 + 6; qChar = "'"; }
+            else if (dq2 !== -1) { qStart = dq2 + 6; qChar = '"'; }
+            if (qStart !== -1) {
+                const qEnd = afterTag.indexOf(qChar, qStart);
+                if (qEnd !== -1) statsRawAttr = afterTag.slice(qStart, qEnd);
+            }
+        }
+    }
+    const statsMatch = statsRawAttr ? true : null;
+    if (statsMatch) {
         try {
-            const rawAttr = statsMatch[1] ?? statsMatch[2] ?? '';
+            if (bodyZone) bodyZone.querySelectorAll('.harness-stats-slot').forEach((n: any) => n.remove());
+            const rawAttr = statsRawAttr;
             const rawJson = rawAttr
                 .replace(/&lt;/g, '<')
                 .replace(/&gt;/g, '>')
@@ -3381,6 +3408,142 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
             const summaryRounds: any[] = Array.isArray(execSummary?.rounds) ? execSummary.rounds : [];
             const discComp = stats.discussionComparison || null;
             const objectiveText = typeof stats.objective === 'string' ? stats.objective.trim() : '';
+
+            // --- Turn Statistics: Activity Repartition (Scouting / Coding / Explaining) ---
+            let scoutR = 0, codeR = 0, explainR = 0, scoutTok = 0, codeTok = 0, explainTok = 0;
+            perRound.forEach((r: any) => {
+                const tok = (r.inputTokens || 0) + (r.outputTokens || 0);
+                if ((r.patchesCount || 0) > 0) { codeR++; codeTok += tok; }
+                else if ((r.scoutingCount || 0) > 0) { scoutR++; scoutTok += tok; }
+                else { explainR++; explainTok += tok; }
+            });
+            const actTotalTok = scoutTok + codeTok + explainTok;
+            const actUseTokens = actTotalTok > 0;
+            const segValue = (tok: number, rounds: number) => actUseTokens ? tok : rounds;
+            const segTotal = actUseTokens ? actTotalTok : (scoutR + codeR + explainR || 1);
+            const segPct = (v: number) => segTotal > 0 ? Math.round((v / segTotal) * 100) : 0;
+
+            const buildDonut = (segs: Array<{ label: string; value: number; color: string }>) => {
+                const total = segs.reduce((s, x) => s + x.value, 0) || 1;
+                const rr = 42; const circ = 2 * Math.PI * rr; let off = 0;
+                const arcs = segs.map(s => {
+                    const len = (s.value / total) * circ;
+                    const arc = `<circle cx="60" cy="60" r="${rr}" fill="none" stroke="${s.color}" stroke-width="16" stroke-dasharray="${len.toFixed(2)} ${(circ - len).toFixed(2)}" stroke-dashoffset="${(-off).toFixed(2)}" transform="rotate(-90 60 60)"><title>${s.label}: ${s.value.toLocaleString()} (${segPct(s.value)}%)</title></circle>`;
+                    off += len; return arc;
+                }).join('');
+                return `<svg width="120" height="120" style="display:block;">${arcs}<text x="60" y="58" text-anchor="middle" font-size="15" font-weight="700" fill="currentColor">${segTotal.toLocaleString()}</text><text x="60" y="73" text-anchor="middle" font-size="8" fill="currentColor" opacity="0.7">${actUseTokens ? 'tokens' : 'rounds'}</text></svg>`;
+            };
+            const activityDonutSvg = buildDonut([
+                { label: 'Scouting', value: segValue(scoutTok, scoutR), color: '#3498db' },
+                { label: 'Coding', value: segValue(codeTok, codeR), color: '#2ecc71' },
+                { label: 'Explaining', value: segValue(explainTok, explainR), color: '#f39c12' }
+            ]);
+            const activityLegend = [
+                { label: 'Scouting', color: '#3498db', tok: scoutTok, r: scoutR },
+                { label: 'Coding', color: '#2ecc71', tok: codeTok, r: codeR },
+                { label: 'Explaining', color: '#f39c12', tok: explainTok, r: explainR }
+            ].map(x => `<div style="display:flex; align-items:center; gap:6px; font-size:10.5px;">
+                <span style="display:inline-block; width:9px; height:9px; border-radius:2px; background:${x.color};"></span>
+                <span style="flex:1;">${x.label}</span>
+                <span style="opacity:0.85;">${x.tok.toLocaleString()} tok | ${x.r} round(s) | ${segPct(segValue(x.tok, x.r))}%</span>
+            </div>`).join('');
+            const activityRepartitionHtml = `
+                <div style="padding:10px 12px; border:1px solid var(--vscode-widget-border); border-radius:6px; background:var(--vscode-sideBar-background); display:flex; flex-direction:column; gap:8px;">
+                    <div style="font-size:11px; font-weight:700;"><i class="codicon codicon-pie-chart" style="color:var(--vscode-charts-orange);"></i> Activity Repartition (Scouting / Coding / Explaining)</div>
+                    <div style="display:flex; gap:14px; align-items:center; flex-wrap:wrap;">
+                        ${activityDonutSvg}
+                        <div style="flex:1; min-width:180px; display:flex; flex-direction:column; gap:5px;">${activityLegend}</div>
+                    </div>
+                </div>`;
+
+            // --- Turn Statistics: Generation vs Execution time split ---
+            let genMsTotal = 0, execMsTotal = 0;
+            perRound.forEach((r: any) => { genMsTotal += (r.generationMs || 0); execMsTotal += (r.executionMs || 0); });
+            const timeTotalMs = genMsTotal + execMsTotal;
+            const timeHasReal = timeTotalMs > 0;
+            const timeSegs = [
+                { label: 'Generation', ms: genMsTotal, color: '#9b59b6' },
+                { label: 'Execution', ms: execMsTotal, color: '#e67e22' }
+            ];
+            const buildTimeDonut = (segs: Array<{ label: string; ms: number; color: string }>, totalMs: number) => {
+                const total = totalMs || 1; const rr = 42; const circ = 2 * Math.PI * rr; let off = 0;
+                const arcs = segs.map(sg => { const len = (sg.ms / total) * circ; const a = `<circle cx="60" cy="60" r="${rr}" fill="none" stroke="${sg.color}" stroke-width="16" stroke-dasharray="${len.toFixed(2)} ${(circ - len).toFixed(2)}" stroke-dashoffset="${(-off).toFixed(2)}" transform="rotate(-90 60 60)"><title>${sg.label}: ${(sg.ms / 1000).toFixed(1)}s</title></circle>`; off += len; return a; }).join('');
+                return `<svg width="120" height="120" style="display:block;">${arcs}<text x="60" y="58" text-anchor="middle" font-size="14" font-weight="700" fill="currentColor">${(total / 1000).toFixed(1)}s</text><text x="60" y="73" text-anchor="middle" font-size="8" fill="currentColor" opacity="0.7">total</text></svg>`;
+            };
+            const timeDonutSvg = buildTimeDonut(timeSegs, timeTotalMs);
+            const timeLegend = timeSegs.map(sg => `<div style="display:flex; align-items:center; gap:6px; font-size:10.5px;"><span style="display:inline-block; width:9px; height:9px; border-radius:2px; background:${sg.color};"></span><span style="flex:1;">${sg.label}</span><span style="opacity:0.85;">${(sg.ms / 1000).toFixed(1)}s | ${timeTotalMs > 0 ? Math.round((sg.ms / timeTotalMs) * 100) : 0}%</span></div>`).join('');
+            const timeRepartitionHtml = `
+                <div style="padding:10px 12px; border:1px solid var(--vscode-widget-border); border-radius:6px; background:var(--vscode-sideBar-background); display:flex; flex-direction:column; gap:8px;">
+                    <div style="font-size:11px; font-weight:700;"><i class="codicon codicon-clock" style="color:var(--vscode-charts-purple);"></i> Generation vs Execution Time</div>
+                    <div style="display:flex; gap:14px; align-items:center; flex-wrap:wrap;">
+                        ${timeHasReal ? timeDonutSvg : '<div style="opacity:0.6; font-size:11px;">No timing data.</div>'}
+                        <div style="flex:1; min-width:180px; display:flex; flex-direction:column; gap:5px;">${timeLegend}</div>
+                    </div>
+                </div>`;
+            // --- Turn Statistics: Cumulative token usage over rounds ---
+            const cumRounds: Array<{ round: number; cumIn: number; cumOut: number; cumTot: number }> = [];
+            let cumIn = 0, cumOut = 0;
+            perRound.forEach((r: any) => {
+                cumIn += (r.inputTokens || 0);
+                cumOut += (r.outputTokens || 0);
+                cumRounds.push({ round: r.round, cumIn, cumOut, cumTot: cumIn + cumOut });
+            });
+            const maxCum = Math.max(1, ...cumRounds.map(p => p.cumTot));
+            const lineW = Math.max(260, cumRounds.length * 40 + 30);
+            const lineH = 130;
+            const padL = 42, padR = 10, padT = 10, padB = 22;
+            const plotW = lineW - padL - padR, plotH = lineH - padT - padB;
+            const cx = (i: number) => padL + (cumRounds.length > 1 ? (i / (cumRounds.length - 1)) * plotW : plotW / 2);
+            const cy = (v: number) => padT + plotH - (v / maxCum) * plotH;
+            const polyOf = (key: 'cumIn' | 'cumOut' | 'cumTot') => cumRounds.map((p, i) => `${cx(i).toFixed(1)},${cy(p[key]).toFixed(1)}`).join(' ');
+            const areaOf = cumRounds.length > 0
+                ? `${padL},${(padT + plotH).toFixed(1)} ${polyOf('cumTot')} ${(cx(cumRounds.length - 1)).toFixed(1)},${(padT + plotH).toFixed(1)}`
+                : '';
+            const cumDots = cumRounds.map((p, i) => `<circle cx="${cx(i).toFixed(1)}" cy="${cy(p.cumTot).toFixed(1)}" r="2.5" fill="#9b59b6"><title>R${p.round}: ${p.cumTot.toLocaleString()} tok cumulative</title></circle><text x="${cx(i).toFixed(1)}" y="${lineH - 6}" font-size="8.5" text-anchor="middle" fill="currentColor" opacity="0.7">R${p.round}</text>`).join('');
+            const cumGrid = [0, 0.25, 0.5, 0.75, 1].map(f => {
+                const y = (padT + plotH - f * plotH).toFixed(1);
+                return `<line x1="${padL}" y1="${y}" x2="${lineW - padR}" y2="${y}" stroke="currentColor" stroke-opacity="0.08" stroke-width="1"/><text x="${padL - 4}" y="${(+y + 3).toFixed(1)}" font-size="8" text-anchor="end" fill="currentColor" opacity="0.6">${Math.round(maxCum * f).toLocaleString()}</text>`;
+            }).join('');
+            const cumulativeSvg = cumRounds.length > 0 ? `
+                <svg width="${lineW}" height="${lineH}" style="display:block;">
+                    ${cumGrid}
+                    <polygon points="${areaOf}" fill="#9b59b6" fill-opacity="0.12"/>
+                    <polyline points="${polyOf('cumIn')}" fill="none" stroke="#3498db" stroke-width="1.5" stroke-dasharray="3 2"/>
+                    <polyline points="${polyOf('cumOut')}" fill="none" stroke="#2ecc71" stroke-width="1.5" stroke-dasharray="3 2"/>
+                    <polyline points="${polyOf('cumTot')}" fill="none" stroke="#9b59b6" stroke-width="2"/>
+                    ${cumDots}
+                </svg>` : '<div style="opacity:0.6; font-size:11px;">No per-round data.</div>';
+            const cumulativeChartHtml = `
+                <div style="padding:10px 12px; border:1px solid var(--vscode-widget-border); border-radius:6px; background:var(--vscode-sideBar-background); display:flex; flex-direction:column; gap:6px;">
+                    <div style="font-size:11px; font-weight:700; display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px;">
+                        <span><i class="codicon codicon-graph" style="color:var(--vscode-charts-purple);"></i> Token Consumption Over Rounds (cumulative)</span>
+                        <span style="font-size:9.5px; opacity:0.75;">solid purple = total | dashed blue = input | dashed green = output</span>
+                    </div>
+                    <div style="overflow-x:auto;">${cumulativeSvg}</div>
+                </div>`;
+
+            // --- Turn Statistics: Round budget + context occupancy gauges ---
+            const roundsUsed = execSummary?.totalRounds || stats.rounds || perRound.length || 0;
+            const roundLimit = execSummary?.maxRoundsLimit || roundsUsed || 1;
+            const budgetPct = roundLimit > 0 ? Math.min(100, Math.round((roundsUsed / roundLimit) * 100)) : 100;
+            const hitCap = execSummary?.stoppedByMaxRounds === true || roundsUsed >= roundLimit;
+            const budgetColor = hitCap ? 'var(--vscode-charts-orange)' : 'var(--vscode-charts-green)';
+            const ctxTok = Number(discComp?.activeContextTokens) || 0;
+            const ctxWin = Number(discComp?.contextWindowSize) || 128000;
+            const ctxPct = ctxWin > 0 ? Math.min(100, Math.round((ctxTok / ctxWin) * 100)) : 0;
+            const ctxColor = ctxPct >= 85 ? 'var(--vscode-charts-red)' : (ctxPct >= 60 ? 'var(--vscode-charts-orange)' : 'var(--vscode-charts-blue)');
+            const budgetGaugeHtml = `
+                <div style="padding:10px 12px; border:1px solid var(--vscode-widget-border); border-radius:6px; background:var(--vscode-sideBar-background); display:flex; flex-direction:column; gap:10px;">
+                    <div style="font-size:11px; font-weight:700;"><i class="codicon codicon-dashboard" style="color:${budgetColor};"></i> Budget &amp; Context Gauges</div>
+                    <div style="display:flex; flex-direction:column; gap:3px;">
+                        <div style="display:flex; justify-content:space-between; font-size:9.5px; opacity:0.8;"><span>Round Budget${hitCap ? ' - <strong style="color:var(--vscode-charts-orange);">LIMIT REACHED</strong>' : ''}</span><span>${roundsUsed} / ${roundLimit} rounds</span></div>
+                        <div style="width:100%; height:8px; border-radius:4px; overflow:hidden; background:rgba(128,128,128,0.2);"><div style="width:${budgetPct}%; height:100%; background:${budgetColor};"></div></div>
+                    </div>
+                    <div style="display:flex; flex-direction:column; gap:3px;">
+                        <div style="display:flex; justify-content:space-between; font-size:9.5px; opacity:0.8;"><span>Active Context Occupancy</span><span>${ctxTok.toLocaleString()} / ${ctxWin.toLocaleString()} tok (${ctxPct}%)</span></div>
+                        <div style="width:100%; height:8px; border-radius:4px; overflow:hidden; background:rgba(128,128,128,0.2);"><div style="width:${ctxPct}%; height:100%; background:${ctxColor};"></div></div>
+                    </div>
+                </div>`;
 
             const barsSvg = perRound.map((r, i) => {
                 const inPct = Math.round(((r.inputTokens || 0) / maxTok) * 100);
@@ -3463,7 +3626,7 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
             if (hasSummaryTab) {
                 const roundCardsHtml = summaryRounds.map(r => {
                     const badges: string[] = [];
-                    if (Array.isArray(r.patchesApplied) && r.patchesApplied.length > 0) badges.push(`📝 ${r.patchesApplied.length} file(s) patched`);
+                    if (Array.isArray(r.patchesApplied) && r.patchesApplied.length > 0) { const uniq = new Set(r.patchesApplied); badges.push(`${uniq.size} file(s) touched`); }
                     if (Array.isArray(r.patchesFailed) && r.patchesFailed.length > 0) badges.push(`❌ ${r.patchesFailed.length} failed`);
                     if (Array.isArray(r.blockedFiles) && r.blockedFiles.length > 0) badges.push(`🛡️ ${r.blockedFiles.length} blocked`);
                     if (Array.isArray(r.scoutingActions) && r.scoutingActions.length > 0) badges.push(`🔍 ${r.scoutingActions.length} scouting/tool action(s)`);
@@ -3504,6 +3667,27 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
                     </div>`;
                 }).join('');
 
+                // Aggregate flat list of every unique file touched across all rounds this turn
+                const touchedMap = new Map();
+                summaryRounds.forEach((r: any) => {
+                    (Array.isArray(r.patchesApplied) ? r.patchesApplied : []).forEach((fp: string) => {
+                        if (!fp) return;
+                        const arr = touchedMap.get(fp) || [];
+                        if (!arr.includes(r.round)) arr.push(r.round);
+                        touchedMap.set(fp, arr);
+                    });
+                });
+                let touchedFilesHtml = '';
+                if (touchedMap.size > 0) {
+                    const rows = Array.from(touchedMap.entries()).map(([fp, rds]: any) =>
+                        `<div><code>${escapeHtml(fp)}</code> <span style="opacity:0.65;">- round(s) ${rds.map((n: number) => 'R' + n).join(', ')}</span></div>`).join('');
+                    touchedFilesHtml = `
+                    <div style="padding:8px 10px; border:1px solid var(--vscode-widget-border); border-radius:4px; background:var(--vscode-sideBar-background); display:flex; flex-direction:column; gap:4px;">
+                        <div style="font-size:11px; font-weight:700;"><i class="codicon codicon-files" style="color:var(--vscode-charts-green);"></i> Files Touched This Turn (${touchedMap.size})</div>
+                        <div style="display:flex; flex-direction:column; gap:2px; font-size:10.5px; line-height:1.45;">${rows}</div>
+                    </div>`;
+                }
+
                 const kpiLine = execSummary ? [
                     `<span><strong>${execSummary.totalRounds || stats.rounds}</strong> Round(s)</span>`,
                     `<span><strong>${execSummary.totalApplied || 0}</strong> Patch(es) Applied</span>`,
@@ -3516,6 +3700,7 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
                 <div class="stats-tab-pane stats-pane-summary" style="display:none; flex-direction:column; gap:8px;">
                     ${objectiveText ? `<div style="padding:8px 10px; border-left:3px solid var(--vscode-charts-blue); background:var(--vscode-sideBar-background); border-radius:4px; font-size:11px;"><strong>🎯 Task Objective:</strong> ${escapeHtml(objectiveText)}</div>` : ''}
                     ${kpiLine ? `<div style="font-size:11px; padding:4px 8px; border-radius:4px; background:var(--vscode-editor-inactiveSelectionBackground);">${kpiLine}</div>` : ''}
+                    ${touchedFilesHtml}
                     <div style="display:flex; flex-direction:column; gap:6px; max-height:320px; overflow-y:auto;">
                         ${roundCardsHtml || '<div style="opacity:0.6; font-size:11px;">No round actions recorded.</div>'}
                     </div>
@@ -3536,7 +3721,12 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
             }
 
             const detailsId = `harness-stats-${messageId}`;
-            const wasOpen = preservedOpenStates.get(detailsId) === true;
+            let wasOpen = false;
+            try {
+                const existingStatsDetails = bodyZone.querySelector('details#' + (typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(detailsId) : detailsId)) as HTMLDetailsElement | null;
+                wasOpen = existingStatsDetails ? existingStatsDetails.open : false;
+            } catch {}
+
 
             statsSlot.innerHTML = `
             <details class="harness-stats-collapsible" id="${detailsId}" ${wasOpen ? 'open' : ''} style="margin-top:8px; border:1px solid var(--vscode-widget-border); border-radius:6px; background:var(--vscode-editor-background);">
@@ -3554,8 +3744,14 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
                     </div>
                     <div class="stats-tab-pane stats-pane-charts" style="display:flex; flex-direction:column; gap:10px; overflow-x:auto;">
                         ${comparisonHtml}
-                        <div>
-                            <div style="font-size:10px; opacity:0.75; margin-bottom:4px;">Per-Round Tokens (Blue = Input · Green = Output)</div>
+                        ${budgetGaugeHtml}
+                        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:10px;">
+                            ${activityRepartitionHtml}
+                            ${timeRepartitionHtml}
+                            ${cumulativeChartHtml}
+                        </div>
+                        <div style="padding:10px 12px; border:1px solid var(--vscode-widget-border); border-radius:6px; background:var(--vscode-sideBar-background);">
+                            <div style="font-size:10px; opacity:0.75; margin-bottom:4px;">Per-Round Tokens (Blue = Input Green = Output)</div>
                             <svg width="${svgWidth}" height="122" style="display:block;">${barsSvg}</svg>
                         </div>
                     </div>
@@ -3663,7 +3859,52 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
                         return `<div class="round-card"><h3>Round ${r.round}</h3><ul>${lis.join('') || '<li>Completed</li>'}</ul></div>`;
                     }).join('')
                     : '';
-                const htmlDoc = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Harness Stats & Execution Summary</title><style>body{font-family:sans-serif;padding:24px;line-height:1.5;}table{border-collapse:collapse;width:100%;margin-top:16px;}th,td{border:1px solid #ccc;padding:8px;text-align:left;}.box{padding:10px 14px;border:1px solid #ddd;border-left:4px solid #3498db;border-radius:4px;margin:10px 0;background:#f9f9f9;}.round-card{padding:8px 12px;border:1px solid #ddd;border-radius:4px;margin:8px 0;}.round-card h3{margin:0 0 6px 0;font-size:14px;}code{background:#eee;padding:1px 4px;border-radius:3px;}@media print{.no-print{display:none;}}</style></head><body><button class="no-print" onclick="window.print()">Print / Save as PDF</button><h1>Harness Performance &amp; Execution Report</h1>${exportObjectiveHtml}<p><strong>Rounds:</strong> ${stats.rounds} | <strong>Task Tokens:</strong> ${(stats.totalTokens || 0).toLocaleString()} (${(stats.totalInputTokens || 0).toLocaleString()} in / ${(stats.totalOutputTokens || 0).toLocaleString()} out) | <strong>Duration:</strong> ${totalSec}s</p>${exportCompHtml}<svg width="${svgWidth}" height="122">${barsSvg}</svg>${exportRoundsHtml}<h2>📈 Per-Round Metrics</h2><table><thead><tr><th>Round</th><th>Input</th><th>Output</th><th>Time</th><th>Scout/Patch</th></tr></thead><tbody>${tableRows}</tbody></table></body></html>`;
+                const htmlDoc = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Harness Performance & Execution Report</title><style>
+body{font-family:-apple-system,Segoe UI,sans-serif;padding:24px;line-height:1.5;color:#222;background:#fff;}
+.tabs{display:flex;gap:6px;margin:16px 0;border-bottom:1px solid #ddd;flex-wrap:wrap;}
+.tab{padding:6px 14px;border:1px solid #ddd;border-bottom:none;border-radius:6px 6px 0 0;background:#f5f5f5;cursor:pointer;font-size:13px;}
+.tab.active{background:#fff;font-weight:700;}
+.pane{display:none;}
+.pane.active{display:block;}
+table{border-collapse:collapse;width:100%;margin-top:16px;}
+th,td{border:1px solid #ccc;padding:6px 8px;text-align:left;font-size:12px;}
+.box{padding:10px 14px;border:1px solid #ddd;border-left:4px solid #3498db;border-radius:4px;margin:10px 0;background:#f9f9f9;}
+.round-card{padding:8px 12px;border:1px solid #ddd;border-radius:4px;margin:8px 0;}
+.round-card h3{margin:0 0 6px 0;font-size:14px;}
+code{background:#eee;padding:1px 4px;border-radius:3px;}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px;}
+.chartcard{padding:12px;border:1px solid #ddd;border-radius:6px;background:#fafafa;}
+.chartcard h4{margin:0 0 8px 0;font-size:13px;}
+@media print{.no-print{display:none;} .pane{display:block !important;}}
+</style></head><body>
+<button class="no-print" onclick="window.print()" style="padding:6px 12px;cursor:pointer;">Print / Save as PDF</button>
+<h1>Harness Performance &amp; Execution Report</h1>
+${exportObjectiveHtml}
+<p><strong>Rounds:</strong> ${stats.rounds} | <strong>Task Tokens:</strong> ${(stats.totalTokens || 0).toLocaleString()} (${(stats.totalInputTokens || 0).toLocaleString()} in / ${(stats.totalOutputTokens || 0).toLocaleString()} out) | <strong>Duration:</strong> ${totalSec}s</p>
+<div class="tabs no-print">
+  <button class="tab active" data-tab="charts">Charts &amp; Tokens</button>
+  <button class="tab" data-tab="summary">Summary &amp; Rounds</button>
+  <button class="tab" data-tab="table">Per-Round Table</button>
+</div>
+<div class="pane active" id="pane-charts">
+  ${exportCompHtml}
+  <div class="grid">
+    <div class="chartcard"><h4>Generation vs Execution Time</h4><div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap;">${timeDonutSvg}<div style="display:flex;flex-direction:column;gap:5px;font-size:12px;"><div>Generation: ${(genMsTotal / 1000).toFixed(1)}s</div><div>Execution: ${(execMsTotal / 1000).toFixed(1)}s</div></div></div></div>
+    <div class="chartcard"><h4>Activity Repartition</h4>${activityDonutSvg}</div>
+    <div class="chartcard"><h4>Token Consumption Over Rounds (cumulative)</h4>${cumulativeSvg}</div>
+  </div>
+  <div class="chartcard" style="margin-top:16px;"><h4>Per-Round Tokens (Blue=Input Green=Output)</h4><svg width="${svgWidth}" height="122">${barsSvg}</svg></div>
+</div>
+<div class="pane" id="pane-summary">
+  ${summaryRounds.length > 0 ? summaryRounds.map(r => { const lis: string[] = []; if (Array.isArray(r.patchesApplied) && r.patchesApplied.length > 0) lis.push('<li><strong>Applied (' + (r.appliedCount || r.patchesApplied.length) + '):</strong> ' + r.patchesApplied.map((fp: string) => '<code>' + escapeHtml(fp) + '</code>').join(', ') + '</li>'); if (Array.isArray(r.patchesFailed) && r.patchesFailed.length > 0) r.patchesFailed.forEach((fp: any) => lis.push('<li><strong>Failed</strong> (<code>' + escapeHtml(fp.filePath || '') + '</code>): ' + escapeHtml(fp.error || '') + '</li>')); if (Array.isArray(r.blockedFiles) && r.blockedFiles.length > 0) lis.push('<li><strong>Blocked:</strong> ' + r.blockedFiles.map((bf: string) => '<code>' + escapeHtml(bf) + '</code>').join(', ') + '</li>'); if (Array.isArray(r.scoutingActions) && r.scoutingActions.length > 0) r.scoutingActions.forEach((act: any) => lis.push('<li>' + (act.success ? '&#10003;' : '&#10007;') + ' <code>' + escapeHtml(act.tag || act.name) + '</code>' + (act.detail ? ': <code>' + escapeHtml(act.detail) + '</code>' : '') + '</li>')); if (Array.isArray(r.notes) && r.notes.length > 0) lis.push('<li><em>' + r.notes.map((n: string) => escapeHtml(n)).join('; ') + '</em></li>'); return '<div class="round-card"><h3>Round ' + r.round + '</h3><ul>' + (lis.join('') || '<li>Completed</li>') + '</ul></div>'; }).join('') : '<p>No rounds.</p>'}
+</div>
+<div class="pane" id="pane-table">
+  <table><thead><tr><th>Round</th><th>Input</th><th>Output</th><th>Gen (s)</th><th>Exec (s)</th><th>Total (s)</th><th>Scout/Patch</th></tr></thead><tbody>${perRound.map(r => '<tr><td>R' + r.round + '</td><td>' + r.inputTokens + '</td><td>' + r.outputTokens + '</td><td>' + ((r.generationMs || 0) / 1000).toFixed(1) + '</td><td>' + ((r.executionMs || 0) / 1000).toFixed(1) + '</td><td>' + ((r.durationMs || 0) / 1000).toFixed(1) + '</td><td>' + (r.scoutingCount || 0) + '/' + (r.patchesCount || 0) + '</td></tr>').join('')}</tbody></table>
+</div>
+<script>
+document.querySelectorAll('.tab').forEach(function(b){b.addEventListener('click',function(){document.querySelectorAll('.tab').forEach(function(x){x.classList.remove('active');});document.querySelectorAll('.pane').forEach(function(x){x.classList.remove('active');});b.classList.add('active');var p=document.getElementById('pane-'+b.getAttribute('data-tab'));if(p)p.classList.add('active');});});
+</script>
+</body></html>`;
                 vscode.postMessage({ command: 'saveCodeToFile', content: htmlDoc, language: 'html' });
             });
         } catch {}
@@ -9889,6 +10130,41 @@ export function checkAndSyncMessageAppliedState(messageId: string) {
     }
 }
 
+
+/**
+ * Removes orphaned closing-tag sequences (`</div>`, `</details>`, `</summary>`,
+ * etc.) that leaked into rendered TEXT nodes. These arise when a Markdown code
+ * fence is malformed (e.g. a closing fence fused with card closers), causing the
+ * parser to emit the closers as literal text instead of structural HTML.
+ *
+ * Only text nodes are touched — real structural tags live in the DOM tree, not
+ * in text nodes, so valid markup is never affected.
+ */
+function scrubLeakedClosers(root: Node): void {
+    // A maximal run of nothing but closing tags (optionally whitespace-separated).
+    const ONLY_CLOSERS = /^(?:\s*<\/(?:div|details|summary|span|code|pre|p|ul|ol|li)>)+\s*$/i;
+    const CLOSER_RUN = /(?:<\/(?:div|details|summary|span|code|pre|p|ul|ol|li)>\s*)+/gi;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const victims: Text[] = [];
+    let node: Node | null;
+    while ((node = walker.nextNode())) {
+        const text = node.nodeValue || '';
+        if (text.indexOf('</') === -1) continue;
+        const trimmed = text.trim();
+        // Whole node is stray closers -> drop it entirely.
+        if (ONLY_CLOSERS.test(trimmed)) {
+            victims.push(node as Text);
+            continue;
+        }
+        // Node ends with a stray closer run after real content -> trim the tail.
+        // replace() (global) is stateless-safe; avoids .test() lastIndex drift.
+        const cleaned = trimmed.replace(CLOSER_RUN, '').trim();
+        if (cleaned.length > 0 && cleaned !== trimmed) node.nodeValue = cleaned;
+    }
+    for (const v of victims) {
+        v.parentNode?.removeChild(v);
+    }
+}
 
 function escapeHtml(str: string): string {
     return (str || '')

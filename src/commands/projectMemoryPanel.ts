@@ -54,6 +54,12 @@ export class ProjectMemoryPanel {
                         });
                         this._update();
                         break;
+                    case 'force_dream_llm':
+                        await this.manager.performDreamCycleWithLLM((event) => {
+                            this._panel.webview.postMessage({ command: 'dream_event', event });
+                        });
+                        this._update();
+                        break;
                     case 'export_ontology':
                         await this.handleExportOntology();
                         break;
@@ -335,7 +341,7 @@ export class ProjectMemoryPanel {
             nodes.push({
                 data: {
                     id: m.id,
-                    label: m.title,
+                    label: (m.timestamp ? `🕒 ${new Date(m.timestamp).toLocaleString()}\n` : '') + m.title,
                     importance: m.importance,
                     category: m.category || 'general',
                     estWidth: dims.width,
@@ -533,7 +539,8 @@ export class ProjectMemoryPanel {
                         <div style="display:flex; gap:6px; flex-wrap: wrap;">
                             <button id="delete-selected-btn" class="secondary danger" style="display:none; padding: 4px 8px;" title="Delete selected nodes from the graph"><i class="codicon codicon-trash"></i> Delete (<span id="selected-count">0</span>)</button>
                             <button id="wipe-all-btn" class="secondary danger" style="padding: 4px 8px;" title="Permanently delete all custom memories"><i class="codicon codicon-trash"></i> Wipe All</button>
-                            <button id="dream-btn" class="secondary" title="Reorganize and consolidate memories now."><i class="codicon codicon-cloud"></i> Dream</button>
+                            <button id="dream-btn" class="secondary" title="Reorganize and consolidate memories now (deterministic)."><i class="codicon codicon-cloud"></i> Dream</button>
+                            <button id="dream-llm-btn" class="secondary" title="Use the LLM to generate topical hashtags and discover semantic links between memories."><i class="codicon codicon-sparkle"></i> Dream with LLM</button>
                             <button id="show-add-btn"><i class="codicon codicon-add"></i> Add</button>
                         </div>
                     </div>
@@ -919,11 +926,22 @@ export class ProjectMemoryPanel {
                     log.prepend(div);
                 }
 
+                const dreamTitleEl = document.querySelector('#dream-overlay h2');
+
                 document.getElementById('dream-btn').onclick = () => {
                     overlay.style.display = 'flex';
+                    if (dreamTitleEl) dreamTitleEl.textContent = 'CONSOLIDATING ENGRAMS';
                     log.innerHTML = '';
                     addLog("Synapse consolidation starting...");
                     vscode.postMessage({ command: 'force_dream' });
+                };
+
+                document.getElementById('dream-llm-btn').onclick = () => {
+                    overlay.style.display = 'flex';
+                    if (dreamTitleEl) dreamTitleEl.textContent = 'LLM SEMANTIC REORGANIZATION';
+                    log.innerHTML = '';
+                    addLog("Asking the language model to organize your engrams...");
+                    vscode.postMessage({ command: 'force_dream_llm' });
                 };
 
                 window.addEventListener('message', event => {
@@ -946,7 +964,14 @@ export class ProjectMemoryPanel {
                                 addLog(\"🧬 Fusion: \" + ev.title);
                                 break;
                             case 'summary':
-                                status.textContent = "Cognitive maintenance complete.";
+                                if (ev.data && typeof ev.data.tagsApplied === 'number') {
+                                    status.textContent = "LLM organized " + (ev.data.total || 0) + " engrams: +" + ev.data.tagsApplied + " tags, +" + ev.data.linksApplied + " links.";
+                                    addLog("✅ Applied " + ev.data.tagsApplied + " hashtags and " + ev.data.linksApplied + " semantic links.");
+                                } else if (ev.data && ev.data.error) {
+                                    status.textContent = "LLM organization failed: " + ev.data.error;
+                                } else {
+                                    status.textContent = "Cognitive maintenance complete.";
+                                }
                                 setTimeout(() => {
                                     overlay.style.display = 'none';
                                     location.reload(); // Hard refresh to update list & graph cleanly
@@ -964,6 +989,7 @@ export class ProjectMemoryPanel {
                     const tboxList = document.getElementById('tbox-list-area');
                     const addBtn = document.getElementById('show-add-btn');
                     const dreamBtn = document.getElementById('dream-btn');
+                    const dreamLlmBtn = document.getElementById('dream-llm-btn');
 
                     if (viewMode === 'ontology') {
                         if (titleEl) titleEl.innerHTML = '<i class="codicon codicon-symbol-class"></i> Sovereign Schema (TBox)';
@@ -975,6 +1001,7 @@ export class ProjectMemoryPanel {
                         if (tboxList) tboxList.style.display = 'block';
                         if (addBtn) addBtn.style.display = 'none';
                         if (dreamBtn) dreamBtn.style.display = 'none';
+                        if (dreamLlmBtn) dreamLlmBtn.style.display = 'none';
                     } else {
                         if (titleEl) titleEl.innerHTML = '<i class="codicon codicon-chip"></i> Memory Vault (ABox)';
                         if (schemaEditor) schemaEditor.style.display = 'none';
@@ -982,6 +1009,7 @@ export class ProjectMemoryPanel {
                         if (tboxList) tboxList.style.display = 'none';
                         if (addBtn) addBtn.style.display = 'inline-flex';
                         if (dreamBtn) dreamBtn.style.display = 'inline-flex';
+                        if (dreamLlmBtn) dreamLlmBtn.style.display = 'inline-flex';
                     }
                 }
 

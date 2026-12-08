@@ -2,6 +2,7 @@ import { dom, state, vscode } from "./dom.js";
 import { isScrolledToBottom, applySearchReplace, normalizeAiderContent, parseAiderHunks, createFilePatternMatcher } from "./utils.js";
 import { processThinkTags } from "./messageRenderer.js";
 import DOMPurify from 'dompurify';
+import { resolveStatusPhase } from './statusPhase.js';
 
 const sanitizer = typeof DOMPurify === 'function' ? (DOMPurify as any)(window) : DOMPurify;
 
@@ -1523,9 +1524,21 @@ export function setGeneratingState(isGenerating: boolean, statusText?: string, s
             if (barContainer) barContainer.style.display = 'none';
         }
 
-        if (statusEl && statusText) {
-            const emoji = getStatusEmoji(statusText);
-            statusEl.textContent = `${emoji} ${statusText}`;
+        const iconEl = document.getElementById('generating-status-icon');
+        if (statusText) {
+            const info = resolveStatusPhase(statusText);
+            if (overlay) {
+                overlay.style.setProperty('border-left-color', info.color, 'important');
+                overlay.style.setProperty('box-shadow', `0 4px 16px rgba(0,0,0,0.35), -2px 0 10px -2px ${info.color}`, 'important');
+            }
+            if (iconEl) {
+                iconEl.innerHTML = info.svg;
+                iconEl.style.color = info.color;
+            }
+            if (statusEl) {
+                statusEl.textContent = statusText;
+                statusEl.style.color = info.color;
+            }
         }
     }
 

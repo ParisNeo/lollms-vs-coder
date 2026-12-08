@@ -983,7 +983,8 @@ export class ProjectMemoryManager {
 
         let memoryLines = "";
         matched.forEach(e => {
-            memoryLines += `- **[${e.category.toUpperCase()}] ${e.title}**: ${e.content}\n`;
+            const stamp = e.timestamp ? new Date(e.timestamp).toISOString().slice(0, 10) : 'unknown';
+            memoryLines += `- **[${e.category.toUpperCase()}] ${e.title}** _(recorded ${stamp})_: ${e.content}\n`;
         });
 
         // Present cleanly inside a standard collapsible markdown block (collapsed by default)
@@ -1112,49 +1113,103 @@ ${memoryLines.trim()}
             }
         }
 
-        // --- PHASE 2: LOCAL DETERMINISTIC HYGIENE (ZERO INVISIBLE BACKGROUND LLM GENERATIONS) ---
-        // We clean hashtags and prune noise deterministically without wasting any LLM queries.
-        for (let i = 0; i < updatedEngrams.length; i++) {
-            const e = updatedEngrams[i];
+        // --- PHASE 2: DETERMINISTIC SEMANTIC ORGANIZATION (ZERO BACKGROUND LLM GENERATIONS) ---
+        // 2a. Clean existing hashtags AND auto-generate meaningful tags for orphaned engrams.
+        const ensureTagNode = (tag: string, scope: 'local' | 'global') => {
+            const tagNodeId = `tag_${tag}`;
+            if (!updatedEngrams.some(x => x.id === tagNodeId)) {
+                updatedEngrams.push({
+                    id: tagNodeId,
+                    title: `#${tag}`,
+                    content: `Shared semantic hub for #${tag} relationships.`,
+                    timestamp: Date.now(),
+                    importance: 15,
+                    lastUsed: Date.now(),
+                    category: 'tag',
+                    tier: 2,
+                    scope,
+                    predicates: []
+                });
+            }
+        };
+
+        const DREAM_STOPWORDS = new Set(['the','and','for','with','this','that','from','your','will','have','been','should','always','must','into','when','then','than','they','them','there','their','which','while','shall','would','could','about','also','only','just','some','such','more','most','very','each','other','these','those','what','where','after','before','because','through','between']);
+
+        for (const e of updatedEngrams) {
             if (e.category === 'tag') continue;
 
-            // Extract tags directly from content
+            // Extract explicit tags directly from content
             const tagRegex = /#([\w_]+)/g;
             let m;
-            const validTags: string[] = [];
+            const validTags = new Set<string>();
             while ((m = tagRegex.exec(e.content)) !== null) {
                 const tag = m[1].toLowerCase();
-                if (isValidSemanticTag(tag) && !validTags.includes(tag)) {
-                    validTags.push(tag);
-                }
+                if (isValidSemanticTag(tag)) validTags.add(tag);
             }
 
             if (!e.predicates) e.predicates = [];
 
-            // Wire tags deterministically
+            // --- ORPHAN RESCUE: auto-generate hashtags from category + distinctive title words ---
+            if (validTags.size === 0) {
+                if (e.category && e.category !== 'general' && isValidSemanticTag(e.category)) {
+                    validTags.add(e.category.toLowerCase());
+                }
+                const titleWords = (e.title || '').toLowerCase()
+                    .replace(/[^a-z0-9\s]/g, ' ')
+                    .split(/\s+/)
+                    .filter(w => w.length > 3 && !DREAM_STOPWORDS.has(w));
+                // Prefer longer, more distinctive words as topical hubs
+                titleWords.sort((a, b) => b.length - a.length);
+                titleWords.slice(0, 2).forEach(w => { if (isValidSemanticTag(w)) validTags.add(w); });
+
+                // Surface the generated tags in the content so they are visible and searchable
+                if (validTags.size > 0 && !/#[\w_]+/.test(e.content)) {
+                    e.content = `${e.content}\n\nTags: ${Array.from(validTags).map(t => `#${t}`).join(' ')}`;
+                }
+            }
+
+            // Wire has_tag predicates deterministically
             validTags.forEach(tag => {
                 const tagNodeId = `tag_${tag}`;
                 if (!e.predicates!.some(p => p.verb === 'has_tag' && p.targetId === tagNodeId)) {
                     e.predicates!.push({ verb: 'has_tag', targetId: tagNodeId });
                 }
+                ensureTagNode(tag, e.scope);
+            });
 
-                const tagExists = updatedEngrams.some(x => x.id === tagNodeId);
-                if (!tagExists) {
-                    updatedEngrams.push({
-                        id: tagNodeId,
-                        title: `#${tag}`,
-                        content: `Shared semantic hub for #${tag} relationships.`,
-                        timestamp: Date.now(),
-                        importance: 15,
-                        lastUsed: Date.now(),
-                        category: 'tag',
-                        tier: 2,
-                        scope: e.scope,
-                        predicates: []
-                    });
+            // Stamp the organization time into the audit trail (visible provenance)
+            e.lastAudited = Date.now();
+        }
+
+        // 2b. SYNAPTIC LINKING: connect engrams that share a semantic hashtag via `related_to` edges.
+        const tagToEngrams = new Map<string, string[]>();
+        updatedEngrams.forEach(e => {
+            if (e.category === 'tag') return;
+            (e.predicates || []).forEach(p => {
+                if (p.verb === 'has_tag' && p.targetId.startsWith('tag_')) {
+                    const list = tagToEngrams.get(p.targetId) || [];
+                    list.push(e.id);
+                    tagToEngrams.set(p.targetId, list);
                 }
             });
-        }
+        });
+
+        const linkEngrams = (aId: string, bId: string) => {
+            const a = updatedEngrams.find(x => x.id === aId);
+            if (!a) return;
+            if (!a.predicates) a.predicates = [];
+            const already = a.predicates.some(p => p.verb === 'related_to' && p.targetId === bId);
+            if (!already) a.predicates.push({ verb: 'related_to', targetId: bId });
+        };
+
+        tagToEngrams.forEach(engramIds => {
+            for (let i = 0; i < engramIds.length; i++) {
+                for (let j = i + 1; j < engramIds.length; j++) {
+                    linkEngrams(engramIds[i], engramIds[j]);
+                    linkEngrams(engramIds[j], engramIds[i]);
+                }
+            }
+        });
 
         // --- PHASE 3: EPISODIC SYNAPTIC FUSION (AI CONSOLIDATION) ---
         if (lollms && updatedEngrams.length >= 2) {
@@ -1420,6 +1475,166 @@ Your goal is to perform a detailed semantic audit to merge them.
             timestamp: Date.now(),
             events: logs
         });
+    }
+
+    /**
+     * LLM-POWERED DREAM CYCLE: Deep Semantic Reorganization.
+     * Uses the configured language model to (a) generate topical hashtags for every engram and
+     * (b) discover genuine semantic relationships (`related_to` edges) between engrams in the same batch.
+     * Falls back gracefully (skips a batch) if the LLM fails, and prunes orphaned tags afterwards.
+     */
+    public async performDreamCycleWithLLM(onProgress?: (event: { type: 'fuse' | 'summary', id?: string, title?: string, value?: number, data?: any }) => void): Promise<void> {
+        const lollms = (this as any).lollmsAPI || this.context.extension.exports?.lollmsAPI;
+        if (!lollms) {
+            if (onProgress) onProgress({ type: 'summary', data: { error: 'No LLM provider configured.', tagsApplied: 0, linksApplied: 0 } });
+            return;
+        }
+
+        const config = vscode.workspace.getConfiguration('lollmsVsCoder');
+        const dreamModel = config.get<string>('dreamModelName') || undefined;
+
+        const engrams = await this.getMemories();
+
+        // Only organize substantive engrams (skip tag hubs, schema concepts, and raw document chunks).
+        const targetEngrams = engrams.filter(e =>
+            e.category !== 'tag' && e.category !== 'concept' && e.category !== 'chunk' &&
+            !e.id.startsWith('concept_template_') && !e.id.startsWith('chunk_') && !e.id.startsWith('doc_')
+        );
+
+        if (targetEngrams.length === 0) {
+            if (onProgress) onProgress({ type: 'summary', data: { tagsApplied: 0, linksApplied: 0, total: engrams.length } });
+            return;
+        }
+
+        if (onProgress) onProgress({ type: 'fuse', title: `LLM semantic reorganization: analyzing ${targetEngrams.length} engrams...` });
+
+        const ensureTagNode = (tag: string, scope: 'local' | 'global') => {
+            const tagNodeId = `tag_${tag}`;
+            if (!this._cache.some(x => x.id === tagNodeId)) {
+                this._cache.push({
+                    id: tagNodeId,
+                    title: `#${tag}`,
+                    content: `Shared semantic hub for #${tag} relationships.`,
+                    timestamp: Date.now(),
+                    importance: 15,
+                    lastUsed: Date.now(),
+                    category: 'tag',
+                    tier: 2,
+                    scope,
+                    predicates: []
+                });
+            }
+        };
+
+        const batchSize = 10;
+        let tagsApplied = 0;
+        let linksApplied = 0;
+
+        for (let start = 0; start < targetEngrams.length; start += batchSize) {
+            const batch = targetEngrams.slice(start, start + batchSize);
+            const catalog = batch.map(e => ({
+                id: e.id,
+                title: e.title,
+                content: (e.content || '').substring(0, 280)
+            }));
+            const batchIds = new Set(batch.map(e => e.id));
+
+            const organizerPrompt = `You are the Neural Synaptic Architect organizing a software project's long-term knowledge graph.
+Analyze these memory engrams and organize them semantically.
+
+### ENGRAMS
+${JSON.stringify(catalog, null, 2)}
+
+### YOUR TASK
+1. Assign 1-3 concise topical hashtags to each engram (lowercase words joined by underscore, e.g. "memory_management", "ui_rendering"). Tags must describe the underlying CONCEPT, never an ephemeral event/state.
+2. Identify which engrams are semantically RELATED (same subsystem, cause→effect, or dependency). Only link engrams that genuinely belong together.
+3. Do NOT invent IDs — only use ids present in the ENGRAMS list above.
+
+### OUTPUT (valid JSON only, inside a single code block)
+\`\`\`json
+{
+  "nodes": [
+    { "id": "engram_id_from_list", "tags": ["concept_tag", "another_tag"], "related_to": ["another_engram_id"] }
+  ]
+}
+\`\`\``;
+
+            try {
+                const response = await lollms.sendChat([
+                    { role: 'system', content: "You are a JSON-only knowledge graph organizer. Output only valid JSON inside a code block." },
+                    { role: 'user', content: organizerPrompt }
+                ], null, undefined, dreamModel, { thinking: false });
+
+                const cleanJson = String(response).replace(/```json|```/g, '').trim();
+                const result = JSON.parse(cleanJson);
+                const organized: any[] = Array.isArray(result?.nodes) ? result.nodes : [];
+
+                for (const item of organized) {
+                    if (!item || !batchIds.has(item.id)) continue;
+                    const engram = this._cache.find(e => e.id === item.id);
+                    if (!engram) continue;
+                    if (!engram.predicates) engram.predicates = [];
+
+                    // Apply LLM-generated topical hashtags
+                    if (Array.isArray(item.tags)) {
+                        for (const rawTag of item.tags) {
+                            const tag = String(rawTag || '').toLowerCase().replace(/^#/, '').replace(/[^a-z0-9_]/g, '_').trim();
+                            if (!isValidSemanticTag(tag)) continue;
+                            const tagNodeId = `tag_${tag}`;
+                            if (!engram.predicates.some(p => p.verb === 'has_tag' && p.targetId === tagNodeId)) {
+                                engram.predicates.push({ verb: 'has_tag', targetId: tagNodeId });
+                                tagsApplied++;
+                            }
+                            ensureTagNode(tag, engram.scope);
+                        }
+                    }
+
+                    // Apply discovered semantic relationships (bidirectional)
+                    if (Array.isArray(item.related_to)) {
+                        for (const rawTarget of item.related_to) {
+                            const targetId = String(rawTarget || '').trim();
+                            if (!targetId || targetId === engram.id || !batchIds.has(targetId)) continue;
+                            if (!engram.predicates.some(p => p.verb === 'related_to' && p.targetId === targetId)) {
+                                engram.predicates.push({ verb: 'related_to', targetId });
+                                linksApplied++;
+                            }
+                            const target = this._cache.find(e => e.id === targetId);
+                            if (target) {
+                                if (!target.predicates) target.predicates = [];
+                                if (!target.predicates.some(p => p.verb === 'related_to' && p.targetId === engram.id)) {
+                                    target.predicates.push({ verb: 'related_to', targetId: engram.id });
+                                }
+                            }
+                        }
+                    }
+
+                    engram.lastAudited = Date.now();
+                }
+
+                if (onProgress) onProgress({ type: 'fuse', title: `Organized engrams ${start + 1}-${Math.min(start + batchSize, targetEngrams.length)} (+${tagsApplied} tags, +${linksApplied} links total)` });
+            } catch (err: any) {
+                Logger.warn(`[LLM Dream] Batch starting at ${start} failed: ${err?.message || err}`);
+                if (onProgress) onProgress({ type: 'fuse', title: `⚠️ Batch ${start + 1}-${Math.min(start + batchSize, targetEngrams.length)} skipped (LLM error)` });
+            }
+        }
+
+        // Deterministic cleanup: prune tag hubs no longer referenced by any engram
+        const referencedTagIds = new Set<string>();
+        this._cache.forEach(m => {
+            (m.predicates || []).forEach(p => {
+                if (p.verb === 'has_tag' && p.targetId.startsWith('tag_')) referencedTagIds.add(p.targetId.toLowerCase());
+            });
+        });
+        this._cache = this._cache.filter(m => {
+            const lowerId = String(m.id || '').toLowerCase();
+            if (lowerId.startsWith('tag_') || m.category === 'tag') return referencedTagIds.has(lowerId);
+            return true;
+        });
+
+        await this.saveEngrams(this._cache);
+        this._onDidChange.fire();
+
+        if (onProgress) onProgress({ type: 'summary', data: { tagsApplied, linksApplied, total: this._cache.length } });
     }
 
     private async saveEngrams(engrams: MemoryEntry[]) {

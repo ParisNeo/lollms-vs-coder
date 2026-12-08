@@ -4,6 +4,10 @@ Of course! Here is the updated changelog for version **0.3.7**, incorporating th
 
 All notable changes to the "Lollms VS Coder" extension will be documented in this file.
 
+## [2026-12-08 14:46]
+
+- fix: bump package.json version to 1.1.33
+
 ## [2026-12-06 23:47]
 
 - Bump version to 1.1.27 and refine chatPanel webview UI population for model selection

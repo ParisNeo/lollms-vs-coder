@@ -237,9 +237,15 @@ export class AgentSecurityGuard {
     public static checkUnauthorizedWebCalls(text: string, isScript: boolean = false): { allowed: boolean; reason?: string } {
         if (!text) return { allowed: true };
 
-        // 1. Check explicit URLs (http://, https://, ftp://, ws://, etc.)
+        // In scripts, quoted URI literals are data (for example RDF namespace identifiers),
+        // not evidence of network activity. Actual HTTP clients/APIs are checked below.
+        const urlScanText = isScript
+            ? text.replace(/(['"`])(?:\\.|(?!\1)[^\\])*\1/g, '')
+            : text;
+        const hasNetworkApiCall = isScript && SCRIPT_NETWORK_API_REGEX.test(text);
+
         URL_SCHEME_REGEX.lastIndex = 0;
-        const urls = text.match(URL_SCHEME_REGEX) || [];
+        const urls = urlScanText.match(URL_SCHEME_REGEX) || [];
         for (const u of urls) {
             if (!AgentSecurityGuard.isLoopbackUrl(u)) {
                 return {
@@ -249,8 +255,7 @@ export class AgentSecurityGuard {
             }
         }
 
-        // 2. Check network CLI clients (curl, wget, iwr, irm, nc, ssh, scp, etc.)
-        if (NETWORK_CLI_REGEX.test(text)) {
+        if (!hasNetworkApiCall && NETWORK_CLI_REGEX.test(text)) {
             const hasOnlyLoopbackUrl = urls.length > 0 && urls.every(u => AgentSecurityGuard.isLoopbackUrl(u));
             if (!hasOnlyLoopbackUrl) {
                 return {
@@ -260,7 +265,6 @@ export class AgentSecurityGuard {
             }
         }
 
-        // 3. Check remote git / package URL installs
         if (/\b(?:git\s+(?:clone|fetch|pull|ls-remote)|(?:pip|pip3)\s+install\s+[^\r\n]*(?:git\+|https?:\/\/)|npm\s+install\s+[^\r\n]*(?:git\+|https?:\/\/))/i.test(text)) {
             return {
                 allowed: false,
@@ -268,7 +272,6 @@ export class AgentSecurityGuard {
             };
         }
 
-        // 4. Check programmatic HTTP/socket APIs inside scripts or inline execution
         if (isScript || /\b(?:python|python3|node)\s+-[ce]\b/i.test(text)) {
             if (SCRIPT_NETWORK_API_REGEX.test(text)) {
                 const hasOnlyLoopbackUrl = urls.length > 0 && urls.every(u => AgentSecurityGuard.isLoopbackUrl(u));

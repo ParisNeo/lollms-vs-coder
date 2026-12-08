@@ -4566,7 +4566,7 @@ details.think-details[open] > summary.think-summary .think-chevron {
     min-height: 44px;
     z-index: 5000 !important;
     max-width: calc(100% - 32px);
-    transition: none !important;
+    transition: border-left-color 0.35s ease, box-shadow 0.35s ease !important;
 }
 
 .generating-inner-row {
@@ -4592,6 +4592,21 @@ details.think-details[open] > summary.think-summary .think-chevron {
     border-color: var(--vscode-charts-orange) !important;
     border-bottom-color: transparent !important;
     flex-shrink: 0;
+}
+
+.generating-status-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    flex-shrink: 0;
+}
+
+.status-phase-svg {
+    display: block;
+    width: 18px;
+    height: 18px;
 }
 
 #generating-status-text {
@@ -5727,6 +5742,58 @@ details.think-details[open] > summary.think-summary .think-chevron {
 
 .processing-block details[open] .folder-handle {
     transform: rotate(90deg);
+}
+
+/* ---- Processing card visual states (distinct colors per outcome) ---- */
+.processing-block.is-success {
+    border-color: var(--vscode-charts-green);
+    border-left: 3px solid var(--vscode-charts-green);
+    background: linear-gradient(180deg, rgba(46, 204, 113, 0.06), transparent 60%);
+}
+.processing-block.is-failed {
+    border-color: var(--vscode-charts-red);
+    border-left: 3px solid var(--vscode-charts-red);
+    background: linear-gradient(180deg, rgba(231, 76, 60, 0.07), transparent 60%);
+}
+.processing-block.is-success > summary { color: var(--vscode-charts-green); }
+.processing-block.is-failed  > summary { color: var(--vscode-charts-red); }
+
+/* ---- Animated inline SVG status glyph (self-drawing ring + mark) ---- */
+.proc-status-svg {
+    flex: 0 0 auto;
+    vertical-align: middle;
+    overflow: visible;
+}
+.proc-status-svg .proc-ring {
+    transform-origin: 10px 10px;
+    animation: proc-ring-draw 0.55s ease-out forwards;
+}
+.proc-status-svg .proc-check,
+.proc-status-svg .proc-cross {
+    animation: proc-mark-draw 0.35s ease-out 0.45s forwards;
+}
+/* Failed glyph pulses continuously to draw the eye to a failure. */
+.proc-status-svg.proc-status-failed .proc-ring {
+    animation: proc-ring-draw 0.55s ease-out forwards, proc-fail-pulse 1.6s ease-in-out 0.6s infinite;
+}
+@keyframes proc-ring-draw {
+    to { stroke-dashoffset: 0; }
+}
+@keyframes proc-mark-draw {
+    to { stroke-dashoffset: 0; }
+}
+@keyframes proc-fail-pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50%      { opacity: 0.55; transform: scale(1.08); }
+}
+@media (prefers-reduced-motion: reduce) {
+    .proc-status-svg .proc-ring,
+    .proc-status-svg .proc-check,
+    .proc-status-svg .proc-cross,
+    .proc-status-svg.proc-status-failed .proc-ring {
+        animation: none;
+        stroke-dashoffset: 0;
+    }
 }
 
 .lollms-form-block {

@@ -46,7 +46,7 @@ export const sparqlPlugin: TagPlugin = {
             </div>
             <div class="generation-body" style="padding: 12px; background: var(--vscode-editor-background); display:flex; flex-direction:column; gap:8px;">
                 <pre style="margin: 0; padding: 10px; background: rgba(0,0,0,0.15); border: 1px solid var(--vscode-widget-border); border-radius: 4px; font-family: monospace; font-size: 11px; white-space: pre-wrap; overflow-x: auto;">${escapedQuery}</pre>
-                ${isAuto ? `<div style="font-size: 10px; color: var(--vscode-charts-green);"><i class="codicon codicon-sync spin"></i> Auto-Scouting Active: Querying complete ontology graph...</div>` : ''}
+                <div class="sparql-execution-status" style="font-size: 10px; color: var(--vscode-charts-green);">${isAuto ? '<i class="codicon codicon-check"></i> Auto-scouting query executed. See the result below.' : '<i class="codicon codicon-graph"></i> Ready to execute.'}</div>
                 <div class="sparql-results-render-area card-output-preview markdown-body" style="display:none; max-height:300px; overflow-y:auto; border-top: 1px solid var(--vscode-widget-border); padding-top:8px; font-size:11px;"></div>
             </div>
         </div>`;
@@ -74,6 +74,11 @@ export const sparqlPlugin: TagPlugin = {
                 });
 
                 button.innerHTML = '<div class="spinner"></div> Running...';
+                const status = block.querySelector('.sparql-execution-status') as HTMLElement | null;
+                if (status) {
+                    status.style.color = 'var(--vscode-charts-purple)';
+                    status.innerHTML = '<i class="codicon codicon-sync spin"></i> Executing query...';
+                }
 
                 context.vscode.postMessage({
                     command: 'executeLollmsCommand',

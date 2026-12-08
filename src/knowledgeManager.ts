@@ -334,9 +334,29 @@ export class KnowledgeManager {
         }
     }
 
+    private tripleKeySet: Set<string> = new Set<string>();
+    private tripleKeySetSource: GraphTriple[] | null = null;
+
+    private static tripleKey(t: GraphTriple): string {
+        return `${t.s}\u0000${t.p}\u0000${t.o}`;
+    }
+
+    /**
+     * O(1) amortized triple insertion with de-duplication.
+     *
+     * The dedup index is rebuilt only when `this.triples` is reassigned to a new
+     * array (which is how bulk resets like `this.triples = [...baseline, ...]`
+     * and `.filter(...)` operate). This turns the previous O(N²) linear-scan
+     * dedup into O(N) and prevents the codebase-indexing sync from stalling.
+     */
     public addTriple(triple: GraphTriple): void {
-        const exists = this.triples.some(t => t.s === triple.s && t.p === triple.p && t.o === triple.o);
-        if (!exists) {
+        if (this.tripleKeySetSource !== this.triples) {
+            this.tripleKeySet = new Set(this.triples.map(KnowledgeManager.tripleKey));
+            this.tripleKeySetSource = this.triples;
+        }
+        const key = KnowledgeManager.tripleKey(triple);
+        if (!this.tripleKeySet.has(key)) {
+            this.tripleKeySet.add(key);
             this.triples.push(triple);
         }
     }
@@ -551,6 +571,13 @@ export class KnowledgeManager {
             }
         }
 
+        // Precompute formal-id -> node type for O(1) edge endpoint lookups (avoids O(E*N) scan).
+        const nodeTypeById = new Map<string, string>();
+        for (const n of validNodes) {
+            const fid = nodeIdMap.get(n.id)!;
+            nodeTypeById.set(fid, n.type);
+        }
+
         for (const e of validEdges) {
             const src = nodeIdMap.get(e.source)!;
             const trg = nodeIdMap.get(e.target)!;
@@ -558,9 +585,7 @@ export class KnowledgeManager {
             this.addTriple({ s: src, p: prop, o: trg });
 
             if (prop === 's:containsEntity') {
-                const srcNode = validNodes.find(n => nodeIdMap.get(n.id) === src);
-                const trgNode = validNodes.find(n => nodeIdMap.get(n.id) === trg);
-                if (srcNode?.type === 'class' && trgNode?.type === 'method') {
+                if (nodeTypeById.get(src) === 'class' && nodeTypeById.get(trg) === 'method') {
                     this.addTriple({ s: trg, p: 's:memberOfClass', o: src });
                 }
             }
@@ -590,20 +615,31 @@ export class KnowledgeManager {
             }
         }
 
+        // O(K) linkage: collapse each name-group to one representative per distinct
+        // file, then connect every other file's representative to the first one.
+        // The previous all-pairs double loop was O(K^2) and stalled codebase sync on
+        // ubiquitous names (init, render, toString, main, ...) shared across hundreds
+        // of files.
         let disjointCount = 0;
         for (const [_key, group] of nameGroups.entries()) {
-            if (group.length > 1) {
-                for (let i = 0; i < group.length; i++) {
-                    for (let j = i + 1; j < group.length; j++) {
-                        const itemA = group[i];
-                        const itemB = group[j];
-                        if (itemA.filePath && itemB.filePath && itemA.filePath !== itemB.filePath) {
-                            this.addTriple({ s: itemA.id, p: 's:disjointWith', o: itemB.id });
-                            this.addTriple({ s: itemB.id, p: 's:disjointWith', o: itemA.id });
-                            disjointCount++;
-                        }
-                    }
+            if (group.length < 2) continue;
+
+            // Deduplicate by file path, keeping the first entity seen per file.
+            const repByFile = new Map<string, { id: string; filePath: string }>();
+            for (const item of group) {
+                if (item.filePath && !repByFile.has(item.filePath)) {
+                    repByFile.set(item.filePath, { id: item.id, filePath: item.filePath });
                 }
+            }
+            if (repByFile.size < 2) continue;
+
+            const reps = Array.from(repByFile.values());
+            const anchor = reps[0];
+            for (let i = 1; i < reps.length; i++) {
+                const other = reps[i];
+                this.addTriple({ s: anchor.id, p: 's:disjointWith', o: other.id });
+                this.addTriple({ s: other.id, p: 's:disjointWith', o: anchor.id });
+                disjointCount++;
             }
         }
 

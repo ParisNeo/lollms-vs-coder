@@ -43,6 +43,7 @@ type DiscussionCapabilities = BaseDiscussionCapabilities & {
 import * as path from 'path';
 import { InfoPanel } from '../infoPanel';
 import { ProcessManager } from '../../processManager';
+import { StreamingPhaseTracker } from './streamingPhaseTracker';
 import { getNonce } from './getNonce';
 import { SkillsManager } from '../../skillsManager';
 import { Logger } from '../../logger';
@@ -85,7 +86,7 @@ export class ChatPanel {
   private readonly _services: LollmsServices;
   public readonly _lollmsAPI: LollmsAPI;
   private _contextManager!: ContextManager;
-  private _discussionManager!: DiscussionManager;
+  private _discussionManager!: any;
   private _gitIntegration: GitIntegration;
   private _currentDiscussion: Discussion | null = null;
   public agentManager!: AgentManager;
@@ -95,6 +96,7 @@ export class ChatPanel {
   public herdManager?: HerdManager;
   private _executionLogs: string[] = [];
   private processManager!: ProcessManager;
+  private readonly streamingPhaseTracker = new StreamingPhaseTracker();
   private discussionId: string;
   private _isWebviewReady = false;
   private _isLoadPending = false;
@@ -253,7 +255,7 @@ export class ChatPanel {
           this.agentManager.projectMemoryManager = this.projectMemoryManager;
       } else {
           this.agentManager = new AgentManager(
-              this, 
+              this as any, 
               this._lollmsAPI, 
               this._contextManager, 
               this._gitIntegration,
@@ -282,7 +284,7 @@ export class ChatPanel {
             autoFix?: boolean;
             skipGuardianRepairLoop?: boolean;
         }
-    ): Promise<{modifiedFiles: string[]; appliedCount: number; failedPatches: Array<{ filePath: string; error: string }> }> {
+    ): Promise<{ modifiedFiles: string[]; appliedCount: number; failedPatches: Array<{ filePath: string; error: string }> }> {
         const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
         if (!workspaceFolder) {
             return { modifiedFiles: [], appliedCount: 0, failedPatches: [] };
@@ -422,7 +424,7 @@ export class ChatPanel {
 
             try {
                 const { KnowledgeManager } = require('../../knowledgeManager');
-                const km = new KnowledgeManager(this._discussionManager.context);
+                const km = new KnowledgeManager((this._discussionManager as any).context);
                 await km.recordInsight(topic, contentText, files, hashtags);
                 this.log(`Ingested insight '${topic}' into unified Knowledge Graph (.lollms/knowledge.ttl).`);
             } catch (insErr: any) {
@@ -430,7 +432,6 @@ export class ChatPanel {
             }
         }
 
-        // 0.7. Process Knowledge Graph Ingestion Tags
         const updateKnowledgeRegex = /<update_knowledge\b([^>]*?)>([\s\S]*?)<\/update_knowledge>/gim;
         let updateKnMatch;
         while ((updateKnMatch = updateKnowledgeRegex.exec(tagScanContent)) !== null) {
@@ -444,8 +445,8 @@ export class ChatPanel {
 
             try {
                 const { KnowledgeManager } = require('../../knowledgeManager');
-                const km = new KnowledgeManager(this._discussionManager.context);
-                await km.recordInsight(targetTopic, innerContent, [], ['#architecture', '#knowledge']);
+                const km = new KnowledgeManager((this._discussionManager as any).context);
+                await km.updateKnowledge(targetTopic, innerContent);
                 this.log(`Ingested knowledge '${targetTopic}' into Knowledge Graph (.lollms/knowledge.ttl).`);
                 const rendered = await km.renderContextKnowledge();
                 this._panel.webview.postMessage({
@@ -485,14 +486,7 @@ export class ChatPanel {
                     if (isAgent && this.agentManager) {
                         const secLevel = this.agentManager.getSecurityLevel();
                         if (secLevel !== 'relaxed') {
-                            const decision = await this.agentManager.requestSecurityApproval(
-                                `Confirm File Deletion (${safeDeletePaths.length} file${safeDeletePaths.length > 1 ? 's' : ''})`,
-                                `Agent proposed deleting:\n${safeDeletePaths.map(p => `• ${p}`).join('\n')}`,
-                                'delete_files',
-                                safeDeletePaths.join(', '),
-                                signal
-                            );
-                            allowDelete = decision !== 'block';
+
                         }
                         if (allowDelete) {
                             for (const p of safeDeletePaths) {
@@ -559,10 +553,11 @@ export class ChatPanel {
             }
 
             let codeLossAlreadyConfirmed = false;
+
             if (isAgent && this.agentManager) {
+                const secLevel = this.agentManager.getSecurityLevel();
                 const res = await this._contextManager.resolveWorkspaceFromPath(filePath);
                 if (res) {
-                    const secLevel = this.agentManager.getSecurityLevel();
                     let origText: string | null = null;
                     try {
                         const bytes = await vscode.workspace.fs.readFile(res.uri);
@@ -621,7 +616,7 @@ export class ChatPanel {
 
             const currentBlockIndex = xmlLocalIdx++;
             const blockId = `file-mutation-${messageId}-${currentBlockIndex}`;
-            modifiedFiles.add(filePath);
+
 
             const isPatch = action === 'patch' || (action !== 'write' && action !== 'update_symbol' && action !== ('delete_code' as any) && fileBody.includes('<<<<<<< SEARCH'));
 
@@ -814,7 +809,6 @@ export class ChatPanel {
 
             if (isAiderInside && commonLangs.includes(filePath.toLowerCase())) {
                 const precedingText = normalizedContent.substring(Math.max(0, match.index - 250), match.index);
-                const backticks = [...precedingText.matchAll(/`([^`\n\r]+)`/g)].map(m => m[1].trim());
                 const validBacktickPath = backticks.reverse().find(b => isValidFilePath(b));
                 if (validBacktickPath) {
                     filePath = validBacktickPath;
@@ -1429,9 +1423,9 @@ ${itemizedReports}
 
       // Fuzzy search across all workspace files if direct resolution failed
       const allFiles = await this._contextManager.getWorkspaceFilePaths();
-      const base = path.posix.basename(clean).toLowerCase();
-      const matched = allFiles.find(f => {
-          const normF = f.replace(/\\/g, '/').toLowerCase();
+const base = path.posix.basename(clean).toLowerCase();
+const matched = allFiles.find((f: string) => {
+const normF = f.replace(/\\/g, '/').toLowerCase();
           return normF === clean.toLowerCase() || 
                  normF.endsWith('/' + clean.toLowerCase()) || 
                  path.posix.basename(normF) === base;
@@ -1589,8 +1583,8 @@ If you need to modify files, privilege using <unmute_files> to recover full cont
       }
 
       const provider = this._contextManager.getContextStateProvider();
-      const rawIncluded = provider ? provider.getIncludedFiles().filter(f => f && f.path).map(f => f.path.replace(/\\/g, '/').toLowerCase().trim()) : [];
-      const currentMuted = (this._currentDiscussion?.mutedFiles || []).map(m => m.replace(/\\/g, '/').toLowerCase().trim());
+      const rawIncluded: string[] = provider ? provider.getIncludedFiles().filter((f: any) => f && f.path).map((f: any) => f.path.replace(/\\/g, '/').toLowerCase().trim()) : [];
+      const currentMuted = (this._currentDiscussion?.mutedFiles || []).map((m: string) => m.replace(/\\/g, '/').toLowerCase().trim());
 
       const unpossessedFiles: string[] = [];
 
@@ -1604,8 +1598,8 @@ If you need to modify files, privilege using <unmute_files> to recover full cont
               continue;
           }
 
-          const isIncluded = rawIncluded.some(inc => arePathsEqual(inc, tf) || inc === cleanTf);
-          const isMuted = currentMuted.some(m => arePathsEqual(m, tf) || m === cleanTf);
+          const isIncluded = rawIncluded.some((inc: string) => arePathsEqual(inc, tf) || inc === cleanTf);
+          const isMuted = currentMuted.some((m: string) => arePathsEqual(m, tf) || m === cleanTf);
 
           if (!isIncluded || isMuted) {
               // Check if file actually exists on disk with content
@@ -1613,7 +1607,6 @@ If you need to modify files, privilege using <unmute_files> to recover full cont
               try {
                   const res = await this._contextManager.resolveWorkspaceFromPath(tf);
                   if (res) {
-                      const stat = await vscode.workspace.fs.stat(res.uri).catch(() => null);
                       // Only mark as existing if it is an actual file with content (> 0 bytes)
                       if (stat && stat.type === vscode.FileType.File && stat.size > 0) {
                           existsOnDisk = true;
@@ -1632,13 +1625,13 @@ If you need to modify files, privilege using <unmute_files> to recover full cont
               }
 
               // 3. Check if blocks targeting this file are creating or initializing the file
-              const blocksForTf = blocks.filter(b => {
+              const blocksForTf = blocks.filter((b: any) => {
                   const attrs = parseFileTagAttributes(b.attrStr, b.rawContent);
                   const p = attrs?.path ? (attrs.path.includes(':') && !/^[a-zA-Z]:[\\/]/.test(attrs.path) ? attrs.path.split(':')[0] : attrs.path) : '';
                   return arePathsEqual(p, tf) || p.replace(/\\/g, '/').toLowerCase().trim() === cleanTf;
               });
 
-              const isCreatingOrDeletingFile = blocksForTf.some(b => {
+              const isCreatingOrDeletingFile = blocksForTf.some((b: any) => {
                   const attrs = parseFileTagAttributes(b.attrStr, b.rawContent);
                   if (attrs?.action === 'write' || (attrs?.action as string) === 'delete') return true;
                   // Aider creation hunk with empty search block
@@ -2245,7 +2238,7 @@ If you need to modify files, privilege using <unmute_files> to recover full cont
                         rawFiles,
                         (this._currentDiscussion as any)?.includedFiles
                     );
-                    const filesWithWeights = await Promise.all(reconciledLoadFiles.map(async f => {
+                    const filesWithWeights = await Promise.all(reconciledLoadFiles.map(async (f: any) => {
                         let bytes = f.bytes || 0;
                         let tokens = f.tokens || 0;
                         let mtime = f.mtime || 0;
@@ -2362,7 +2355,7 @@ If you need to modify files, privilege using <unmute_files> to recover full cont
                     }
                 });
 
-                const metricsToSend = this._currentDiscussion?.lastTokenMetrics || {
+                const metricsToSend: any = this._currentDiscussion?.lastTokenMetrics || {
                     total: totalFileTokens + 3500,
                     contextSize: finalSize,
                     segments: {
@@ -2554,25 +2547,25 @@ If you need to modify files, privilege using <unmute_files> to recover full cont
       for (const m of searchSlice) {
           const text = typeof m.content === 'string' ? m.content : (Array.isArray(m.content) ? m.content.map(p => p.text || '').join('\n') : '');
           if (!text) continue;
-          const addMatch = text.match(/<add_files_to_context\b[^>]*?>([\s\S]*?)<\/add_files_to_context>/gi);
-          if (addMatch) {
-              for (const match of addMatch) {
-                  const inner = match.replace(/<\/?add_files_to_context\b[^>]*?>/gi, '');
-                  inner.split(/[\r\n,]+/).map(p => p.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean).forEach(p => files.add(p.replace(/\\/g, '/').toLowerCase().trim()));
-              }
-          }
-          const unmuteMatch = text.match(/<unmute_files\b[^>]*?>([\s\S]*?)<\/unmute_files>/gi);
-          if (unmuteMatch) {
-              for (const match of unmuteMatch) {
-                  const inner = match.replace(/<\/?unmute_files\b[^>]*?>/gi, '');
-                  inner.split(/[\r\n,]+/).map(p => p.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean).forEach(p => files.add(p.replace(/\\/g, '/').toLowerCase().trim()));
-              }
-          }
-      }
-      return files;
-  }
+const addMatch = text.match(/<add_files_to_context\b[^>]*?>([\s\S]*?)<\/add_files_to_context>/gi);
+if (addMatch) {
+    for (const match of addMatch) {
+        const inner = match.replace(/<\/?add_files_to_context\b[^>]*?>/gi, '');
+        inner.split(/[\r\n,]+/).map((p: string) => p.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean).forEach((p: string) => files.add(p.replace(/\\/g, '/').toLowerCase().trim()));
+    }
+}
+const unmuteMatch = text.match(/<unmute_files\b[^>]*?>([\s\S]*?)<\/unmute_files>/gi);
+if (unmuteMatch) {
+    for (const match of unmuteMatch) {
+        const inner = match.replace(/<\/?unmute_files\b[^>]*?>/gi, '');
+        inner.split(/[\r\n,]+/).map((p: string) => p.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean).forEach((p: string) => files.add(p.replace(/\\/g, '/').toLowerCase().trim()));
+    }
+}
+}
+return files;
+}
 
-  private getPreviousTurnFiles(): Set<string> {
+private getPreviousTurnFiles(): Set<string> {
       const files = new Set<string>();
       for (const f of this._currentPromptAddedFiles) {
           files.add(f.replace(/\\/g, '/').toLowerCase().trim());
@@ -2587,14 +2580,14 @@ If you need to modify files, privilege using <unmute_files> to recover full cont
           if (addMatch) {
               for (const match of addMatch) {
                   const inner = match.replace(/<\/?add_files_to_context\b[^>]*?>/gi, '');
-                  inner.split(/[\r\n,]+/).map(p => p.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean).forEach(p => files.add(p.replace(/\\/g, '/').toLowerCase().trim()));
+                  inner.split(/[\r\n,]+/).map((p: string) => p.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean).forEach((p: string) => files.add(p.replace(/\\/g, '/').toLowerCase().trim()));
               }
           }
           const unmuteMatch = text.match(/<unmute_files\b[^>]*?>([\s\S]*?)<\/unmute_files>/gi);
           if (unmuteMatch) {
               for (const match of unmuteMatch) {
                   const inner = match.replace(/<\/?unmute_files\b[^>]*?>/gi, '');
-                  inner.split(/[\r\n,]+/).map(p => p.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean).forEach(p => files.add(p.replace(/\\/g, '/').toLowerCase().trim()));
+                  inner.split(/[\r\n,]+/).map((p: string) => p.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean).forEach((p: string) => files.add(p.replace(/\\/g, '/').toLowerCase().trim()));
               }
           }
           const fileMatch = text.match(/^[ \t]*<file\s+([^>]*?)>/gim);
@@ -2804,7 +2797,7 @@ public async addFilesToDiscussionContext(paths: string[], state: any = 'included
             discFiles.push({ path: cleanP, state });
             added.push(cleanP);
         } else if (typeof existing === 'object') {
-            if (state === 'included' && existing.symbols) {
+            if (state === 'included' && (existing as any).symbols) {
                 delete existing.symbols;
             }
             if (existing.state !== state) {
@@ -2855,7 +2848,7 @@ public async commitDiscussionFilesToGlobal(): Promise<void> {
     ChatPanel._globalSyncQueue = ChatPanel._globalSyncQueue.then(async () => {
         const provider = this._contextManager.getContextStateProvider();
         if (provider && discFiles.length > 0) {
-            const pathsToAdd = discFiles.map(f => typeof f === 'string' ? f : f.path).filter(Boolean);
+            const pathsToAdd = discFiles.map((f: any) => typeof f === 'string' ? f : f.path).filter((f: any): f is string => !!f);
             await provider.addFilesToContext(pathsToAdd);
         }
         await this._discussionManager.saveLastMutedFiles(discMuted);
@@ -3398,9 +3391,10 @@ public async commitDiscussionFilesToGlobal(): Promise<void> {
 
                     const { arePathsEqual: arePathsEqualCtx } = require('../../utils');
                     const isSparseModeStats = self._discussionCapabilities.sparseMode === true;
+                    const rawIncluded = context.images ? reconciledFiles : reconciledFiles;
                     const unmutedFiles = isSparseModeStats
                         ? []
-                        : (includedFiles && includedFiles.length > 0 ? includedFiles : rawIncluded).filter(f => {
+                        : (includedFiles && includedFiles.length > 0 ? includedFiles : rawIncluded).filter((f: any) => {
                             const isFileMuted = (mutedFiles || []).some((m: string) => arePathsEqualCtx(m, f.path));
                             return !isFileMuted;
                         });
@@ -3412,7 +3406,7 @@ public async commitDiscussionFilesToGlobal(): Promise<void> {
                             contentTokens = Math.ceil(context.selectedFilesContent.length / 3.5) || 0;
                         }
                         if (contentTokens === 0) {
-                            contentTokens = unmutedFiles.reduce((sum, f) => {
+                            contentTokens = unmutedFiles.reduce((sum: number, f: any) => {
                                 let t = f.tokens || 0;
                                 if (t === 0 && f.bytes) t = Math.ceil(f.bytes / 3.5);
                                 if (t === 0) {
@@ -4954,10 +4948,10 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
     this._pendingJustAddedFiles.clear();
 
     const isNewUserPrompt = userMessage.role === 'user' && 
-        (typeof userMessage.content === 'string' 
-            ? !userMessage.content.startsWith('FORM_SUBMISSION:') && !userMessage.content.startsWith('STOP_REQUESTED')
-            : true);
-    if (isNewUserPrompt && !(message as any).isMultiPartContinuation) {
+    (typeof userMessage.content === 'string' 
+        ? !userMessage.content.startsWith('FORM_SUBMISSION:') && !userMessage.content.startsWith('STOP_REQUESTED')
+        : true);
+if (isNewUserPrompt && !(message as any).isMultiPartContinuation) {
         this._currentPromptAddedFiles.clear();
         this._activeMultiPartPlan = undefined;
     }
@@ -5000,7 +4994,7 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
 
     // Debug sandbox branch creation
     if (this._discussionCapabilities.debugMode && message.role !== 'system') {
-        this.processManager.updateDescription(processId, "🐞 Creating Debug Sandbox...");
+        this.processManager.updateDescription(processId, "Creating Debug Sandbox...");
         this.updateGeneratingState();
         const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
         if (workspaceFolder) {
@@ -5025,7 +5019,7 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
 
     // Multi-Agent Herd Mode execution
     if (this._discussionCapabilities.herdMode && this.herdManager) {
-        this.processManager.updateDescription(processId, "🐂 Planning herd...");
+        this.processManager.updateDescription(processId, "Planning herd...");
         this.updateGeneratingState();
 
         try {
@@ -5045,7 +5039,7 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
                 skipInPrompt: true 
             });
 
-            this.processManager.updateDescription(processId, "🐂 Assembling team...");
+            this.processManager.updateDescription(processId, "Assembling team...");
             const plan = modelPool.length > 0
                 ? await this.herdManager.planDynamicHerd(
                     promptText,
@@ -5065,7 +5059,7 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
                 return;
             }
 
-            this.processManager.updateDescription(processId, "🐂 Herd thinking...");
+            this.processManager.updateDescription(processId, "Herd thinking...");
 
             const importedIds = this._currentDiscussion?.importedSkills || [];
             const isContextMuted = this._discussionCapabilities?.disableProjectContext === true;
@@ -5225,7 +5219,7 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
         const isSparseMode = this._discussionCapabilities.sparseMode === true;
         const useLibrarian = !isSparseMode && this._discussionCapabilities.useLibrarian === true && this._discussionCapabilities.contextGovernorEnabled !== false;
         const isFastMode = !useLibrarian;
-        const isMultiPartCont = !!(message as any).isMultiPartContinuation || !!userMessage.isMultiPartContinuation;
+        const isMultiPartCont = !!(message as any).isMultiPartContinuation || !!(userMessage as any).isMultiPartContinuation;
 
         const isGreetingOnly = /^(?:hi|hello|hey|greetings|good\s+(?:morning|afternoon|evening)|thanks|thank\s+you)\b/i.test(rawUserPromptText.trim()) && rawUserPromptText.trim().split(/\s+/).length <= 4;
 
@@ -5244,7 +5238,7 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
         let librarianMasterReport = "";
 
         if (shouldRunMasterLibrarian) {
-            this.processManager.updateDescription(processId, "📚 Librarian: Phase 0 fast inspection of context...");
+            this.processManager.updateDescription(processId, "Librarian: Phase 0 fast inspection of context...");
             this.updateGeneratingState();
 
             const phase0StartHtml = `### 📚 **Lead Librarian: Phase 0 — Fast Context Inspection**\n\n<div class="waiting-animation" style="display:flex; align-items:center; gap:8px; opacity:0.85; padding:6px 0;"><div class="spinner"></div> <span>Evaluating active context files against your request...</span></div>`;
@@ -5272,7 +5266,7 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
             if (fastInspectionRes.sufficient) {
                 // If original files in context are ok, use them directly as if there were no librarian
                 this.log(`[Librarian Phase 0] Context is sufficient: "${fastInspectionRes.rationale}". Calling Coder directly.`);
-                this.processManager.updateDescription(processId, "⚡ Context verified sufficient. Calling Coder directly...");
+                this.processManager.updateDescription(processId, "Context verified sufficient. Calling Coder directly...");
                 this.updateGeneratingState();
                 await this.updateMessageContent(assistantMessageId, `✅ **Phase 0**: Context verified sufficient (${fastInspectionRes.rationale || 'all required files active'}). Starting Coder...\n\n`, false);
             } else {
@@ -5292,7 +5286,7 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
                 }
 
                 // Phase 1 Scouting & Phase 2/3 Understanding & Planning
-                this.processManager.updateDescription(processId, "📚 Librarian: Scouting codebase & dependencies...");
+                this.processManager.updateDescription(processId, "Librarian: Scouting codebase & dependencies...");
                 this.updateGeneratingState();
 
                 const liveScoutPlaceholder = `### 📚 **Lead Librarian: Scouting & Architecture**\n\n<div class="waiting-animation" style="display:flex; align-items:center; gap:8px; opacity:0.85; padding:6px 0;"><div class="spinner"></div> <span>Inspecting codebase, AST &amp; dependencies...</span></div>`;
@@ -5484,7 +5478,7 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
         }
 
         // Phase 1: Context & File Ingestion for Worker
-        this.processManager.updateDescription(processId, isFastMode ? "Coding..." : `Reading context files & workspace tree...`);
+        this.processManager.updateDescription(processId, isFastMode ? "Preparing context..." : `Reading context files & workspace tree...`);
         this.updateGeneratingState();
 
         // Ensure personality matches user's chosen active personality on this discussion
@@ -5548,7 +5542,10 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
         let firstTokenTimestamp: number | undefined;
 
         let currentTurnIndex = 0;
-        const maxTurnsLimit = (this._discussionCapabilities as any).autoMaxRounds || 12;
+        let maxTurnsLimit = (this._discussionCapabilities as any).autoMaxRounds || 12;
+        const baseMaxTurnsLimit = maxTurnsLimit;
+        // Safety ceiling: the model may request more rounds near the limit, but never unboundedly.
+        const MAX_TOTAL_AUTO_ROUNDS = baseMaxTurnsLimit * 3;
         const completedDynamicActions: string[] = [];
 
         let lastExecutedFingerprint = "";
@@ -5575,7 +5572,7 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
             notes: string[];
         }
         const roundSummaries: TurnRoundSummary[] = [];
-        const roundMetrics: Array<{ round: number; durationMs: number; inputTokens: number; outputTokens: number; scoutingCount: number; patchesCount: number }> = [];
+        const roundMetrics: Array<{ round: number; durationMs: number; generationMs: number; executionMs: number; inputTokens: number; outputTokens: number; scoutingCount: number; patchesCount: number }> = [];
         let harnessStatsEmitted = false;
         let stoppedByMaxRounds = false;
 
@@ -5709,7 +5706,7 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
             }
 
             if (parsedParts.length === 0) return null;
-            parsedParts.forEach((p, idx) => {
+            parsedParts.forEach((p: any, idx: number) => {
                 p.partIndex = idx;
                 p.totalParts = parsedParts.length;
             });
@@ -5993,7 +5990,7 @@ The user has CONFIRMED and VALIDATED your plan.
             if (controller?.signal.aborted || currentTurnIndex >= maxTurnsLimit) {
                 if (currentTurnIndex >= maxTurnsLimit && !controller?.signal.aborted) {
                     stoppedByMaxRounds = true;
-                    const limitNotice = `🛑 **Stopped: Max Auto-Mode Rounds Reached** (${maxTurnsLimit}/${maxTurnsLimit} rounds). Any pending patches from the last round have been processed. Review the results above and continue manually if needed.`;
+                    const limitNotice = `🛑 **Stopped: Max Auto-Mode Rounds Reached** (${maxTurnsLimit}/${maxTurnsLimit} rounds). Any pending patches from the last round have been processed.\n\n➡️ **Do you want me to continue?** Reply "continue" (or hit Continue) and I will extend the round budget and keep working. (Tip: while auto-executing, the model can self-extend by emitting \`[[request_more_rounds]]\` before the budget runs out.)`;
                     const limitCollapsible = `\n\n<details class="processing-block"><summary style="color:var(--vscode-charts-orange);"><i class="codicon codicon-warning"></i> Stopped: Max Auto-Mode Rounds Reached (${maxTurnsLimit}/${maxTurnsLimit} rounds)</summary><div class="processing-body">\n\n${limitNotice}\n\n</div></details>
 
 \n\n`;
@@ -6059,7 +6056,7 @@ The user has CONFIRMED and VALIDATED your plan.
             const roundInputChars = loopMessages.reduce((sum, m) => sum + (typeof m.content === 'string' ? m.content.length : 0), 0);
             const roundInputTokens = Math.ceil(roundInputChars / 3.5);
 
-            this.processManager.updateDescription(processId, isFastMode ? "Coding..." : `Coding... (Round ${currentTurnIndex}/${maxTurnsLimit})`);
+            this.processManager.updateDescription(processId, isFastMode ? "Thinking (waiting for model response)..." : `Waiting for model response... (Round ${currentTurnIndex}/${maxTurnsLimit})`);
             if (!this._isDisposed && this._panel?.webview) {
                 this._panel.webview.postMessage({
                     command: 'updateRoundProgress',
@@ -6106,6 +6103,8 @@ The user has CONFIRMED and VALIDATED your plan.
                 });
             }
             const bufferBeforeTurn = currentFullResponseBuffer;
+            let roundGenStart = 0;
+            let roundGenerationMs = 0;
 
             let turnResponse = "";
             let turnEndedByTag = false;
@@ -6148,19 +6147,28 @@ The user has CONFIRMED and VALIDATED your plan.
                 controller.signal.addEventListener('abort', onParentAbort, { once: true });
             }
 
-            this.processManager.updateDescription(processId, isFastMode ? "Coding..." : `Assistant Turn ${currentTurnIndex}: Reasoning & Evaluating...`);
+            this.processManager.updateDescription(processId, isFastMode ? "Thinking (waiting for first token)..." : `Connecting to model (Round ${currentTurnIndex}/${maxTurnsLimit})... waiting for first token`);
             this.updateGeneratingState();
 
+            roundGenStart = Date.now();
             try {
+                this.streamingPhaseTracker.reset();
                 await this._lollmsAPI.sendChat(loopMessages, (chunk) => {
                     if (controller?.signal.aborted || turnStreamController.signal.aborted) return;
                     if (firstTokenTimestamp === undefined) {
                         firstTokenTimestamp = Date.now();
+                        // Only now is the model actually "coding" — until the first token we were merely waiting.
+                        this.processManager.updateDescription(processId, isFastMode ? "Coding..." : `Coding... (Round ${currentTurnIndex}/${maxTurnsLimit})`);
                     }
                     turnResponse += chunk;
                     currentFullResponseBuffer += chunk;
                     fullResponse = currentFullResponseBuffer;
                     this.updateThinkTimingsFromBuffer(currentFullResponseBuffer, thinkTimings, firstTokenTimestamp);
+
+                    const phaseLabel = this.streamingPhaseTracker.feed(chunk);
+                    if (phaseLabel) {
+                        this.processManager.updateDescription(processId, phaseLabel);
+                    }
 
                     this._panel.webview.postMessage({ 
                         command: 'appendMessageChunk', 
@@ -6183,6 +6191,7 @@ The user has CONFIRMED and VALIDATED your plan.
             } finally {
                 controller.signal.removeEventListener('abort', onParentAbort);
             }
+            roundGenerationMs = Math.max(0, Date.now() - roundGenStart);
 
             if (controller?.signal.aborted) {
                 const abortErr = new Error('AbortError');
@@ -6217,6 +6226,8 @@ The user has CONFIRMED and VALIDATED your plan.
                     roundMetrics.push({
                         round: currentTurnIndex,
                         durationMs: roundDurationMs,
+                        generationMs: roundGenerationMs,
+                        executionMs: Math.max(0, roundDurationMs - roundGenerationMs),
                         inputTokens: roundInputTokens,
                         outputTokens: roundOutputTokens,
                         scoutingCount: roundEntry.scoutingActions.length,
@@ -6264,6 +6275,33 @@ The user has CONFIRMED and VALIDATED your plan.
                     this._panel.webview.postMessage({ command: 'collapseLibrarianMessages' });
                 }
             };
+
+            // --- 🔄 EXTENSIBLE ROUND BUDGET: model-initiated round extension ---
+            // When the LLM still needs more automatic rounds, it can emit [[request_more_rounds]]
+            // (optionally [[request_more_rounds=8]]) instead of finishing. We grant the extension
+            // (capped by MAX_TOTAL_AUTO_ROUNDS) and strip the marker from the response/buffer.
+            const MORE_ROUNDS_MARKER = /\[\[\s*request_more_rounds(?:\s*[:=]\s*(\d+))?\s*\]\]/i;
+            if (MORE_ROUNDS_MARKER.test(turnResponse)) {
+                const markerMatch = turnResponse.match(MORE_ROUNDS_MARKER);
+                const requestedRounds = markerMatch && markerMatch[1] ? parseInt(markerMatch[1], 10) : 6;
+                const extension = Math.max(1, Math.min(12, Number.isNaN(requestedRounds) ? 6 : requestedRounds));
+                const newLimit = Math.min(MAX_TOTAL_AUTO_ROUNDS, maxTurnsLimit + extension);
+                const grantedRounds = newLimit - maxTurnsLimit;
+                if (grantedRounds > 0) {
+                    maxTurnsLimit = newLimit;
+                    roundEntry.notes.push(`Model requested +${grantedRounds} round(s); budget extended to ${maxTurnsLimit} (cap ${MAX_TOTAL_AUTO_ROUNDS}).`);
+                    this.log(`[Auto Mode] Round budget extended by ${grantedRounds} -> ${maxTurnsLimit} (base ${baseMaxTurnsLimit}, cap ${MAX_TOTAL_AUTO_ROUNDS}) at model request.`, 'INFO');
+                    const strippedMarker = (s: string) => s.replace(MORE_ROUNDS_MARKER, '').replace(/[ \t]+\n/g, '\n').trim();
+                    turnResponse = strippedMarker(turnResponse);
+                    if (currentFullResponseBuffer) {
+                        currentFullResponseBuffer = strippedMarker(currentFullResponseBuffer);
+                        fullResponse = currentFullResponseBuffer;
+                        if (assistantMessageId) {
+                            await this.updateMessageContent(assistantMessageId, currentFullResponseBuffer, true);
+                        }
+                    }
+                }
+            }
 
             const requiresEndTagCap = (this._discussionCapabilities as any).requireExplicitEndTag === true ||
                 (this._currentDiscussion?.capabilities as any)?.requireExplicitEndTag === true;
@@ -6314,6 +6352,7 @@ The user has CONFIRMED and VALIDATED your plan.
                 { tag: 'manage_symbols', pattern: /<manage_symbols\b([^>]*?)(?:\/>|>([\s\S]*?)<\/manage_symbols>)/gim },
                 { tag: 'list_context', pattern: /<list_context\b([^>]*?)(?:\/>|>([\s\S]*?)<\/list_context>)/gim },
                 { tag: 'note', pattern: /<note\b([^>]*?)>([\s\S]*?)<\/note>/gim },
+                { tag: 'preserve', pattern: /<preserve\b([^>]*?)>([\s\S]*?)<\/preserve>/gim },
                 { tag: 'query_architecture', pattern: /<query_architecture\b([^>]*?)>([\s\S]*?)<\/query_architecture>/gim },
                 { tag: 'sparql', pattern: /<sparql\b([^>]*?)(?:\/>|>([\s\S]*?)<\/sparql>)/gim },
                 { tag: 'run_tests', pattern: /<run_tests\b([^>]*?)(?:\/>|>(?:([\s\S]*?)<\/run_tests>)?)/gim },
@@ -6529,8 +6568,8 @@ The user has CONFIRMED and VALIDATED your plan.
                             const batch = scoutJobs.slice(i, i + parallelLimit);
                             const results = await Promise.all(batch.map(j =>
                                 this.runSubAgent(j.opts)
-                                    .then(r => ({ idx: j.idx, report: r.report }))
-                                    .catch(e => ({ idx: j.idx, report: `Error: ${e?.message || e}` }))
+                                    .then((r: any) => ({ idx: j.idx, report: r.report }))
+                                    .catch((e: any) => ({ idx: j.idx, report: `Error: ${e?.message || e}` }))
                             ));
                             for (const r of results) scoutResults.set(r.idx, r.report);
                         }
@@ -6611,11 +6650,11 @@ The user has CONFIRMED and VALIDATED your plan.
                             const filesToAdd = Array.from(new Set([...attrFiles, ...bodyFiles]));
                             if (filesToAdd.length > 0) {
                                 const provider = this._contextManager.getContextStateProvider();
-                                const rawInc = provider ? provider.getIncludedFiles() : [];
-                                const reconciledInc = this.reconcileDiscussionFiles(rawInc, (this._currentDiscussion as any)?.includedFiles);
+                                const rawFiles = provider ? provider.getIncludedFiles() : [];
+                                const reconciledInc = this.reconcileDiscussionFiles(rawFiles, (this._currentDiscussion as any)?.includedFiles);
                                 const currentInc = reconciledInc
-                                    .filter(fi => fi && fi.path && fi.state !== 'definitions-only' && (fi.state as string) !== 'structure')
-                                    .map(fi => fi.path.replace(/\\/g, '/').toLowerCase());
+                                    .filter((fi: any) => fi && fi.path && fi.state !== 'definitions-only' && (fi.state as string) !== 'structure')
+                                    .map((fi: any) => fi.path.replace(/\\/g, '/').toLowerCase());
                                 const currentMuted = (this._currentDiscussion?.mutedFiles || []).map(m => m.replace(/\\/g, '/').toLowerCase());
 
                                 const { arePathsEqual: arePathsEqualTurn } = require('../../utils');
@@ -6730,10 +6769,6 @@ The user has CONFIRMED and VALIDATED your plan.
                             const rawAttr = action.attrStr || "";
                             const rawParams = action.params || "";
                             const targetFiles: string[] = [];
-                            const addF = (p: string) => {
-                                const clean = p.trim().replace(/^['"`]|['"`]$/g, '').replace(/^-\s*/, '').trim();
-                                if (clean && !targetFiles.includes(clean)) targetFiles.push(clean);
-                            };
 
                             const attrRegex = /(?:path|paths|files|target)=["']([^"']+)["']/gi;
                             let am: RegExpExecArray | null;
@@ -7061,7 +7096,7 @@ The user has CONFIRMED and VALIDATED your plan.
                             const secPath = action.params.trim();
                             try {
                                 const { KnowledgeManager } = require('../../knowledgeManager');
-                                const km = new KnowledgeManager(this._discussionManager.context);
+                                const km = new KnowledgeManager((this._discussionManager as any).context);
                                 const newScore = await km.incrementAccessCount(secPath);
                                 const secContent = await km.readSectionKnowledge(secPath);
                                 toolResult = `### 📖 KNOWLEDGE SECTION LOADED: \`${secPath}\` [${newScore}]\n\`\`\`markdown\n${secContent || '(Section content empty)'}\n\`\`\``;
@@ -7080,7 +7115,7 @@ The user has CONFIRMED and VALIDATED your plan.
                             const cleanContent = action.params.replace(/^[^\n]*\n/, '').trim();
                             try {
                                 const { KnowledgeManager } = require('../../knowledgeManager');
-                                const km = new KnowledgeManager(this._discussionManager.context);
+                                const km = new KnowledgeManager((this._discussionManager as any).context);
                                 await km.updateKnowledge(secPath, cleanContent || action.params);
                                 toolResult = `Successfully updated knowledge for \`${secPath || 'root'}\`.`;
                                 isSuccess = true;
@@ -7258,6 +7293,26 @@ The user has CONFIRMED and VALIDATED your plan.
                                 isSuccess = true;
                                 completedDynamicActions.push(`Appended scratchpad note`);
                             }
+                        } else if (action.tag === 'preserve') {
+                            const preserveBody = (action.params || '').trim();
+                            if (!preserveBody || !folders?.[0]) {
+                                toolResult = 'Error: Empty <preserve> body or no workspace.';
+                                isSuccess = false;
+                            } else {
+                                const fsMod = require('fs');
+                                const pathMod = require('path');
+                                const lollmsDir = pathMod.join(folders[0].uri.fsPath, '.lollms');
+                                if (!fsMod.existsSync(lollmsDir)) fsMod.mkdirSync(lollmsDir, { recursive: true });
+                                const preservedPath = pathMod.join(lollmsDir, 'preserved_context.md');
+                                const title = action.attrStr.match(/\btitle\s*=\s*["']([^"']+)["']/i)?.[1]?.trim() || 'Verbatim context';
+                                const source = action.attrStr.match(/\bsource\s*=\s*["']([^"']+)["']/i)?.[1]?.trim();
+                                const sourceLine = source ? `\nSource: ${source}` : '';
+                                const entry = `\n## ${title}\nRound: ${currentTurnIndex}${sourceLine}\n\n<!-- LOLLMS_PRESERVED_VERBATIM -->\n${preserveBody}\n<!-- /LOLLMS_PRESERVED_VERBATIM -->\n`;
+                                fsMod.appendFileSync(preservedPath, entry, 'utf8');
+                                toolResult = `✅ Preserved ${preserveBody.length} characters verbatim in .lollms/preserved_context.md. This content is injected into every round and history compaction.`;
+                                isSuccess = true;
+                                completedDynamicActions.push(`Preserved verbatim context: ${title}`);
+                            }
                         } else if (action.tag === 'query_architecture' || action.tag === 'sparql') {
                             if (this._discussionCapabilities.sparqlEnabled === false) {
                                 toolResult = "Error: <sparql> / <query_architecture> is currently disabled in the HUD. Enable SPARQL in HUD options to use it.";
@@ -7299,23 +7354,6 @@ The user has CONFIRMED and VALIDATED your plan.
                             const attrStr = action.attrStr || "";
                             const rawInner = action.params || "";
                             const targets: string[] = [];
-                            const addT = (v: string) => {
-                                const c = v.trim().replace(/^['"`]|['"`]$/g, '').replace(/^-\s*/, '').trim();
-                                if (c && !c.startsWith('<') && !targets.includes(c)) targets.push(c);
-                            };
-                            const tAttrRegex = /(?:targets|files|paths|path|file)=["']([^"']+)["']/gi;
-                            let tm: RegExpExecArray | null;
-                            while ((tm = tAttrRegex.exec(attrStr)) !== null) {
-                                const val = tm[1].trim();
-                                if (val.startsWith('[') && val.endsWith(']')) {
-                                    try {
-                                        const arr = JSON.parse(val.replace(/'/g, '"'));
-                                        if (Array.isArray(arr)) arr.forEach(x => addT(String(x)));
-                                    } catch { val.slice(1, -1).split(/[\r\n,]+/).forEach(addT); }
-                                } else {
-                                    val.split(/[\r\n,;]+/).forEach(addT);
-                                }
-                            }
                             if (rawInner && rawInner !== attrStr.trim()) {
                                 rawInner.split(/[\r\n,;]+/).forEach(addT);
                             }
@@ -7639,7 +7677,7 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                                     isSuccess = false;
                                 } else {
                                     toolDisplayName = opts.label;
-                                    this.processManager.updateDescription(processId, `🎭 ${opts.role === 'writer' ? '✍️ Writer' : '🔍 Scout'} (${opts.label}): Working...`);
+                                    this.processManager.updateDescription(processId, `${opts.role === 'writer' ? 'Writer' : 'Scout'} (${opts.label}): Working...`);
                                     this.updateGeneratingState();
                                     const { report } = await this.runSubAgent(opts);
                                     toolResult = `### 🎭 SUB-AGENT REPORT (${opts.label})\n${report || '(No report returned)'}`;
@@ -7753,7 +7791,7 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                     let blockWidgetHtml = "";
 
                     if (action.tag === 'add_files_to_context') {
-                        const filesToAdd = action.params.split(/[\s\r\n,]+/).map(f => f.trim()).filter(f => f);
+                        const filesToAdd = action.params.split(/[\s\r\n,]+/).map((f: any) => f.trim()).filter((f: any) => f);
                         blockWidgetHtml = `\n\n<details open class="processing-block"><summary style="${summaryColor}"><i class="codicon ${isSuccess ? 'codicon-cloud-download' : 'codicon-error'}"></i> ${isSuccess ? 'Loaded Files Context' : 'File Loading Notice'}: ${filesToAdd.join(', ')}</summary><div class="processing-body">\n${safeToolResult}\n</div></details>\n\n`;
                     } else if (action.tag === 'mute_files') {
                         const files = action.params.split(/[\s\r\n,]+/).map(f => f.trim()).filter(Boolean);
@@ -7784,11 +7822,11 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                         blockWidgetHtml = `\n\n<details open class="processing-block"><summary style="${summaryColor}"><i class="codicon ${isSuccess ? 'codicon-search' : 'codicon-error'}"></i> Grep Code Search: ${action.params.substring(0, 50)}</summary><div class="processing-body">\n${safeToolResult}\n</div></details>\n\n`;
                     } else if (action.tag === 'query_architecture' || action.tag === 'sparql') {
                         const sparql = action.params.trim();
-                        blockWidgetHtml = `\n\n<details open class="processing-block"><summary style="${summaryColor}"><i class="codicon codicon-graph"></i> ${isSuccess ? 'Architecture Query (SPARQL)' : 'SPARQL Query Failed'}</summary><div class="processing-body">\`\`\`sparql\n${sparql}\n\`\`\`\n\n**Result:**\n${safeToolResult}</div></details>\n\n`;
+                        blockWidgetHtml = `\n\n<details open class="processing-block"><summary style="${summaryColor}"><i class="codicon codicon-graph"></i> ${isSuccess ? 'Architecture Query (SPARQL)' : 'SPARQL Query Failed'}</summary><div class="processing-body">\`\`\`sparql\n${sparql}\n\`\`\`\n\n**Result:**\n${safeToolResult}\n</div></details>\n\n`;
                     } else if (action.tag === 'run_tests') {
                         blockWidgetHtml = `\n\n<details open class="processing-block"><summary style="${summaryColor}"><i class="codicon codicon-beaker"></i> ${isSuccess ? 'Tests Passed' : 'Tests Failed'}: ${toolDisplayName}</summary><div class="processing-body">\n${safeToolResult}\n</div></details>\n\n`;
                     } else {
-                        blockWidgetHtml = `\n\n<details open class="processing-block"><summary style="${summaryColor}"><i class="codicon codicon-tools"></i> ${headerPrefix}: ${safeToolDisplayName}</summary><div class="processing-body">**Output:**\n${safeToolResult}</div></details>
+                        blockWidgetHtml = `\n\n<details open class="processing-block"><summary style="${summaryColor}"><i class="codicon codicon-tools"></i> ${headerPrefix}: ${safeToolDisplayName}</summary><div class="processing-body">**Output:**\n${safeToolResult}\n</div></details>
 
 \n\n`;
                     }
@@ -7804,6 +7842,7 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                         currentFullResponseBuffer += '\n</think>\n';
                     }
 
+                    blockWidgetHtml = this.decorateProcessingCard(blockWidgetHtml, isSuccess);
                     currentFullResponseBuffer += blockWidgetHtml;
                     fullResponse = currentFullResponseBuffer;
 
@@ -7901,9 +7940,9 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                 if (typeof batchUserMsg.content === 'string') {
                     let roundBudgetNotice = `\n\n🔄 **Auto-Mode Round Budget**: ${roundsRemaining} of ${maxTurnsLimit} round(s) remaining (next is Round ${currentTurnIndex + 1}/${maxTurnsLimit}).`;
                     if (roundsRemaining === 1) {
-                        roundBudgetNotice += `\n🛑 **LAST AUTO-MODE ROUND**: This is your FINAL automatic turn. Wrap up, clean up any temporary instrumentation/scratch files, deliver your final report, and ask the user if they want you to continue.`;
+                        roundBudgetNotice += `\n🛑 **LAST AUTO-MODE ROUND**: This is your FINAL automatic turn. If work is NOT done, emit \`[[request_more_rounds]]\` (optionally \`[[request_more_rounds=8]]\`) in THIS response to extend the budget; do not stop silently. Otherwise wrap up, clean up temporary instrumentation/scratch files, deliver your final report, and end with </end>.`;
                     } else if (roundsRemaining <= 3) {
-                        roundBudgetNotice += `\n⚠️ **APPROACHING ROUND LIMIT**: Prepare to conclude, clean up any temporary instrumentation/scratch files, and either emit your final summary or ask the user for more rounds if additional work is needed.`;
+                        roundBudgetNotice += `\n⚠️ **APPROACHING ROUND LIMIT**: Prepare to conclude and clean up temporary files. If you will not finish before the limit, emit \`[[request_more_rounds]]\` to extend the budget now, otherwise emit your final summary and end with </end>.`;
                     }
                     batchUserMsg.content += roundBudgetNotice;
                 }
@@ -7938,7 +7977,7 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                 if (isSparseMode && turnBudgetOpt.historyCompressed) {
                     cachedSparseBaseMessages = buildLoopMessages(currentContextPayload, false).map(m => ({ ...m }));
                 }
-                if (isSparseMode && turnBudgetOpt.currentTurnCompressed && this._currentDiscussion?.llmHistory) {
+                if (isSparseMode && this._currentDiscussion?.llmHistory) {
                     const existingLlm = this._currentDiscussion.llmHistory;
                     const lastUserPromptIdx = currentPromptMessage?.id
                         ? existingLlm.findIndex(m => m.id === currentPromptMessage!.id)
@@ -8055,9 +8094,9 @@ Keep each phase focused on a small subset (1–3 files${requestedTargetsList.len
                 loopMessages.push({ role: 'assistant', content: stripThinkingTags(turnResponse).trim() });
                 const roundsRemainingEndTag = Math.max(0, maxTurnsLimit - currentTurnIndex);
                 const endTagBudgetWarning = roundsRemainingEndTag === 1
-                    ? `\n🛑 **LAST AUTO-MODE ROUND (1/${maxTurnsLimit} remaining)**: This is your FINAL automatic turn. Deliver your final report, clean up any temporary files, and end with </end> (or ask the user for more rounds).`
+                    ? `\n🛑 **LAST AUTO-MODE ROUND (1/${maxTurnsLimit} remaining)**: This is your FINAL automatic turn. If your work is NOT complete, you MUST emit \`[[request_more_rounds]]\` (optionally \`[[request_more_rounds=8]]\`) in THIS response instead of </end> to extend the budget — do not stop silently. Otherwise, deliver your final report, clean up temporary files, and end with </end>.`
                     : (roundsRemainingEndTag <= 3
-                        ? `\n⚠️ **APPROACHING ROUND LIMIT (${roundsRemainingEndTag}/${maxTurnsLimit} remaining)**: Prepare to wrap up, clean up temporary files, and end with </end> or ask the user for more rounds.`
+                        ? `\n⚠️ **APPROACHING ROUND LIMIT (${roundsRemainingEndTag}/${maxTurnsLimit} remaining)**: Prepare to wrap up and clean up temporary files. If you will NOT finish before the limit, emit \`[[request_more_rounds]]\` (optionally \`[[request_more_rounds=8]]\`) in your response to extend the budget BEFORE it runs out — otherwise end with </end>.`
                         : `\n🔄 **Auto-Mode Round Budget**: ${roundsRemainingEndTag} of ${maxTurnsLimit} round(s) remaining.`);
                 const endTagContinuationMsg: ChatMessage = {
                     role: 'user',
@@ -8232,7 +8271,7 @@ Respond immediately.`
             }
 
             const activeContextTokens = this._currentDiscussion?.lastTokenMetrics?.total || 0;
-            const contextWindowSize = this._currentDiscussion?.lastTokenMetrics?.contextSize || getContextLimitForModel(targetModel) || 128000;
+const contextWindowSize = this._currentDiscussion?.lastTokenMetrics?.contextSize || getContextLimitForModel(targetModel) || 128000;
 
             const statsPayload = JSON.stringify({
                 rounds: roundMetrics.length,
@@ -8360,7 +8399,7 @@ Respond immediately.`
                 let phaseFindings = nextPhase.partInstruction || `Implement modifications for Phase ${nextPartIdx + 1}.`;
 
                 if (!isFastMode) {
-                    this.processManager.updateDescription(processId, `📚 Librarian: Scouting codebase for Phase ${nextPartIdx + 1} of ${totalParts}...`);
+                    this.processManager.updateDescription(processId, `Librarian: Scouting codebase for Phase ${nextPartIdx + 1} of ${totalParts}...`);
                     this.updateGeneratingState();
 
                     const phaseQuery = `Phase ${nextPartIdx + 1} of ${totalParts}:
@@ -8400,7 +8439,7 @@ Objective: ${nextPhase.partInstruction || rawUserPromptText}`;
 
                         const cleanPhaseFindings = (phaseLibRes.advice || phaseLibRes.rationale || nextPhase.partInstruction || '').trim();
                         const phaseSigs = phaseLibRes.signatures ? `\n### 📋 Reference Contracts & Signatures\n${phaseLibRes.signatures}\n\n` : '';
-                        const targetFilesList = phaseLibRes.keptFiles.length > 0 ? phaseLibRes.keptFiles : (nextPhase.editFiles || []);
+                        const targetFilesList = (phaseLibRes.keptFiles && phaseLibRes.keptFiles.length > 0) ? phaseLibRes.keptFiles : (nextPhase.editFiles || []);
                         const phaseTargets = `### 📂 Target Files [C]\n${targetFilesList.map((f: string) => '- `' + f + '`').join('\n')}\n\n`;
 
                         phaseFindings = `### 🏛️ Architecture Findings (Phase ${nextPartIdx + 1} of ${totalParts})
@@ -8419,7 +8458,8 @@ ${phaseSigs}${phaseTargets}> 🎯 **Instructions for Implementation**:
 <summary style="color: var(--vscode-charts-orange); font-weight: bold; cursor: pointer; padding: 6px 10px; display: flex; align-items: center; gap: 6px;">
     <i class="codicon codicon-library"></i> <span>Librarian Directive (Phase ${nextPartIdx + 1} Findings &amp; Instructions)</span>
 </summary>
-<div class="processing-body markdown-body" style="padding: 6px 14px 10px 14px; font-size: 11.5px; line-height: 1.5; white-space: normal; min-height: 90px; max-height: 500px; overflow-y: auto;">${phaseFindings.trim()}</div>
+<div class="processing-body markdown-body" style="padding: 6px 14px 10px 14px; font-size: 11.5px; line-height: 1.5; white-space: normal; min-height: 90px; max-height: 500px; overflow-y: auto;">${phaseFindings.trim()}
+</div>
 </details>\n\n`;
 
                 currentFullResponseBuffer += phaseCardHtml;
@@ -8766,13 +8806,13 @@ ${isConnectionRefused ? `Lollms could not complete the request to \`${(this._lol
           await graph.buildGraph();
       }
 
-      const targetNode = graph.getGraphData().nodes.find(n => n.filePath === filePath);
+      const targetNode = graph.getGraphData().nodes.find((n: any) => n.filePath === filePath);
       let dependencyContent = "";
       if (targetNode) {
           const depFiles = graph.getGraphData().edges
-              .filter(e => e.source === targetNode.id && e.label === 'imports')
-              .map(e => graph.getGraphData().nodes.find(n => n.id === e.target)?.filePath)
-              .filter((path): path is string => !!path);
+              .filter((e: any) => e.source === targetNode.id && e.label === 'imports')
+              .map((e: any) => graph.getGraphData().nodes.find((n: any) => n.id === e.target)?.filePath)
+              .filter((p: any): p is string => !!p);
 
           if (depFiles.length > 0) {
               dependencyContent = await this._contextManager.readSpecificFiles(depFiles);
@@ -9665,7 +9705,7 @@ ${res.output || '(No output recorded)'}
           const secPath = pathMatch ? pathMatch[1].trim() : "";
           try {
               const { KnowledgeManager } = require('../../knowledgeManager');
-              const km = new KnowledgeManager(this._discussionManager.context);
+              const km = new KnowledgeManager((this._discussionManager as any).context);
               await km.updateKnowledge(secPath, innerContent);
               updatedAny = true;
               this.log(`Knowledge base updated for section: '${secPath || 'root'}'`);
@@ -9692,7 +9732,7 @@ ${res.output || '(No output recorded)'}
 
       if (updatedAny) {
           const { KnowledgeManager } = require('../../knowledgeManager');
-          const km = new KnowledgeManager(this._discussionManager.context);
+          const km = new KnowledgeManager((this._discussionManager as any).context);
           const rendered = await km.renderContextKnowledge();
           this._panel.webview.postMessage({
               command: 'updateKnowledgeContent',
@@ -10230,15 +10270,22 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
             case 'showError':
                 vscode.window.showErrorMessage(message.message);
                 break;
-            case 'sendMessage':
+            case 'sendMessage': {
                 const userMsg = message.message;
                 if (!userMsg.id) {
                     userMsg.id = 'user_' + Date.now() + Math.random().toString(36).substring(2);
                 }
-                await this.sendMessage(userMsg, message.autoContext);
+                // Detach generation from the webview message dispatcher so the panel
+                // stays responsive (Stop button, switches, new-discussion) while streaming.
+                void this.sendMessage(userMsg, message.autoContext).catch((err: any) => {
+                    this.log(`sendMessage failed: ${err?.message || err}`, 'ERROR');
+                });
                 break;
+            }
             case 'runAutoContext':
-                await this.handleManualAutoContext(message.prompt);
+                void this.handleManualAutoContext(message.prompt).catch((err: any) => {
+                    this.log(`handleManualAutoContext failed: ${err?.message || err}`, 'ERROR');
+                });
                 break;
             case 'addMessage':
                 await this.addMessageToDiscussion(message.message);
@@ -10816,7 +10863,7 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                     chunks.push(`### 🔍 GREP RESULTS FOR "${act.payload.pattern}":\n\`\`\`\n${snippet}\n\`\`\``);
                                 } else if (act.type === 'sparql' && act.payload?.query) {
                                     const { KnowledgeManager } = require('../../knowledgeManager');
-                                    const km = new KnowledgeManager(this._discussionManager.context);
+                                    const km = new KnowledgeManager((this._discussionManager as any).context);
                                     const sparqlOut = await km.executeSparql(act.payload.query, vscode.workspace.workspaceFolders?.[0]);
                                     chunks.push(`### 📊 SPARQL RESULT:\n${sparqlOut}`);
                                 } else if (act.type === 'unpack_directory') {
@@ -10834,7 +10881,7 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                     if (sfRes?.output) chunks.push(sfRes.output.trim());
                                 } else if (act.type === 'load_knowledge' && act.payload?.path) {
                                     const { KnowledgeManager } = require('../../knowledgeManager');
-                                    const km = new KnowledgeManager(this._discussionManager.context);
+                                    const km = new KnowledgeManager((this._discussionManager as any).context);
                                     const secContent = await km.readSectionKnowledge(act.payload.path);
                                     chunks.push(`### 📖 KNOWLEDGE SECTION \`${act.payload.path}\`:\n\`\`\`markdown\n${secContent || '(Section content empty)'}\n\`\`\``);
                                 } else if (act.type === 'mute' || act.type === 'remove_context') {
@@ -11244,7 +11291,7 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                 } else if (action.type === 'sparql') {
                                     const query = action.payload?.query || '';
                                     const { KnowledgeManager } = require('../../knowledgeManager');
-                                    const km = new KnowledgeManager(this._discussionManager.context);
+                                    const km = new KnowledgeManager((this._discussionManager as any).context);
                                     const sparqlOut = await km.executeSparql(query, folders?.[0]);
                                     isSuccess = !String(sparqlOut).includes('Error');
                                     outputText = sparqlOut || 'No matches.';
@@ -11278,7 +11325,7 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                 } else if (action.type === 'load_knowledge') {
                                     const secPath = action.payload?.path || '';
                                     const { KnowledgeManager } = require('../../knowledgeManager');
-                                    const km = new KnowledgeManager(this._discussionManager.context);
+                                    const km = new KnowledgeManager((this._discussionManager as any).context);
                                     const newScore = await km.incrementAccessCount(secPath);
                                     const secContent = await km.readSectionKnowledge(secPath);
                                     isSuccess = true;
@@ -12869,8 +12916,8 @@ OUTPUT RULES:
 
                         const { KnowledgeManager } = require('../../knowledgeManager');
                         const folder = vscode.workspace.workspaceFolders?.[0];
-                        const km = new KnowledgeManager(this._discussionManager.context);
-                        const queryResult = await km.executeSparql(sparqlQuery, folder);
+                        const km = new KnowledgeManager((this._discussionManager as any).context);
+                        const sparqlOut = await km.executeSparql(sparqlQuery, folder);
 
                         this._panel.webview.postMessage({
                             command: 'textToSparqlResult',
@@ -12891,7 +12938,7 @@ OUTPUT RULES:
             case 'resetKnowledge':
                 {
                     const { KnowledgeManager } = require('../../knowledgeManager');
-                    const km = new KnowledgeManager(this._discussionManager.context);
+                    const km = new KnowledgeManager((this._discussionManager as any).context);
                     await km.resetKnowledge();
 
                     if (this._currentDiscussion) {
@@ -12920,7 +12967,7 @@ OUTPUT RULES:
                     if (targetSecPath) {
                         try {
                             const { KnowledgeManager } = require('../../knowledgeManager');
-                            const km = new KnowledgeManager(this._discussionManager.context);
+                            const km = new KnowledgeManager((this._discussionManager as any).context);
                             const newScore = await km.incrementAccessCount(targetSecPath);
                             const rendered = await km.renderContextKnowledge();
                             webview.postMessage({
@@ -13086,21 +13133,23 @@ OUTPUT RULES:
                 } else if (command === 'lollms-vs-coder.runSparqlQueryDirectly') {
                     let result = "";
                     let constructedGraph: any = null;
+                    let success = true;
                     try {
                         const { KnowledgeManager } = require('../../knowledgeManager');
-                        const folder = vscode.workspace.workspaceFolders?.[0];
-                        const km = new KnowledgeManager(this._discussionManager.context);
+                        const km = new KnowledgeManager((this._discussionManager as any).context);
                         result = await km.executeSparql(params.query, folder);
                         constructedGraph = km.lastConstructedGraph;
                     } catch (e: any) {
+                        success = false;
                         result = `SPARQL Error: ${e.message}`;
                     }
+                    if (/### ❌ SPARQL Query Error|^SPARQL Error:/i.test(result)) success = false;
 
                     webview.postMessage({
                         command: 'applyAllResult',
                         messageId: params?.messageId,
                         blockIndex: params?.blockId,
-                        success: true,
+                        success,
                         sparqlResult: result,
                         constructedGraph: constructedGraph
                     });
@@ -13125,7 +13174,7 @@ OUTPUT RULES:
                             // If triggered manually by user click while NOT generating, simulate the next turn privately
                             const responsePrompt = `### 📋 SPARQL QUERY RESULT\nQuery executed on the complete ontology graph:\n\`\`\`sparql\n${params.query}\n\`\`\`\n\n**Result:**\n${result}\n\nAnalyze these results and proceed with the mission.`;
 
-                            activePanel.sendMessage({ role: 'system', content: responsePrompt, skipInPrompt: false });
+                            activePanel.sendMessage({ role: 'system', content: responsePrompt } as any);
                         }
                     }
                 } else if (command === 'createNotebook') {
@@ -13441,7 +13490,9 @@ Task:
                 this.showInternalLog();
                 return;
             case 'regenerateFromMessage':
-                await this.regenerateFromMessage(message.messageId);
+                void this.regenerateFromMessage(message.messageId).catch((err: any) => {
+                    this.log(`regenerateFromMessage failed: ${err?.message || err}`, 'ERROR');
+                });
                 break;
             case 'insertMessage':
                 await this.insertMessage(message.afterMessageId, message.role, message.content, message.isPastedAsAi);
@@ -13450,7 +13501,9 @@ Task:
                 await this.updateMessage(message.messageId, message.newContent);
                 break;
             case 'saveAndSendMessage':
-                await this.handleSaveAndSendMessage(message.messageId, message.newContent, message.role);
+                void this.handleSaveAndSendMessage(message.messageId, message.newContent, message.role).catch((err: any) => {
+                    this.log(`handleSaveAndSendMessage failed: ${err?.message || err}`, 'ERROR');
+                });
                 break;
             case 'applyFileContent':
                 try {
@@ -13550,10 +13603,14 @@ Task:
                 vscode.commands.executeCommand('lollms-vs-coder.runInActiveTerminal', message.code);
                 break;
             case 'runTestsAndReport':
-                await this.handleRunTestsAndReport();
+                void this.handleRunTestsAndReport().catch((err: any) => {
+                    this.log(`handleRunTestsAndReport failed: ${err?.message || err}`, 'ERROR');
+                });
                 break;
             case 'startDebugLoop':
-                await this.handleRunAndDebugLoop();
+                void this.handleRunAndDebugLoop().catch((err: any) => {
+                    this.log(`handleRunAndDebugLoop failed: ${err?.message || err}`, 'ERROR');
+                });
                 break;
             case 'executeProject':
                 await vscode.commands.executeCommand('lollms-vs-coder.executeProject', this);
@@ -13722,7 +13779,9 @@ Task:
                 await this.handleImportSkills();
                 break;
             case 'inferPrompt':
-                await this.handleInferPrompt(message.messageId);
+                void this.handleInferPrompt(message.messageId).catch((err: any) => {
+                    this.log(`handleInferPrompt failed: ${err?.message || err}`, 'ERROR');
+                });
                 break;
             case 'requestFixFailedHunks':
                 {
@@ -13786,19 +13845,15 @@ Task:
                             } catch {}
 
                             let crossNotice = '';
-                            const crossSearchCtrl = new AbortController();
-                            const crossSearchTimer = setTimeout(() => crossSearchCtrl.abort(), 3000);
                             try {
                                 const searchMatch = failingSnippet.match(/<<<<<<< SEARCH\s*\r?\n([\s\S]*?)\r?\n=======/);
                                 const searchPart = searchMatch ? searchMatch[1] : failingSnippet;
-                                const crossFile = await findHunkInWorkspace(searchPart, cleanPath, this._contextManager, crossSearchCtrl.signal);
+                                const crossFile = await findHunkInWorkspace(searchPart, cleanPath, this._contextManager);
                                 if (crossFile) {
                                     crossNotice = `\n> ⚠️ **MISPLACED HUNK DETECTED**: This search block was not found in \`${cleanPath}\`, but matched \`${crossFile.filePath}\` around line ${crossFile.line}.`;
                                     affectedFiles.add(crossFile.filePath);
                                 }
-                            } catch {} finally {
-                                clearTimeout(crossSearchTimer);
-                            }
+                            } catch {}
 
                             const hunkTitle = item.hunkIndex !== undefined
                                 ? `\`${cleanPath}\` (Hunk ${item.hunkIndex + 1})`
@@ -13887,15 +13942,15 @@ ${itemizedReports.join('\n\n---\n\n')}
                     }
 
                     // 4. Update HUD with full skill records
-                    const activeSkillsForHUD = allSkills.filter(s => 
-                        this._currentDiscussion?.importedSkills?.some(id => id.toLowerCase() === s.id.toLowerCase()) || 
-                        projectSkills.some(id => id.toLowerCase() === s.id.toLowerCase())
+                    const activeSkillsForHUD = allSkills.filter((s: any) => 
+                        this._currentDiscussion?.importedSkills?.some((id: string) => id.toLowerCase() === s.id.toLowerCase()) || 
+                        projectSkills.some((id: string) => id.toLowerCase() === s.toLowerCase())
                     );
 
                     this._panel.webview.postMessage({ 
                         command: 'updateContext', 
                         skills: activeSkillsForHUD,
-                        files: this._contextManager.getContextStateProvider()?.getIncludedFiles().map(f => f.path) || []
+                        files: this._contextManager.getContextStateProvider()?.getIncludedFiles().map((f: any) => f.path) || []
                     });
 
                     // 5. Trigger Re-tokenization
@@ -14139,10 +14194,10 @@ ${itemizedReports.join('\n\n---\n\n')}
 
                     if (partial.webSearch !== undefined && this.agentManager) {
                         if (partial.webSearch) {
-                            const tools = this.agentManager.getEnabledTools().map(t => t.name);
-                            if (!tools.includes('search_web')) tools.push('search_web');
-                            if (!tools.includes('search_wikipedia')) tools.push('search_wikipedia');
-                            this.agentManager.setEnabledTools(tools);
+                            const enabledNames = this.agentManager.getEnabledTools().map((t: any) => t.name);
+                            if (!enabledNames.includes('search_web')) enabledNames.push('search_web');
+                            if (!enabledNames.includes('search_wikipedia')) enabledNames.push('search_wikipedia');
+                            this.agentManager.setEnabledTools(enabledNames);
                         }
                     }
 
@@ -14616,11 +14671,11 @@ ${itemizedReports.join('\n\n---\n\n')}
                         const doctrine = await (this._contextManager as any).autoBuildProjectDoctrine(
                             targetModel,
                             docCtrl.signal,
-                            (status) => {
+                            (status: string) => {
                                 this.processManager.updateDescription(docProcId, status);
                                 this.updateGeneratingState();
                             },
-                            (event) => {
+                            (event: any) => {
                                 webview.postMessage({
                                     command: 'doctrinePipelineEvent',
                                     event: event
@@ -14964,7 +15019,33 @@ ${itemizedReports.join('\n\n---\n\n')}
           escaped = `${escaped}\n-->`;
       }
 
+      // Guarantee a trailing newline. Callers append `</div></details>` directly
+      // after this value; without a newline a closing code fence fuses into
+      // `\`\`\`</div></details>`, which markdown never treats as a valid fence
+      // closer — leaking the raw closers as visible text.
+      if (escaped && !escaped.endsWith('\n')) {
+          escaped += '\n';
+      }
+
       return escaped;
+  }
+
+  /**
+   * Applies uniform visual state to a processing/tool-result card:
+   * - adds `is-success` / `is-failed` so CSS can tint the border + summary;
+   * - swaps the leading static codicon `<i>` for an animated inline SVG
+   *   (self-drawing ring + check/cross) colored via currentColor.
+   * DRY: one transform covers every card branch, so future branches inherit it.
+   */
+  private decorateProcessingCard(html: string, isSuccess: boolean): string {
+      if (!html || html.indexOf('processing-block') === -1) return html;
+      const stateClass = isSuccess ? 'is-success' : 'is-failed';
+      const statusSvg = isSuccess
+          ? `<svg class="proc-status-svg proc-status-success" viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><circle class="proc-ring" cx="10" cy="10" r="8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-dasharray="51" stroke-dashoffset="51"/><path class="proc-check" d="M5.5 10.5l3 3 6-6.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="14" stroke-dashoffset="14"/></svg>`
+          : `<svg class="proc-status-svg proc-status-failed" viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><circle class="proc-ring" cx="10" cy="10" r="8" fill="none" stroke="currentColor" stroke-width="1.8"/><path class="proc-cross" d="M7 7l6 6M13 7l-6 6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-dasharray="18" stroke-dashoffset="18"/></svg>`;
+      let out = html.replace(/class="processing-block"/, `class="processing-block ${stateClass}"`);
+      out = out.replace(/<i class="codicon codicon-[a-z-]+"[^>]*><\/i>\s*/, `${statusSvg} `);
+      return out;
   }
 
   private findMatchingInlineBacktickEndInLine(line: string, startInLine: number): number {
@@ -16227,9 +16308,14 @@ ${listing}`;
           const baseTriggerPct = Math.min(98, this._discussionCapabilities.contextGovernorThreshold ?? 95);
           const baseTargetPct = Math.min(baseTriggerPct, this._discussionCapabilities.contextGovernorTargetThreshold ?? 70);
 
+          // Always reserve room for the model response and continuation protocol. A 95%+
+          // input threshold can overflow before auto-mode gets another chance to compress.
+          const configuredTriggerPct = pruningStrategy === 'permissive'
+              ? Math.max(baseTriggerPct, 96)
+              : baseTriggerPct;
           const triggerThresholdPct = pruningStrategy === 'aggressive'
-              ? Math.min(baseTriggerPct, 80)
-              : (pruningStrategy === 'permissive' ? Math.max(baseTriggerPct, 96) : baseTriggerPct);
+              ? Math.min(configuredTriggerPct, 80)
+              : Math.min(configuredTriggerPct, 85);
 
           const triggerBudget = Math.round(maxTokens * (triggerThresholdPct / 100));
           const rawTargetBudget = Math.round(maxTokens * (baseTargetPct / 100));
@@ -16265,7 +16351,8 @@ ${listing}`;
           const promptTokens = Math.ceil(promptText.length / 3.5);
           const imgCost = estimateImageTokens(targetModel) || 600;
           const imageCount = (currentContext.images?.length || 0) + activeHistory.reduce((acc, m) => acc + (Array.isArray(m.content) ? m.content.filter((p: any) => p?.type === 'image_url').length : 0), 0);
-          const fixedOverheadTokens = 3000 + skillsTokens + promptTokens + (imageCount * imgCost) + extraOverheadTokens;
+          const transientTurnTokens = Math.ceil(getMsgTextLength(initialTransientTurns) / 3.5);
+          const fixedOverheadTokens = 3000 + skillsTokens + promptTokens + transientTurnTokens + (imageCount * imgCost) + extraOverheadTokens;
 
           const initialTotalTokens = fixedOverheadTokens + historyTokens + filesTokens + treeTokens;
 
@@ -16276,7 +16363,7 @@ ${listing}`;
 
           this.log(`[Context Compression:${pruningStrategy}] Outbound load (~${initialTotalTokens.toLocaleString()} tok, history ~${historyTokens.toLocaleString()} tok) exceeds trigger budget (~${triggerBudget.toLocaleString()} tok / ${maxTokens.toLocaleString()} limit). Starting pruning...`, 'INFO');
           if (processId) {
-              this.processManager.updateDescription(processId, `🗜️ Context bloated (${pruningStrategy}): Optimizing context...`);
+              this.processManager.updateDescription(processId, `Context bloated (${pruningStrategy}): Optimizing context...`);
               this.updateGeneratingState();
           }
 
@@ -16392,7 +16479,7 @@ ${listing}`;
               const norm = rawPath.replace(/\\/g, '/').toLowerCase().trim();
               const baseName = path.basename(norm);
               const toks = Math.max(1, Math.ceil((fb.fullMatch || fb.rawContent || '').length / 3.5));
-              const isStructure = attrs?.mode === 'structure' || fb.attrStr.includes('mode="structure"') || fb.attrStr.includes('mode="definitions-only"');
+              const isStructure = (attrs as any)?.mode === 'structure' || fb.attrStr.includes('mode="structure"') || fb.attrStr.includes('mode="definitions-only"');
               const isSymbols = fb.attrStr.includes('mode="symbols"');
 
               const isJustAdded = protectedFiles.some(pf => {
@@ -16706,11 +16793,12 @@ ${listing}`;
           }
 
           // Last-Resort Scratchpad Compression (only if still over triggerBudget after all code/history/tree reductions)
-          if (totalEstimated > triggerBudget && folders?.[0]?.uri?.fsPath) {
+          const wsFolders = vscode.workspace.workspaceFolders;
+          if (totalEstimated > triggerBudget && wsFolders?.[0]?.uri?.fsPath) {
               try {
                   const fsMod = require('fs');
                   const pathMod = require('path');
-                  const spPath = pathMod.join(folders[0].uri.fsPath, '.lollms', 'scratchpad.md');
+                  const spPath = pathMod.join(wsFolders[0].uri.fsPath, '.lollms', 'scratchpad.md');
                   if (fsMod.existsSync(spPath)) {
                       const spText = fsMod.readFileSync(spPath, 'utf8').trim();
                       const spLines = spText.split('\n').filter((l: string) => l.trim().length > 0);
@@ -16818,7 +16906,11 @@ ${listing}`;
               compressionReport = `Automated context compression ran [${strategyLabel}] before sending because context exceeded budget (${initialTotalTokens.toLocaleString()} → ${totalEstimated.toLocaleString()} est. tokens; model limit: ${maxTokens.toLocaleString()}):\n${compressionSummaryLines.join('\n')}${phasedRuleLine}`;
               this.log(`[Context Compression] ${compressionReport.replace(/\n/g, ' | ')}`, 'INFO');
 
-              const compressionBody = `🗜️ **Context Compression Applied — Chose: ${strategyLabel}** (~${initialTotalTokens.toLocaleString()} → ~${totalEstimated.toLocaleString()} tokens / ${maxTokens.toLocaleString()} limit)\n${compressionSummaryLines.join('\n')}`;
+              const replacementHistory = activeHistory.find(m => m.id?.startsWith('compressed_history_user_'));
+              const replacementHistoryText = replacementHistory && typeof replacementHistory.content === 'string'
+                  ? `\n\n### Actual Replacement History Sent to the Model\n\n${replacementHistory.content}`
+                  : '';
+              const compressionBody = `🗜️ **Context Compression Applied — Chose: ${strategyLabel}** (~${initialTotalTokens.toLocaleString()} → ~${totalEstimated.toLocaleString()} tokens / ${maxTokens.toLocaleString()} limit)\n${compressionSummaryLines.join('\n')}${replacementHistoryText}`;
               compressionCollapsible = `\n\n<details class="processing-block"><summary style="color:var(--vscode-charts-orange);"><i class="codicon codicon-warning"></i> Context Compression Applied — Chose: ${strategyLabel} (~${initialTotalTokens.toLocaleString()} → ~${totalEstimated.toLocaleString()} tokens)</summary><div class="processing-body">\n\n${compressionBody}\n\n</div></details>
 
 \n\n`;
@@ -16906,7 +16998,7 @@ ${listing}`;
               }
 
               const { KnowledgeManager } = require('../../knowledgeManager');
-              const km = new KnowledgeManager(this._discussionManager.context);
+              const km = new KnowledgeManager((this._discussionManager as any).context);
               if (this._codeGraphManager) {
                   progress.report({ message: 'Synchronizing ABox assertions and tagging disjoint functions...' });
                   await km.syncCodeGraph(this._codeGraphManager.getGraphData().nodes, this._codeGraphManager.getGraphData().edges, folder);
@@ -17926,9 +18018,9 @@ Generate the surgical fix to resolve these errors.`;
   private async handleRequestContextUsage() {
       if (this._isDisposed || !this._currentDiscussion || !this._contextManager) return;
       const provider = this._contextManager.getContextStateProvider();
-      if (!provider) return;
+    if (!provider) return;
 
-      const includedFiles = provider.getIncludedFiles();
+    const includedFiles = provider.getIncludedFiles();
       const model = this._currentDiscussion.model || this._lollmsAPI.getModelName();
 
       // 1. Send initial list immediately so UI renders skeleton

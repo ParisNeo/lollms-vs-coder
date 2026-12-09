@@ -52,7 +52,7 @@ function classifyHudActivity(statusText?: string): HudActivityMode {
     const internalKeywords = [
         'execut', 'run ', 'running', 'grep', 'search', 'scout', 'tool',
         'command', 'script', 'index', 'read', 'applying', 'apply ', 'scan',
-        'analy', 'extract', 'research', 'librarian', 'fetch', 'sparql',
+        'analy', 'extract', 'research', 'fetch', 'sparql',
         'structure', 'symbol', 'context', 'skill', 'batch', 'repair', 'test',
         'debug', 'verif', 'building', 'graph'
     ];
@@ -2382,7 +2382,6 @@ export class BadgesBinder {
 
         const isAgent = caps.agentMode === true;
         const toolsList = [
-            { label: '📚 Librarian Mode', icon: 'codicon-library', key: 'librarianMode', assistantOnly: true },
             { label: '⚡ Auto Mode', icon: 'codicon-zap', key: 'autoExecuteTools', assistantOnly: true },
             { label: '🪶 Sparse Mode (KV Cache)', icon: 'codicon-layers', key: 'sparseMode', assistantOnly: false },
             { label: '📊 SPARQL Engine', icon: 'codicon-graph', key: 'sparqlEnabled', assistantOnly: false },
@@ -2404,8 +2403,7 @@ export class BadgesBinder {
         ].filter(o => !isAgent || !o.assistantOnly);
 
         const renderOptRow = (opt: { label: string; icon: string; key: string }) => {
-            const checked = opt.key === 'librarianMode' ? caps.fastMode === false :
-                            opt.key === 'autoExecuteTools' ? caps.autoExecuteTools === true :
+            const checked =                             opt.key === 'autoExecuteTools' ? caps.autoExecuteTools === true :
                             opt.key === 'sparseMode' ? caps.sparseMode === true :
                             opt.key === 'sparqlEnabled' ? caps.sparqlEnabled !== false :
                             opt.key === 'grepEnabled' ? caps.grepEnabled !== false :
@@ -2476,23 +2474,6 @@ export class BadgesBinder {
                 const key = cb.dataset.key;
                 const isChecked = cb.checked;
 
-                if (key === 'librarianMode') {
-                    const newFast = !isChecked;
-                    const partialUpdate: any = { fastMode: newFast };
-                    if (!newFast) {
-                        partialUpdate.contextGovernorEnabled = true;
-                    }
-                    if (state.capabilities) {
-                        state.capabilities.fastMode = newFast;
-                        if (!newFast) state.capabilities.contextGovernorEnabled = true;
-                    }
-                    vscode.postMessage({
-                        command: 'updateDiscussionCapabilitiesPartial',
-                        partial: partialUpdate
-                    });
-                    updateBadges();
-                    return;
-                }
 
                 if (key === 'autoExecuteTools') {
                     if (state.capabilities) {
@@ -3004,7 +2985,6 @@ export function updateBadges() {
     // --- ⚡ COMPOSABLE AUTOMATION & CODE ISSUING ---
     {
         const allowCodeExecution = caps.allowCodeExecution === true;
-        const callLibrarian = caps.useLibrarian === true;
         const autoApply = caps.autoApply === true;
         const autoApplyDoctrine = caps.autoApplyDoctrine === true || (caps.autoApplyDoctrine !== false && autoApply);
         const autoApplyMemories = caps.autoApplyMemories !== false;
@@ -3017,7 +2997,7 @@ export function updateBadges() {
         const maxRounds = Math.max(1, Number(caps.autoMaxRounds) || 12);
 
         const activeFlags: string[] = [];
-        if (callLibrarian) activeFlags.push('📚');
+
         if (autoApply) activeFlags.push('📝');
         if (autoScouting) activeFlags.push('🔍');
         if (autoCode) activeFlags.push('⚡');
@@ -3046,13 +3026,6 @@ export function updateBadges() {
                         <span style="opacity:0.3;">|</span>
                         <button type="button" id="hud-auto-all-off" style="background:none; border:none; color:var(--vscode-errorForeground); font-size:10px; font-weight:700; cursor:pointer; padding:0;">All Off</button>
                     </div>
-                </div>
-                <div class="hud-opt-row hud-auto-opt-row" data-key="callLibrarianFirst" style="display:flex; align-items:center; justify-content:space-between; gap:12px; padding:4px 6px; border-radius:4px; font-size:12px; cursor:pointer;" title="Run Lead Librarian scouting & planning before coding">
-                    <span>📚 Call Librarian First</span>
-                    <label class="switch" style="width:28px; height:16px; margin:0; flex-shrink:0; cursor:pointer;">
-                        <input type="checkbox" data-auto-key="callLibrarianFirst" ${callLibrarian ? 'checked' : ''} style="margin:0; cursor:pointer;">
-                        <span class="slider" style="border-radius:16px;"></span>
-                    </label>
                 </div>
                 <div class="hud-opt-row hud-auto-opt-row" data-key="autoApply" style="display:flex; align-items:center; justify-content:space-between; gap:12px; padding:4px 6px; border-radius:4px; font-size:12px; cursor:pointer;" title="Automatically apply & fix generated <file> patches">
                     <span>📝 Auto-Apply Patches</span>
@@ -3160,14 +3133,7 @@ export function updateBadges() {
                     const checked = cb.checked;
                     const partial: any = {};
 
-                    if (key === 'callLibrarianFirst') {
-                        partial.useLibrarian = checked;
-                        if (checked) partial.contextGovernorEnabled = true;
-                        if (state.capabilities) {
-                            state.capabilities.useLibrarian = checked;
-                            if (checked) state.capabilities.contextGovernorEnabled = true;
-                        }
-                    } else if (key === 'allowCodeExecution') {
+                    if (key === 'allowCodeExecution') {
                         partial.allowCodeExecution = checked;
                         if (!checked) {
                             partial.autoExecuteCode = false;
@@ -3252,7 +3218,6 @@ export function updateBadges() {
 
             const setAllAuto = (enable: boolean) => {
                 const partial: any = {
-                    useLibrarian: enable,
                     allowCodeExecution: enable,
                     autoApply: enable,
                     autoApplyDoctrine: enable,
@@ -5852,9 +5817,9 @@ export function openGovernorFilterModal(initialPrompt?: string) {
     const chatContainer = document.getElementById('gov-chat-messages');
     if (chatContainer) {
         chatContainer.innerHTML = '';
-        const initialText = initialPrompt ? `Working on task: "${initialPrompt}". Analyzing files and token budget...` : `Hello! I am the **Lead Sovereign Librarian**. Describe your technical objective, and I will scout the project, evaluate dependencies, query the architecture ontology, and prepare the exact context needed:
+        const initialText = initialPrompt ? `Working on task: "${initialPrompt}". Analyzing files and token budget...` : `Hello! Describe your technical objective, and I will scout the project, evaluate dependencies, query the architecture ontology, and prepare the exact context needed:
 
-**Librarian Responsibilities:**
+**Capabilities:**
 - 🛠️ **Files to Edit**: Handed to the worker with full content loaded ([C])
 - 📖 **Reference Files**: Summarized into the Architecture Guide (\`.lollms/structure.md\`) and muted ([M], 0 tokens)
 - 📝 **Analysis Paragraph**: I will provide an architectural overview explaining codebase relationships to the worker.
@@ -6133,7 +6098,7 @@ export function updateWizardContextBar() {
             warningBanner.style.borderColor = 'var(--vscode-charts-red)';
             warningBanner.style.color = 'var(--vscode-charts-red)';
             if (warningText) {
-                warningText.textContent = `⚠️ Active context (${totalLoad.toLocaleString()} tokens, ${pct.toFixed(0)}%) exceeds model capacity (${capacity.toLocaleString()} tokens)! Mute files or consult Context Librarian.`;
+                warningText.textContent = `⚠️ Active context (${totalLoad.toLocaleString()} tokens, ${pct.toFixed(0)}%) exceeds model capacity (${capacity.toLocaleString()} tokens)! Mute files or compact the context.`;
             }
         } else if (isOverTarget) {
             warningBanner.style.display = 'flex';
@@ -6141,7 +6106,7 @@ export function updateWizardContextBar() {
             warningBanner.style.borderColor = 'var(--vscode-charts-orange)';
             warningBanner.style.color = 'var(--vscode-charts-orange)';
             if (warningText) {
-                warningText.textContent = `⚠️ Active context (${totalLoad.toLocaleString()} tokens, ${pct.toFixed(0)}%) is over the target threshold (${targetPct}%). Consider pruning with Context Librarian.`;
+                warningText.textContent = `⚠️ Active context (${totalLoad.toLocaleString()} tokens, ${pct.toFixed(0)}%) is over the target threshold (${targetPct}%). Consider pruning the context.`;
             }
         } else {
             warningBanner.style.display = 'none';

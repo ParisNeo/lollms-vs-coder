@@ -4,6 +4,28 @@ import { marked } from 'marked';
 
 const sanitizer = typeof DOMPurify === 'function' ? (DOMPurify as any)(window) : DOMPurify;
 
+// A processing-body is content we own (`<div class="processing-body">…</div>`). Its inner HTML
+// is either (a) a tool result we already escaped in `formatSafeToolResult`, or (b) the LLM's
+// prose which may echo a previously rendered UI card back to us (`<details …><summary><svg…>…`).
+// In case (b) the echoed markup would otherwise be re-parsed by marked + DOMPurify into a LIVE
+// nested `<details>`/`<div>`, visually nesting the card inside itself. Escape every tag-shaped
+// sequence so the body always renders as literal text. Markdown (`**bold**`, fences) and math
+// (`a < b`) are untouched because we only match real tags (`<` immediately followed by a letter,
+// `/letter`, or `!` followed by `[` / `--`).
+const HTML_TAG_RE = /<(\/?)([a-zA-Z][a-zA-Z0-9:-]*)(\s[^<>]*)?\/?>/g;
+
+function escapeAllHtmlTags(html: string): string {
+    if (!html || html.indexOf('<') === -1) return html;
+    return html.replace(HTML_TAG_RE, (_full, slash: string, tag: string, attrs: string) => {
+        const safeAttrs = (attrs || '')
+            .replace(/&/g, '&amp;')
+            .replace(/"/g, '&quot;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;');
+        return `&lt;${slash || ''}${tag}${safeAttrs}&gt;`;
+    });
+}
+
 function renderProcessingBlock(rawBlock: string): string {
     let block = rawBlock;
 
@@ -39,12 +61,19 @@ function renderProcessingBlock(rawBlock: string): string {
         const divOpen = bodyMatch[1];
         const bodyInner = bodyMatch[2];
         const divClose = bodyMatch[3];
-        const trimmedBody = bodyInner.trim();
 
+        // Detect `isPreformatted` on the RAW body: the branches that wrap trusted markup
+        // (`<pre>…</pre>`, `white-space:pre-wrap`, or an explicit `<div>…</div>`) must keep
+        // their structure intact — those contents are already escaped tool output we generated.
+        const rawTrimmed = bodyInner.trim();
         const isPreformatted =
-            trimmedBody.startsWith('<pre') ||
+            rawTrimmed.startsWith('<pre') ||
             divOpen.includes('pre-wrap') ||
-            trimmedBody.startsWith('<div');
+            rawTrimmed.startsWith('<div');
+
+        // Any non-preformatted body is either LLM prose or an echo of a rendered card — escape
+        // every tag so it cannot re-nest. Markdown syntax survives (see escapeAllHtmlTags doc).
+        const trimmedBody = isPreformatted ? rawTrimmed : escapeAllHtmlTags(bodyInner).trim();
 
         if (trimmedBody && !isPreformatted) {
             try {

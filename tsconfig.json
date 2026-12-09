@@ -12,7 +12,7 @@
     "sourceMap": true,
     "noImplicitAny": true,
     "moduleResolution": "node16",
-    "ignoreDeprecations": "6.0",
+    "ignoreDeprecations": "5.0",
     "esModuleInterop": true,
     "skipLibCheck": true,
     "allowSyntheticDefaultImports": true,

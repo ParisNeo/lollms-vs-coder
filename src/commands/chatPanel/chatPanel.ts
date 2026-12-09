@@ -26,7 +26,6 @@ import {
     detectUserInteractionDemand,
     stripToolCallWrapperArtifacts
 } from '../../utils';
-import { LibrarianPromptBuilder } from '../../system_prompts/librarianPrompt';
 
 type DiscussionCapabilities = BaseDiscussionCapabilities & {
     folderSettings?: Record<string, { tree?: boolean; content?: boolean }>;
@@ -54,7 +53,7 @@ import { BigDataProcessor } from '../../bigDataProcessing';
 import { AutomationPanel } from '../../panels/automationPanel';
 import { LocalizationManager } from '../../utils/localizationManager';
 import { LollmsServices } from '../../lollmsContext';
-import { ContextLibrarian } from '../../contextLibrarian';
+import { ContextCompactor } from '../../contextCompactor';
 import { ContextPoisoningGate } from '../../security/contextPoisoningGate';
 import { AgentSecurityGuard, AgentSecurityLevel } from '../../security/agentSecurityGuard';
 import { CodeLossReviewPanel } from '../../panels/codeLossReviewPanel';
@@ -1272,34 +1271,6 @@ ${originalFileContent}
         });
     }
   
-  /**
-   * Dispatches a blame directive to the Lead Librarian when the Coder attempts
-   * to modify files that were omitted from active context [C].
-   */
-  public async recallLibrarianWithBlame(unpossessedFiles: string[]): Promise<void> {
-      if (this._isDisposed || unpossessedFiles.length === 0) return;
-      const unpossessedList = unpossessedFiles.join(', ');
-
-      this.log(`[Librarian Blame] Recalling Librarian with blame for omitted files: [${unpossessedList}]`, 'WARN');
-
-      await this.sendMessage({
-          id: 'user_blame_librarian_' + Date.now(),
-          role: 'user',
-          content: `<ask_librarian>
-BLAME DIRECTIVE: The Coder attempted to modify existing files that were NOT in its active context [C]:
-${unpossessedFiles.map(f => `- \`${f}\``).join('\n')}
-
-LIBRARIAN BLAME: You are the Lead Architect and Context Librarian. You failed to identify and unmute these essential files in <edit_files> in your previous plan.
-As a result, the Coder's patches were blocked by the Context Verifier.
-
-MANDATORY ACTIONS:
-1. Immediately inspect these files and analyze their dependencies.
-2. Evaluate the context token budget. If adding these files exceeds budget, mute non-essential reference files or partition the task (<MultiSteps_TASK>).
-3. Put these files into <edit_files> so they are unmuted with full content [C] for the Coder.
-4. Issue an updated architectural directive and plan instructing the Coder to implement the changes.
-</ask_librarian>`
-      });
-  }
 
   /**
    * Dispatches an automated AI repair turn when one or more updates fail during "Apply All" or "Apply All Steps".
@@ -1548,12 +1519,6 @@ If you need to modify files, privilege using <unmute_files> to recover full cont
           skipInPrompt: true
       });
 
-      // If auto-apply is enabled in capabilities, automatically recall the librarian
-      if (this._discussionCapabilities.autoApply) {
-          setImmediate(async () => {
-              await this.recallLibrarianWithBlame(unpossessedFiles);
-          });
-      }
   }
 
 
@@ -5223,259 +5188,6 @@ if (isNewUserPrompt && !(message as any).isMultiPartContinuation) {
 
         const isGreetingOnly = /^(?:hi|hello|hey|greetings|good\s+(?:morning|afternoon|evening)|thanks|thank\s+you)\b/i.test(rawUserPromptText.trim()) && rawUserPromptText.trim().split(/\s+/).length <= 4;
 
-        // When Librarian is enabled via automation toggles, run the 3-phase workflow:
-        // Phase 0: Fast inspection of current context
-        // If sufficient: Call Coder directly as if there were no librarian
-        // Else: Free context files (mute all), Phase 1 scouting, Phase 2 understanding, Phase 3 planning
-        const shouldRunMasterLibrarian = useLibrarian &&
-            !isPlanConfirmation && 
-            !isFormSubmission &&
-            !isMultiPartCont && 
-            !this._discussionCapabilities.disableProjectContext &&
-            folders && folders.length > 0 &&
-            !isGreetingOnly;
-
-        let librarianMasterReport = "";
-
-        if (shouldRunMasterLibrarian) {
-            this.processManager.updateDescription(processId, "Librarian: Phase 0 fast inspection of context...");
-            this.updateGeneratingState();
-
-            const phase0StartHtml = `### 📚 **Lead Librarian: Phase 0 — Fast Context Inspection**\n\n<div class="waiting-animation" style="display:flex; align-items:center; gap:8px; opacity:0.85; padding:6px 0;"><div class="spinner"></div> <span>Evaluating active context files against your request...</span></div>`;
-            await this.updateMessageContent(assistantMessageId, phase0StartHtml, false);
-
-            // Phase 0: Fast inspection
-            const fastInspectionRes = await ContextLibrarian.fastInspection({
-                lollmsAPI: this._lollmsAPI,
-                contextManager: this._contextManager,
-                discussionManager: this._discussionManager,
-                currentDiscussion: this._currentDiscussion!,
-                targetModel,
-                userPrompt: rawUserPromptText,
-                signal: controller.signal,
-                history: history,
-                recalledMemories: projectMemory
-            });
-
-            // Capture files originally active in context before Phase 0 inspection
-            const providerAtStart = this._contextManager.getContextStateProvider();
-            const originallyIncluded = providerAtStart ? providerAtStart.getIncludedFiles().filter(f => f && f.path).map(f => f.path) : [];
-            const originallyMutedSet = new Set((this._currentDiscussion.mutedFiles || []).map(m => m.replace(/\\/g, '/').toLowerCase().trim()));
-            const originalActiveFiles = originallyIncluded.filter(f => !originallyMutedSet.has(f.replace(/\\/g, '/').toLowerCase().trim()));
-
-            if (fastInspectionRes.sufficient) {
-                // If original files in context are ok, use them directly as if there were no librarian
-                this.log(`[Librarian Phase 0] Context is sufficient: "${fastInspectionRes.rationale}". Calling Coder directly.`);
-                this.processManager.updateDescription(processId, "Context verified sufficient. Calling Coder directly...");
-                this.updateGeneratingState();
-                await this.updateMessageContent(assistantMessageId, `✅ **Phase 0**: Context verified sufficient (${fastInspectionRes.rationale || 'all required files active'}). Starting Coder...\n\n`, false);
-            } else {
-                this.log(`[Librarian Phase 0] Context not sufficient: "${fastInspectionRes.rationale}". Freeing context and starting Phase 1 scouting.`);
-                
-                // Free the context from code files content (keep external research documents, tree, and files from previous turn active)
-                const { isProjectFile } = require('../../utils');
-                const prevTurnFiles = this.getPreviousTurnFiles();
-                const currentPromptFiles = this.getCurrentPromptFiles();
-                const projectFilesToMute = originallyIncluded.filter(p => {
-                    if (!isProjectFile(p)) return false;
-                    const normP = p.replace(/\\/g, '/').toLowerCase().trim();
-                    return !prevTurnFiles.has(normP) && !currentPromptFiles.has(normP) && !this._currentPromptAddedFiles.has(normP);
-                });
-                if (projectFilesToMute.length > 0) {
-                    await this.muteFiles(projectFilesToMute);
-                }
-
-                // Phase 1 Scouting & Phase 2/3 Understanding & Planning
-                this.processManager.updateDescription(processId, "Librarian: Scouting codebase & dependencies...");
-                this.updateGeneratingState();
-
-                const liveScoutPlaceholder = `### 📚 **Lead Librarian: Scouting & Architecture**\n\n<div class="waiting-animation" style="display:flex; align-items:center; gap:8px; opacity:0.85; padding:6px 0;"><div class="spinner"></div> <span>Inspecting codebase, AST &amp; dependencies...</span></div>`;
-                await this.updateMessageContent(assistantMessageId, liveScoutPlaceholder, false);
-
-                try {
-                    const libRes = await ContextLibrarian.filterFilesByPrompt({
-                        lollmsAPI: this._lollmsAPI,
-                        contextManager: this._contextManager,
-                        discussionManager: this._discussionManager,
-                        currentDiscussion: this._currentDiscussion!,
-                        targetModel,
-                        prompt: rawUserPromptText,
-                        userPrompt: rawUserPromptText,
-                        history: history,
-                        signal: controller.signal,
-                        currentMutedFiles: this._currentDiscussion?.mutedFiles || [],
-                        pruneMsgId: assistantMessageId,
-                        projectMemoryManager: this.projectMemoryManager || this.agentManager?.projectMemoryManager,
-                        ignoreContextSize: this._discussionCapabilities.ignoreContextSize === true,
-                        onUpdateMessage: async (_msgId, liveContent) => {
-                            await this.updateMessageContent(assistantMessageId, liveContent, false);
-                        },
-                        onStatusUpdate: (st) => {
-                            this.processManager.updateDescription(processId, st);
-                            this.updateGeneratingState();
-                        }
-                    });
-
-                    // GUARANTEE: The Librarian MUST ALWAYS add files to context!
-                    // Determine phase 1 target files from multiPartPlan or keptFiles
-                    let rawTargetFiles: string[] = [];
-                    if (libRes.multiPartPlan && libRes.multiPartPlan.parts.length > 0) {
-                        this._activeMultiPartPlan = libRes.multiPartPlan;
-                        rawTargetFiles = [...(libRes.multiPartPlan.parts[0].editFiles || [])];
-                    } else if (libRes.keptFiles?.length) {
-                        rawTargetFiles = [...libRes.keptFiles];
-                    }
-
-                    // Fallback: If still empty, use any newly added files or top original files
-                    if (rawTargetFiles.length === 0 && libRes.addedFiles?.length) {
-                        rawTargetFiles = [...libRes.addedFiles];
-                    }
-                    if (rawTargetFiles.length === 0 && originalActiveFiles.length > 0) {
-                        rawTargetFiles = [...originalActiveFiles];
-                    }
-
-                    // Resolve every target file to its verified workspace relative path
-                    const resolvedTargetFiles: string[] = [];
-                    for (const rtf of rawTargetFiles) {
-                        const resolved = await this.resolveWorkspaceFile(rtf);
-                        const finalPath = resolved ? resolved.relativePath : rtf;
-                        if (!resolvedTargetFiles.includes(finalPath)) {
-                            resolvedTargetFiles.push(finalPath);
-                        }
-                        if (resolved) {
-                            this._contextManager.refreshFileInCache(resolved.uri);
-                        }
-                    }
-
-                    // Unmute and add resolved target files to active context
-                    if (resolvedTargetFiles.length > 0) {
-                        await this.unmuteFiles(resolvedTargetFiles);
-                        await this._contextManager.getContextStateProvider()?.addFilesToContext(resolvedTargetFiles);
-                        await this.addFilesToDiscussionContext(resolvedTargetFiles);
-                        this.recordCurrentPromptFiles(resolvedTargetFiles);
-
-                        // Apply Librarian's granular symbol / structure viewing modes to avoid context bloat
-                        if (Array.isArray(libRes.fileModes) && libRes.fileModes.length > 0) {
-                            const provider = this._contextManager.getContextStateProvider();
-                            const defOnlyUris: vscode.Uri[] = [];
-                            for (const fm of libRes.fileModes) {
-                                const res = await this.resolveWorkspaceFile(fm.path);
-                                const finalPath = res ? res.relativePath : fm.path;
-                                if (fm.mode === 'symbols' && Array.isArray(fm.symbols) && fm.symbols.length > 0) {
-                                    await this.applySymbolBatchUpdate(finalPath, fm.symbols, [], 'replace', { skipTokenUpdate: true });
-                                } else if (fm.mode === 'structure') {
-                                    await this.addFilesToDiscussionContext([finalPath], 'definitions-only');
-                                    if (res) {
-                                        defOnlyUris.push(res.uri);
-                                        this._contextManager.refreshFileInCache(res.uri);
-                                    }
-                                }
-                            }
-                            if (provider && defOnlyUris.length > 0) {
-                                await provider.setStateForUris(defOnlyUris, 'definitions-only');
-                            }
-                        }
-
-                        // Ensure multiPartPlan part 0 targets reflect the resolved paths
-                        if (this._activeMultiPartPlan?.parts?.[0]) {
-                            this._activeMultiPartPlan.parts[0].editFiles = [...resolvedTargetFiles];
-                        }
-                    }
-
-                    if (libRes.addedFiles?.length) {
-                        await this._contextManager.getContextStateProvider()?.addFilesToContext(libRes.addedFiles);
-                    }
-                    await this.upgradeLibrarianFindings(libRes, rawUserPromptText, libRes.advice || libRes.rationale || '');
-
-                    let findingsText = (libRes.advice || libRes.rationale || "").trim();
-                    if (libRes.governorReport && !findingsText.includes(libRes.governorReport)) {
-                        findingsText = findingsText ? `${findingsText}\n\n${libRes.governorReport}` : libRes.governorReport;
-                    }
-                    findingsText = findingsText.replace(/^(?:Librarian agent report:\s*)+/gi, '').trim();
-
-                    // Generate complete plan XML tag (rendered in webview as collapsible plan with collapsible findings & phases)
-                    const parts = this._activeMultiPartPlan?.parts || [{
-                        partIndex: 0,
-                        totalParts: 1,
-                        editFiles: resolvedTargetFiles,
-                        partInstruction: "Implement the required modifications."
-                    }];
-
-                    // ── 🛡️ LIBRARIAN FINAL CHECK OF LOADED FILES BEFORE CODER START ──
-                    const finalCheckResult = typeof (ContextLibrarian as any).finalCheckLoadedFiles === 'function'
-                        ? await ContextLibrarian.finalCheckLoadedFiles({
-                            contextManager: this._contextManager,
-                            discussionManager: this._discussionManager,
-                            currentDiscussion: this._currentDiscussion!,
-                            targetModel,
-                            userPrompt: rawUserPromptText,
-                            targetFiles: resolvedTargetFiles,
-                            planFindings: findingsText,
-                            planPhases: parts,
-                            signal: controller.signal,
-                            onStatusUpdate: (st) => {
-                                this.processManager.updateDescription(processId, st);
-                                this.updateGeneratingState();
-                            }
-                        })
-                        : {
-                            verifiedTargetFiles: resolvedTargetFiles,
-                            finalCheckNotice: `> 🛡️ **LIBRARIAN FINAL CHECK**: ${resolvedTargetFiles.length} file(s) verified and locked into active context [C].`,
-                            isSufficient: resolvedTargetFiles.length > 0
-                        };
-
-                    const verifiedFiles = finalCheckResult.verifiedTargetFiles.length > 0
-                        ? finalCheckResult.verifiedTargetFiles
-                        : resolvedTargetFiles;
-
-                    this.recordCurrentPromptFiles(verifiedFiles);
-                    await this.addFilesToDiscussionContext(verifiedFiles);
-
-                    if (this._activeMultiPartPlan?.parts?.[0]) {
-                        this._activeMultiPartPlan.parts[0].editFiles = [...verifiedFiles];
-                    }
-
-                    const phasesXml = parts.map((p, idx) => {
-                        const targetList = idx === 0 && verifiedFiles.length > 0 ? verifiedFiles : (p.editFiles || []);
-                        const filesListStr = targetList.map((f: string) => `            ${f}`).join('\n');
-                        const instStr = (p.partInstruction || 'Implement the required modifications for this phase.').trim();
-                        return `    <phase id="${idx + 1}">\n        <instruction>${instStr}</instruction>\n        <files_list>\n${filesListStr}\n        </files_list>\n    </phase>`;
-                    }).join('\n');
-
-                    const planXmlBlock = `<plan>\n    <findings>\n${findingsText || 'Codebase dependencies and architecture analyzed.'}\n    </findings>\n${phasesXml}\n</plan>\n\n`;
-
-                    currentFullResponseBuffer = planXmlBlock;
-                    fullResponse = currentFullResponseBuffer;
-                    await this.updateMessageContent(assistantMessageId, currentFullResponseBuffer, false);
-                    this._panel.webview.postMessage({
-                        command: 'syncStreamBuffer',
-                        id: assistantMessageId,
-                        buffer: currentFullResponseBuffer
-                    });
-
-                    // Inject clean markdown guidance (without <plan>/<findings> XML tags) into Coder's prompt history
-                    const coderGuidance = parts.map((p, idx) => {
-                        const targetList = idx === 0 && verifiedFiles.length > 0 ? verifiedFiles : (p.editFiles || []);
-                        return `**Phase ${idx + 1}**: ${(p.partInstruction || 'Implement the required modifications.').trim()}\nFiles: ${targetList.join(', ')}`;
-                    }).join('\n\n');
-                    history.push({
-                        role: 'user',
-                        content: `### 📋 ARCHITECTURAL GUIDANCE\n${findingsText || 'Codebase dependencies and architecture analyzed.'}\n\n${coderGuidance}\n\n${finalCheckResult.finalCheckNotice}`
-                    });
-
-                    this.log(`Librarian master evaluation & final check complete (${parts.length} phase(s), ${verifiedFiles.length} file(s) verified & locked into [C]).`);
-                } catch (libErr: any) {
-                    this.log(`Librarian master evaluation warning: ${libErr.message}`, 'WARN');
-                    // Guarantee: Restore original active files on warning
-                    if (originalActiveFiles.length > 0) {
-                        await this.unmuteFiles(originalActiveFiles);
-                        await this._contextManager.getContextStateProvider()?.addFilesToContext(originalActiveFiles);
-                    }
-                    currentFullResponseBuffer = `⚠️ **Librarian Notice**: ${libErr.message}\n\n`;
-                    await this.updateMessageContent(assistantMessageId, currentFullResponseBuffer, false);
-                }
-            }
-        }
 
         // Phase 1: Context & File Ingestion for Worker
         this.processManager.updateDescription(processId, isFastMode ? "Preparing context..." : `Reading context files & workspace tree...`);
@@ -8398,59 +8110,6 @@ const contextWindowSize = this._currentDiscussion?.lastTokenMetrics?.contextSize
                 // 2. Second round of Librarian evaluation & scouting for Phase N in non-fast mode
                 let phaseFindings = nextPhase.partInstruction || `Implement modifications for Phase ${nextPartIdx + 1}.`;
 
-                if (!isFastMode) {
-                    this.processManager.updateDescription(processId, `Librarian: Scouting codebase for Phase ${nextPartIdx + 1} of ${totalParts}...`);
-                    this.updateGeneratingState();
-
-                    const phaseQuery = `Phase ${nextPartIdx + 1} of ${totalParts}:
-Target files: [${(nextPhase.editFiles || []).join(', ')}]
-Objective: ${nextPhase.partInstruction || rawUserPromptText}`;
-
-                    const bufferBeforeScout = currentFullResponseBuffer;
-                    const phaseScoutLiveHtml = `\n\n---\n### 🐾 Phase ${nextPartIdx + 1} of ${totalParts}\n\n<div class="waiting-animation" style="display:flex; align-items:center; gap:8px; opacity:0.85; padding:6px 0;"><div class="spinner"></div> <span>Inspecting Phase ${nextPartIdx + 1} dependencies &amp; contracts...</span></div>`;
-
-                    await this.updateMessageContent(assistantMessageId, bufferBeforeScout + phaseScoutLiveHtml, false);
-
-                    try {
-                        const phaseLibRes = await ContextLibrarian.filterFilesByPrompt({
-                            lollmsAPI: this._lollmsAPI,
-                            contextManager: this._contextManager,
-                            discussionManager: this._discussionManager,
-                            currentDiscussion: this._currentDiscussion!,
-                            targetModel,
-                            prompt: phaseQuery,
-                            userPrompt: rawUserPromptText,
-                            history: history,
-                            signal: controller.signal,
-                            currentMutedFiles: this._currentDiscussion?.mutedFiles || [],
-                            projectMemoryManager: this.projectMemoryManager,
-                            ignoreContextSize: this._discussionCapabilities.ignoreContextSize === true,
-                            onStatusUpdate: (st) => {
-                                this.processManager.updateDescription(processId, `Phase ${nextPartIdx + 1}/${totalParts}: ${st}`);
-                                this.updateGeneratingState();
-                            }
-                        });
-
-                        if (phaseLibRes.keptFiles?.length) {
-                            await this.unmuteFiles(phaseLibRes.keptFiles);
-                            await this.addFilesToDiscussionContext(phaseLibRes.keptFiles);
-                            this.recordCurrentPromptFiles(phaseLibRes.keptFiles);
-                        }
-
-                        const cleanPhaseFindings = (phaseLibRes.advice || phaseLibRes.rationale || nextPhase.partInstruction || '').trim();
-                        const phaseSigs = phaseLibRes.signatures ? `\n### 📋 Reference Contracts & Signatures\n${phaseLibRes.signatures}\n\n` : '';
-                        const targetFilesList = (phaseLibRes.keptFiles && phaseLibRes.keptFiles.length > 0) ? phaseLibRes.keptFiles : (nextPhase.editFiles || []);
-                        const phaseTargets = `### 📂 Target Files [C]\n${targetFilesList.map((f: string) => '- `' + f + '`').join('\n')}\n\n`;
-
-                        phaseFindings = `### 🏛️ Architecture Findings (Phase ${nextPartIdx + 1} of ${totalParts})
-${cleanPhaseFindings}
-
-${phaseSigs}${phaseTargets}> 🎯 **Instructions for Implementation**:
-> ${nextPhase.partInstruction || 'Implement the required modifications for this phase.'}`;
-                    } catch (phaseLibErr: any) {
-                        this.log(`Phase ${nextPartIdx + 1} Librarian scouting error: ${phaseLibErr.message}`, 'WARN');
-                    }
-                }
 
                 // 3. Replace the live scouting block with the compressed Phase findings card
                 const phaseCardHtml = `\n\n---\n### 🐾 Phase ${nextPartIdx + 1} of ${totalParts}
@@ -9065,89 +8724,7 @@ ${targetContent}
       };
   }
 
-  /**
-   * Upgrades the Librarian's findings in .lollms/structure.md and the discussion data zone.
-   */
-  public async upgradeLibrarianFindings(
-      result: { governorReport?: string; advice?: string; rationale?: string; signatures?: string; keptFiles?: string[]; mutedFiles?: string[] },
-      objective: string,
-      analysis: string
-  ): Promise<void> {
-      const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
-      if (!workspaceFolder) return;
 
-      try {
-          // A. Upgrade .lollms/structure.md on disk (patching stale sections)
-          const existingStructure = await ContextLibrarian.getStructureGuide();
-          const cleanReport = (result.governorReport || result.signatures || "").trim();
-
-          if (cleanReport.includes('<<<<<<< SEARCH')) {
-              await ContextLibrarian.updateStructureGuide(cleanReport, 'patch');
-          } else {
-              const timestamp = new Date().toISOString().replace('T', ' ').substring(0, 19);
-              const findingsHeader = `## 📝 Latest Verified Findings [${timestamp}]`;
-              const findingsBlock = `${findingsHeader}\n**Task**: ${objective}\n\n**Analysis**:\n${analysis}\n\n${cleanReport ? `### Contracts & Signatures:\n${cleanReport}\n\n` : ''}`.trim();
-
-              if (!existingStructure.trim()) {
-                  await ContextLibrarian.saveStructureGuide(`# 🏛️ Codebase Architecture & Structure Guide\n\n${findingsBlock}`);
-              } else {
-                  // Purge older duplicate entries for the same objective to prevent stale stacking
-                  const objSnippet = objective.substring(0, 35).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                  const existingObjRegex = new RegExp(`## 📝 Latest Verified Findings[\\s\\S]*?\\*\\*Task\\*\\*: [^\\n]*${objSnippet}[\\s\\S]*?(?=\\n## |$)`, 'i');
-
-                  if (existingObjRegex.test(existingStructure)) {
-                      const updated = existingStructure.replace(existingObjRegex, findingsBlock);
-                      await ContextLibrarian.saveStructureGuide(updated);
-                  } else {
-                      await ContextLibrarian.saveStructureGuide(`${existingStructure.trim()}\n\n${findingsBlock}`);
-                  }
-              }
-          }
-
-          // Findings route strictly to Neural Memory. Clean out any legacy findings keys from discussion_data_zone.
-          if (this._currentDiscussion && this._currentDiscussion.discussion_data_zone) {
-              try {
-                  const parsed = JSON.parse(this._currentDiscussion.discussion_data_zone);
-                  let changed = false;
-                  Object.keys(parsed).forEach(k => {
-                      if (k.startsWith('librarian_findings_') || k.startsWith('findings_')) {
-                          delete parsed[k];
-                          changed = true;
-                      }
-                  });
-                  if (changed) {
-                      this._currentDiscussion.discussion_data_zone = Object.keys(parsed).length > 0 ? JSON.stringify(parsed, null, 2) : "";
-                      if (!this._currentDiscussion.id.startsWith('temp-')) {
-                          await this._discussionManager.saveDiscussion(this._currentDiscussion);
-                      }
-                  }
-              } catch {}
-          }
-          this.log("Librarian findings recorded to memory and structure guide.");
-      } catch (err: any) {
-          this.log(`Failed to upgrade Librarian findings: ${err.message}`, 'WARN');
-      }
-  }
-
-  /**
-   * Immediately recalls the worker to act upon the freshly scouted files and findings.
-   */
-  public async recallWorkerAfterLibrarian(
-      result: { keptFiles?: string[]; mutedFiles?: string[]; governorReport?: string },
-      objective: string,
-      analysis: string
-  ): Promise<void> {
-      if (this._isDisposed) return;
-
-      await new Promise(r => setTimeout(r, 100));
-
-      // Dispatch only the direct objective so the worker receives a clean prompt without librarian artifacts
-      await this.sendMessage({
-          id: 'user_direct_' + Date.now(),
-          role: 'user',
-          content: objective
-      });
-  }
 
   /**
    * Executes the project entry point, captures output/logs, and initiates a Run / View / Fix loop.
@@ -9721,7 +9298,7 @@ ${res.output || '(No output recorded)'}
           if (inner) {
               const isPatch = attrStr.includes('action="patch"') || inner.includes('<<<<<<< SEARCH');
               try {
-                  await ContextLibrarian.updateStructureGuide(inner, isPatch ? 'patch' : 'write');
+                  await ContextCompactor.updateStructureGuide(inner, isPatch ? 'patch' : 'write');
                   updatedAny = true;
                   this.log(`Structure findings guide updated on disk.`);
               } catch (e: any) {
@@ -12169,12 +11746,6 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                     message.maxRounds
                 );
                 break;
-            case 'blameLibrarianForContext':
-                {
-                    const files = Array.isArray(message.files) ? message.files : [];
-                    await this.recallLibrarianWithBlame(files);
-                }
-                break;
             case 'cancelGovernorFilter':
                 {
                     const activeProc = this.processManager.getAllForDiscussion(this.discussionId)
@@ -12183,214 +11754,6 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                         this.processManager.cancel(activeProc.id);
                     }
                     this.updateGeneratingState();
-                }
-                break;
-            case 'runGovernorFilter':
-            {
-                const { prompt: filterPrompt, presetName, caller, contextSelection, history, currentMutedFiles, customCapacity, targetPercent, reasoningEffort, ignoreContextSize } = message;
-                if (!filterPrompt || !this._currentDiscussion) break;
-
-                    const { id: govProcId, controller: govCtrl } = this.processManager.register(
-                        this.discussionId,
-                        'Librarian: Scouting codebase & context...'
-                    );
-                    this.updateGeneratingState();
-
-                    const isChatCaller = caller === 'chat' || !caller;
-                    let libMsgId = '';
-
-                    if (isChatCaller) {
-                        libMsgId = 'librarian_consultation_' + Date.now();
-                        await this.addMessageToDiscussion({
-                            id: libMsgId,
-                            role: 'assistant',
-                            personalityName: '📚 Lead Librarian',
-                            content: `### 📚 **Lead Librarian: Consulting on Technical Task**\n*Objective: "${filterPrompt.substring(0, 100)}..."*\n\n<div class="waiting-animation" style="display:flex; align-items:center; gap:8px; opacity:0.85;"><div class="spinner"></div> <span>Initializing investigation (Round 1)...</span></div>`,
-                            model: this._currentDiscussion.model || this._lollmsAPI.getModelName(),
-                            timestamp: Date.now()
-                        });
-                    }
-
-                    try {
-                        const targetModel = this._currentDiscussion.model || this._lollmsAPI.getModelName();
-                        let candidateFiles: string[] | undefined = undefined;
-
-                        if (caller === 'wizard' && contextSelection) {
-                            if (contextSelection === 'empty') {
-                                candidateFiles = [];
-                            } else if (contextSelection !== 'current') {
-                                const { loadContextSelectionFile } = require('../contextCommands');
-                                const loadedSel = await loadContextSelectionFile(contextSelection);
-                                if (loadedSel) {
-                                    candidateFiles = loadedSel.files;
-                                }
-                            }
-                        }
-
-                        const result = await ContextLibrarian.filterFilesByPrompt({
-                            lollmsAPI: this._lollmsAPI,
-                            contextManager: this._contextManager,
-                            discussionManager: this._discussionManager,
-                            currentDiscussion: this._currentDiscussion!,
-                            targetModel,
-                            prompt: filterPrompt,
-                            signal: govCtrl.signal,
-                            candidateFiles,
-                            currentMutedFiles,
-                            history,
-                            customCapacity,
-                            targetPercent,
-                            reasoningEffort: 'none',
-                            ignoreContextSize: ignoreContextSize ?? (this._discussionCapabilities.ignoreContextSize === true),
-                            pruneMsgId: isChatCaller ? libMsgId : undefined,
-                            projectMemoryManager: this.projectMemoryManager,
-                            onUpdateMessage: isChatCaller ? async (msgId, content) => {
-                                await this.updateMessageContent(msgId, content);
-                            } : undefined,
-                            onStatusUpdate: (status) => {
-                                this.processManager.updateDescription(govProcId, status);
-                                this.updateGeneratingState();
-                            },
-                            onRoundProgress: (progress) => {
-                                this.processManager.updateDescription(govProcId, progress.status);
-                                this.updateGeneratingState();
-                                webview.postMessage({
-                                    command: 'governorRoundProgress',
-                                    round: progress.round,
-                                    maxRounds: progress.maxRounds,
-                                    status: progress.status,
-                                    discoverySteps: progress.discoverySteps
-                                });
-                            },
-                            onStreamChunk: (data) => {
-                                webview.postMessage({
-                                    command: 'governorStreamChunk',
-                                    round: data.round,
-                                    maxRounds: data.maxRounds,
-                                    chunk: data.chunk,
-                                    fullText: data.fullText,
-                                    messageId: data.messageId
-                                });
-                            },
-                            onDiscoveryAction: (action) => {
-                                webview.postMessage({
-                                    command: 'governorDiscoveryAction',
-                                    action
-                                });
-                            }
-                        });
-
-                        let updatedPresets: Record<string, string[]> | undefined;
-                        if (presetName && presetName.trim()) {
-                            const cleanName = presetName.trim();
-                            const currentPresets = this._discussionManager.context.workspaceState.get<Record<string, string[]>>('lollms_saved_mute_patterns') || {};
-                            currentPresets[cleanName] = result.mutedFiles;
-                            await this._discussionManager.context.workspaceState.update('lollms_saved_mute_patterns', currentPresets);
-                            updatedPresets = currentPresets;
-                        } else {
-                            updatedPresets = this._discussionManager.context.workspaceState.get<Record<string, string[]>>('lollms_saved_mute_patterns') || {};
-                        }
-
-                        if (isChatCaller && libMsgId) {
-                            const analysis = result.advice || result.rationale || 'Codebase dependencies analyzed.';
-                            const reportBlock = result.governorReport ? `\n<librarian_report>\n${result.governorReport}\n</librarian_report>\n` : '';
-
-                            const finalReport = `### 📚 **Lead Librarian: Context Arbitration Complete**
-- **Decision Status**: \`${((result as any).decision?.status || 'fit_edits_only').toUpperCase()}\`
-- **Active Files for Patching [C]**: ${result.keptFiles.length} (${result.keptFiles.map(k => `\`${k}\``).join(', ') || 'None'})
-- **Reference Files Muted [M]**: ${result.mutedFiles.length} (${result.mutedFiles.map(m => `\`${m}\``).join(', ') || 'None'})
-- **Liberated Tokens**: ~${result.liberatedTokens.toLocaleString()} tokens
-- **Rounds Used**: ${result.roundsUsed} of ${result.maxRounds}
-
-#### 📝 **Librarian Architectural Analysis**:
-${analysis}
-${reportBlock}
-
-> 💡 **Context Synchronized**: Files required for editing are loaded with full content ([C]), and reference files are muted ([M]) with contracts preserved above. You can now proceed with the implementation.`;
-
-                            await this.updateMessageContent(libMsgId, finalReport);
-
-                            if (result.keptFiles?.length) await this.unmuteFiles(result.keptFiles);
-                            if (result.mutedFiles?.length) await this.muteFiles(result.mutedFiles);
-                            if (result.addedFiles?.length) {
-                                await this._contextManager.getContextStateProvider()?.addFilesToContext(result.addedFiles);
-                            }
-
-                            // 1. Upgrade findings in .lollms/structure.md and discussion data zone
-                            await this.upgradeLibrarianFindings(result, filterPrompt, analysis);
-
-                            this.updateContextAndTokens({ isBackgroundSync: false });
-
-                            if (result.savedSelection) {
-                                const { getAvailableContextSelections } = require('../contextCommands');
-                                getAvailableContextSelections().then((updatedSelections: any[]) => {
-                                    webview.postMessage({
-                                        command: 'updateContext',
-                                        selections: updatedSelections.map(s => s.fileName)
-                                    });
-                                }).catch(() => {});
-                                vscode.window.showInformationMessage(`📚 Librarian saved context selection: ${result.savedSelection.name} (${result.savedSelection.path})`);
-                            }
-
-                            webview.postMessage({
-                                command: 'librarianConsultationFinished',
-                                keptFiles: result.keptFiles,
-                                mutedFiles: result.mutedFiles
-                            });
-
-                            // Clean up temporary consultation message so it does not persist in discussion history
-                            const libIdx = this._currentDiscussion.messages.findIndex(m => m.id === libMsgId);
-                            if (libIdx !== -1) {
-                                this._currentDiscussion.messages.splice(libIdx, 1);
-                            }
-                            this._panel.webview.postMessage({
-                                command: 'removeMessage',
-                                messageId: libMsgId
-                            });
-
-                            // 2. Clear scout process and immediately recall the worker
-                            this.processManager.unregister(govProcId);
-                            this.updateGeneratingState();
-
-                            await this.recallWorkerAfterLibrarian(result, filterPrompt, analysis);
-                            return;
-                        }
-
-                        webview.postMessage({
-                            command: 'governorFilterResult',
-                            keptFiles: result.keptFiles,
-                            mutedFiles: result.mutedFiles,
-                            addedFiles: result.addedFiles || [],
-                            rationale: result.rationale,
-                            advice: result.advice,
-                            signatures: result.signatures,
-                            discoverySteps: result.discoverySteps,
-                            totalTokens: result.totalTokens,
-                            liberatedTokens: result.liberatedTokens,
-                            roundsUsed: result.roundsUsed,
-                            maxRounds: result.maxRounds,
-                            presets: updatedPresets,
-                            presetName,
-                            caller: caller || 'chat',
-                            prompt: filterPrompt
-                        });
-                    } catch (err: any) {
-                        const isAborted = govCtrl.signal.aborted || err.name === 'AbortError' || err.message === 'Operation cancelled';
-                        if (!isAborted) {
-                            Logger.error(`Governor filter error: ${err.message}`);
-                            vscode.window.showErrorMessage(`Governor filter failed: ${err.message}`);
-                        }
-                        webview.postMessage({
-                            command: 'governorFilterResult',
-                            error: isAborted ? undefined : err.message,
-                            cancelled: isAborted,
-                            caller: caller || 'chat',
-                            prompt: filterPrompt
-                        });
-                    } finally {
-                        this.processManager.unregister(govProcId);
-                        this.updateGeneratingState();
-                    }
                 }
                 break;
 
@@ -15936,7 +15299,7 @@ ${itemizedReports.join('\n\n---\n\n')}
   }
 
   private async summarizeChunkWithTimeout(transcript: string, signal: AbortSignal, targetModel: string, timeoutMs: number): Promise<string> {
-      const compressionPrompt = LibrarianPromptBuilder.getHistoryCompressionPrompt(transcript);
+      const compressionPrompt = ContextCompactor.getHistoryCompressionPrompt(transcript);
       return this.sendWithTimeout([
           { role: 'system', content: 'You are a concise technical summarization assistant. Output only the requested summary.' },
           { role: 'user', content: compressionPrompt }
@@ -18246,7 +17609,7 @@ ${langGuidance}
             progress.report({ message: "Synthesizing high-density conversation recap..." });
             try {
                 const targetModel = this._currentDiscussion?.model || this._lollmsAPI.getModelName();
-                const res = await ContextLibrarian.compressHistory(
+                const res = await ContextCompactor.compressHistory(
                     this._currentDiscussion!.messages,
                     this._lollmsAPI,
                     targetModel,

@@ -2,7 +2,7 @@
   "name": "lollms-vs-coder",
   "displayName": "%displayName%",
   "description": "%description%",
-  "version": "1.1.33",
+  "version": "1.1.36",
   "publisher": "parisneo",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -207,11 +207,7 @@
         "title": "Lollms: Run/View/Fix Debug Loop",
         "icon": "$(debug)"
       },
-      {
-        "command": "lollms-vs-coder.governorFilterFiles",
-        "title": "Lollms: Consult Librarian for Context",
-        "icon": "$(library)"
-      },
+
       {
         "command": "lollms-vs-coder.showKnowledgeGraphPanel",
         "title": "Lollms: Open Architecture & Knowledge Graph Studio",
@@ -696,11 +692,7 @@
         "title": "Project Memory",
         "icon": "$(chip)"
       },
-      {
-        "command": "lollms-vs-coder.showLibrarianTab",
-        "title": "Librarian (Files/Memory)",
-        "icon": "$(library)"
-      },
+
       {
         "command": "lollms-vs-coder.showFixTab",
         "title": "Workspace Repair",
@@ -1627,27 +1619,23 @@
         "lollmsVsCoder.contextGovernorThreshold": {
           "type": "number",
           "default": 95,
-          "description": "Default context filling percentage (10-99%) that triggers automatic Context Librarian pruning."
+          "description": "Default context filling percentage (10-99%) that triggers automatic context compaction."
         },
         "lollmsVsCoder.contextGovernorTargetThreshold": {
           "type": "number",
           "default": 70,
-          "description": "Target context percentage (10-90%) to reduce down to once the Librarian is triggered."
+          "description": "Target context percentage (10-90%) to reduce down to once compaction is triggered."
         },
         "lollmsVsCoder.doctrineScoutingRounds": {
           "type": "number",
           "default": 3,
           "description": "Maximum number of investigative scouting rounds (grep, tree, and code graph inspection) when automatically building the project doctrine."
         },
-        "lollmsVsCoder.librarianDebateTurns": {
-          "type": "number",
-          "default": 2,
-          "description": "Maximum number of conversational turns the Worker may invoke the Librarian (default is 2) per user request."
-        },
+
         "lollmsVsCoder.contextGovernorMaxRounds": {
           "type": "number",
           "default": 10,
-          "description": "Maximum internal tool rounds the Librarian may execute in sequence (grep, read_full_file, sparql, read_definitions) during each consultation turn (default is 10)."
+          "description": "Maximum internal tool rounds the context agent may execute in sequence (grep, read_full_file, sparql, read_definitions) during each scouting turn (default is 10)."
         },
         "lollmsVsCoder.fileRepairStudioMaxRounds": {
           "type": "number",
@@ -1667,12 +1655,12 @@
         "lollmsVsCoder.fastMode": {
           "type": "boolean",
           "default": true,
-          "description": "Fast Mode (Default): Direct coder execution on active files. When disabled, Librarian Mode evaluates dependencies and plans before coding."
+          "description": "Fast Mode (Default): Direct coder execution on active files. When disabled, the orchestrator evaluates dependencies and plans before coding."
         },
         "lollmsVsCoder.ignoreContextSize": {
           "type": "boolean",
           "default": false,
-          "description": "Ignore model context window limits in Context Librarian, keeping all task-relevant files active without auto-muting or task partitioning (useful for manual filtering or exporting to external LLMs)."
+          "description": "Ignore model context window limits in the context manager, keeping all task-relevant files active without auto-muting or task partitioning (useful for manual filtering or exporting to external LLMs)."
         },
         "lollmsVsCoder.preciseTokenization": {
           "type": "boolean",
@@ -1949,7 +1937,7 @@
         {
           "id": "lollmsFileTreeView",
           "name": "Active Workspace Explorer",
-          "when": "(lollms:activeTab == librarian || lollms:activeTab == chat) && workspaceFolderCount > 0 && lollms:isEnvironmentReady"
+          "when": "lollms:activeTab == chat && workspaceFolderCount > 0 && lollms:isEnvironmentReady"
         },
         {
           "id": "lollmsCodeExplorerView",
@@ -2176,11 +2164,7 @@
           "when": "view == lollmsTabsView && lollms:activeTab != chat",
           "group": "navigation@1"
         },
-        {
-          "command": "lollms-vs-coder.showLibrarianTab",
-          "when": "view == lollmsTabsView && lollms:activeTab != librarian",
-          "group": "navigation@2"
-        },
+
         {
           "command": "lollms-vs-coder.showGitTab",
           "when": "view == lollmsTabsView && lollms:activeTab != git",

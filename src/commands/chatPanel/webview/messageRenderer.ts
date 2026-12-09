@@ -42,7 +42,7 @@ import { toolPlugin } from './plugins/toolPlugin.js';
 import { sparqlPlugin } from './plugins/sparqlPlugin.js';
 import { missionBriefingPlugin } from './plugins/missionBriefingPlugin.js';
 import { thinkPlugin } from './plugins/thinkPlugin.js';
-import { librarianPlugin, librarianOffPlugin, multiStepsTaskPlugin, librarianDecisionPlugin, librarianPlanPlugin } from './plugins/librarianPlugin.js';
+
 import { loadKnowledgePlugin, updateKnowledgePlugin } from './plugins/knowledgePlugin.js';
 import { insightPlugin } from './plugins/insightPlugin.js';
 import { gitDiffPlugin } from './plugins/gitDiffPlugin.js';
@@ -84,11 +84,6 @@ export function ensurePluginsInitialized() {
         toolPlugin,
         sparqlPlugin,
         missionBriefingPlugin,
-        librarianDecisionPlugin,
-        librarianPlanPlugin,
-        librarianPlugin,
-        librarianOffPlugin,
-        multiStepsTaskPlugin,
         insightPlugin,
         gitDiffPlugin,
         userInstructionPlugin
@@ -5486,7 +5481,7 @@ export class ContextPresenter {
                         <select id="${presetId}" class="section-bulk-btn fp-preset-select" style="height:20px; font-size:10px; padding: 0 4px; max-width: 130px; cursor: pointer;" title="Quick switch visibility profile / preset">
                             <option value="">📁 Preset...</option>
                         </select>
-                        ${opts.showLibrarianBtn ? `<button type="button" id="${govBtnId}" class="section-bulk-btn fp-governor-btn" title="Librarian: Scout codebase & optimize files with AI based on prompt"><span class="codicon codicon-library"></span> Librarian</button>` : ''}
+                        ${opts.showLibrarianBtn ? `<button type="button" id="${govBtnId}" class="section-bulk-btn fp-governor-btn" title="Scout codebase & optimize context files with AI based on prompt"><span class="codicon codicon-library"></span> Context/button>` : ''}
                         <select id="${sortSelectId}" class="section-bulk-btn fp-sort-select" style="height:20px; font-size:10px; padding: 0 4px; cursor: pointer; max-width: 140px;" title="Organize & Sort Files">
                             <option value="tree" ${sortOrder === 'tree' ? 'selected' : ''}>🌳 Folder (Tree)</option>
                             <option value="visible-first" ${sortOrder === 'visible-first' ? 'selected' : ''}>👁️ Visible First</option>
@@ -5587,11 +5582,11 @@ export class ContextPresenter {
         } else {
             governorReportDisplayHtml = `
                 <div class="empty-context-msg" style="padding: 10px; display: flex; flex-direction: column; gap: 8px;">
-                    <span>No Librarian findings report recorded yet (<code>.lollms/structure.md</code>).</span>
+                    <span>No context findings report recorded yet (<code>.lollms/structure.md</code>).</span>
                     ${!isAgentActive ? `
                     <div style="display: flex; gap: 8px;">
                         <button id="hud-launch-governor-btn" class="code-action-btn secondary-btn" style="height: 24px; font-size: 10px; width: auto; border-color: var(--vscode-charts-orange); color: var(--vscode-charts-orange);">
-                            <i class="codicon codicon-library"></i> Generate Findings with Librarian
+                            <i class="codicon codicon-library"></i> Generate Context Findings
                         </button>
                     </div>` : ''}
                 </div>

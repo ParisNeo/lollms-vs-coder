@@ -203,7 +203,7 @@ export class DiscussionManager {
             contextGovernorCropHistory: config.get<boolean>('contextGovernorCropHistory') ?? true,
             contextAggression: 'respect',
             tokenEconomyMode: false,
-            sparseMode: false,
+            sparseMode: true,
             disableProjectContext: false,
             projectMemoryEnabled: true,
             gitWorkflow: false,

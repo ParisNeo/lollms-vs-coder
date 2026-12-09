@@ -454,8 +454,25 @@ export function isValidFilePath(filePath: string, options?: { allowExtensionless
 
     clean = clean.replace(/\\/g, '/');
     if (clean.length < 2) return false;
-    if (/[\[\](){}<>"'`;=*?|,\!@\$^\t\n\r]/.test(clean)) return false;
     if (/\s/.test(clean)) return false;
+
+    // Next.js App Router uses bracket segments (`[slug]`, `[...slug]`,
+    // `[[...slug]]`) and route groups (`(marketing)`, `(auth)`). Validate them
+    // per-segment so they pass through, while still forbidding dangerous
+    // characters in regular path segments.
+    for (const seg of clean.split('/')) {
+        if (!seg) continue;
+        if (seg.startsWith('[')) {
+            if (!/^\[{1,2}(?:\.{0,3})[\w\-]+\]{1,2}$/.test(seg)) return false;
+            continue;
+        }
+        if (seg.startsWith('(')) {
+            if (!/^\([\w\-]+\)$/.test(seg)) return false;
+            continue;
+        }
+        if (/[\[\](){}<>"'`;=*?|,\!@\$^\t\n\r]/.test(seg)) return false;
+    }
+
     if (clean.endsWith('/') || clean.endsWith('.')) return false;
 
     if (/^(?:block\s*\d+|file\.ext|path\/to\/file.*|filename\.ext|code_block|snippet|undefined|null|none)$/i.test(clean)) {

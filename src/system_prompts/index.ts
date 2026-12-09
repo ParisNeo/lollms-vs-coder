@@ -1,5 +1,5 @@
 export { CoderPromptBuilder, CoderPromptOptions, WorkerPromptBuilder, WorkerPromptOptions, stripLibrarianReferences } from './workerPrompt';
-export { LibrarianPromptBuilder } from './librarianPrompt';
+
 export { OrchestratorPromptBuilder, OrchestratorPromptOptions } from './orchestratorPrompt';
 
 // ─── Agent Mode Prompt Variant (Phase 5: agent embedded in assistant mode) ──

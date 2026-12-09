@@ -25,7 +25,7 @@ export function renderAssistantMessage(messageId: string, rawContent: any, isFin
     const isContextShield = safeMessageId.startsWith('verification_notice_') || rawContentStr.startsWith('Librarian Verification Notice:') || wrapper.dataset.personalityName?.includes('Context Shield');
 
     // Pasted AI content and coder outputs are NEVER treated as Librarian
-    const isLibrarian = !isUser && !isContextShield && !isPastedOrCoder && (
+    const isLibrarian = false && !isUser && !isContextShield && !isPastedOrCoder && ( // Librarian removed: message class is inert
         safeMessageId.startsWith('governor_') || 
         safeMessageId.startsWith('librarian_') || 
         safeMessageId.startsWith('lib_') || 

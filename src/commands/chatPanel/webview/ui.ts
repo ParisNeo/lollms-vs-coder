@@ -2065,6 +2065,44 @@ export function closeSovereignZoom() {
 (window as any).openImageZoom = openSovereignZoom;
 (window as any).closeSovereignZoom = closeSovereignZoom;
 
+// Single source of truth for HUD icons: lightweight inline stroke SVGs (no emoji, no font glyphs).
+export const HUD_OPT_ICON_PATHS: Record<string, string> = {
+            fastModeOff:          '<path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/>',
+            allowCodeExecution:   '<polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>',
+            __default:            '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
+            autoExecuteTools:     '<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>',
+            sparseMode:           '<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>',
+            sparqlEnabled:        '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.6" y1="13.5" x2="15.4" y2="17.5"/><line x1="15.4" y1="6.5" x2="8.6" y2="10.5"/>',
+            grepEnabled:          '<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>',
+            peekEnabled:          '<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>',
+            webSearch:            '<circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>',
+            projectMemoryEnabled: '<rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/>',
+            autoSkillMode:        '<path d="M9 18h6"/><path d="M10 22h4"/><path d="M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.2 1 2V18h6v-1.3c0-.8.4-1.5 1-2A7 7 0 0 0 12 2z"/>',
+            debugMode:            '<rect x="8" y="6" width="8" height="14" rx="4"/><path d="M12 6V3"/><line x1="3" y1="13" x2="8" y2="13"/><line x1="16" y1="13" x2="21" y2="13"/><line x1="3" y1="9" x2="8" y2="9"/><line x1="16" y1="9" x2="21" y2="9"/>',
+            verifierMode:         '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
+            testMode:             '<path d="M9 2v6l-5 9a2 2 0 0 0 2 3h12a2 2 0 0 0 2-3l-5-9V2"/><line x1="7" y1="2" x2="17" y2="2"/>',
+            documentationMode:    '<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>',
+            gitAutoWorkflow:      '<line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>',
+            multiAgentMode:       '<circle cx="12" cy="5" r="3"/><circle cx="5" cy="19" r="3"/><circle cx="19" cy="19" r="3"/><line x1="12" y1="8" x2="12" y2="14"/><line x1="12" y1="14" x2="5" y2="16"/><line x1="12" y1="14" x2="19" y2="16"/>',
+            herdMode:             '<circle cx="12" cy="5" r="3"/><circle cx="5" cy="19" r="3"/><circle cx="19" cy="19" r="3"/><line x1="12" y1="8" x2="12" y2="14"/><line x1="12" y1="14" x2="5" y2="16"/><line x1="12" y1="14" x2="19" y2="16"/>',
+            autoApply:            '<path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>',
+            autoExecuteScouting: '<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>',
+            autoExecuteCode:     '<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>',
+            autoApplyDoctrine:   '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
+            autoApplyMemories:   '<rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/>',
+            requireExplicitEndTag:'<path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" y1="22" x2="4" y2="15"/>',
+            maxRounds:           '<polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/>',
+            securityStrict:      '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
+            securityGuarded:     '<path d="M12 3v18"/><path d="M3 7h18"/><path d="M6 7l-3 6a3 3 0 0 0 6 0z"/><path d="M18 7l-3 6a3 3 0 0 0 6 0z"/>',
+            securityRelaxed:     '<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>',
+            securityAllowAll:    '<path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
+            gitBadge:            '<line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>',
+};
+
+
+export const renderHudOptIcon = (key: string, size: number = 14): string =>
+    `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${HUD_OPT_ICON_PATHS[key] || HUD_OPT_ICON_PATHS.__default}</svg>`;
+
 // --- presenters/BadgesPresenter.ts ---
 // Presentation templates decoupled from direct DOM bindings and layout managers.
 export class BadgesPresenter {
@@ -2099,12 +2137,12 @@ export class BadgesPresenter {
         </div>`;
     }
 
-    public static renderOptionsHubBadge(iconsLabel: string): string {
+    public static renderOptionsHubBadge(iconsKeys: string[]): string {
         return `
         <div class="badge-wrapper hud-options-parent">
             <span class="mode-badge active clickable hud-options-trigger options-hub-badge" title="Sovereign Protocols & Options (Click to toggle)">
-                <span class="codicon codicon-settings-gear"></span> 
-                <span class="badge-label">${iconsLabel}</span>
+                <span class="hud-badge-leading" style="display:inline-flex;align-items:center;">${renderHudOptIcon('__default', 13)}</span> 
+                <span class="badge-label" style="display:inline-flex;align-items:center;gap:3px;">${iconsKeys.map((k: string) => `<span style="display:inline-flex;align-items:center;opacity:0.9;">${renderHudOptIcon(k, 12)}</span>`).join('')}</span>
             </span>
             <div id="hud-options-menu" class="custom-menu hidden" style="min-width: 260px; padding: 8px 10px; gap: 6px;"></div>
         </div>`;
@@ -2138,7 +2176,7 @@ export class BadgesPresenter {
         const cur = meta[level] || meta.guarded;
         const badgeColor = allowAll ? 'var(--vscode-charts-red, #e51400)' : cur.color;
         const label = allowAll
-            ? '☠️ FULL ACCESS'
+            ? 'FULL ACCESS'
             : `${cur.label}${authorizedCount > 0 ? ` (+${authorizedCount})` : ''}${mutationCount > 0 ? ` · ${mutationCount}` : ''}`;
         const title = allowAll
             ? 'DANGER ZONE: Allow All is ON — LLM has full control of the machine without asking!'
@@ -2146,7 +2184,7 @@ export class BadgesPresenter {
         return `
         <div class="badge-wrapper" style="position: relative;">
             <span id="hud-agent-security-badge" class="mode-badge active clickable" style="background-color: ${badgeColor}; color: white; border-color: ${badgeColor};" title="${title}">
-                <span class="codicon ${allowAll ? 'codicon-warning' : 'codicon-shield'}"></span>
+                <span style="display:inline-flex; align-items:center;">${renderHudOptIcon(allowAll ? 'securityAllowAll' : (level === 'strict' ? 'securityStrict' : level === 'relaxed' ? 'securityRelaxed' : 'securityGuarded'), 13)}</span>
                 <span class="badge-label">${label}</span>
                 <span class="codicon codicon-chevron-down" style="font-size: 9px; opacity: 0.85; margin-left: 2px;"></span>
             </span>
@@ -2159,7 +2197,7 @@ export class BadgesPresenter {
         <div class="badge-group">
             <div class="badge-wrapper" style="position: relative;">
                 <span class="mode-badge active clickable git-badge-trigger" style="background-color: var(--vscode-gitDecoration-modifiedResourceForeground); color: white;" title="Git Management (Click to switch branch/commit)">
-                    <span class="codicon codicon-git-branch" style="margin-right: 4px;"></span>
+                    <span style="display:inline-flex; align-items:center; margin-right:4px;">${renderHudOptIcon('gitBadge', 13)}</span>
                     <span class="badge-label">${branchName}</span>
                 </span>
                 <div id="git-badge-menu" class="custom-menu hidden"></div>
@@ -2382,27 +2420,26 @@ export class BadgesBinder {
 
         const isAgent = caps.agentMode === true;
         const toolsList = [
-            { label: '⚡ Auto Mode', icon: 'codicon-zap', key: 'autoExecuteTools', assistantOnly: true },
-            { label: '🪶 Sparse Mode (KV Cache)', icon: 'codicon-layers', key: 'sparseMode', assistantOnly: false },
-            { label: '📊 SPARQL Engine', icon: 'codicon-graph', key: 'sparqlEnabled', assistantOnly: false },
-            { label: '🔍 GREP Indexer', icon: 'codicon-search', key: 'grepEnabled', assistantOnly: false },
-            { label: '👁️ Peek Files', icon: 'codicon-eye', key: 'peekEnabled', assistantOnly: false },
-            { label: '🌍 Web Research', icon: 'codicon-globe', key: 'webSearch', assistantOnly: false },
-            { label: '🧬 Memory Tiers', icon: 'codicon-chip', key: 'projectMemoryEnabled', assistantOnly: false },
-            { label: '💡 Skills Library', icon: 'codicon-lightbulb', key: 'autoSkillMode', assistantOnly: false }
+            { label: 'Auto Mode', key: 'autoExecuteTools', assistantOnly: true },
+            { label: 'Sparse Mode (KV Cache)', key: 'sparseMode', assistantOnly: false },
+            { label: 'SPARQL Engine', key: 'sparqlEnabled', assistantOnly: false },
+            { label: 'GREP Indexer', key: 'grepEnabled', assistantOnly: false },
+            { label: 'Peek Files', key: 'peekEnabled', assistantOnly: false },
+            { label: 'Web Research', key: 'webSearch', assistantOnly: false },
+            { label: 'Memory Tiers', key: 'projectMemoryEnabled', assistantOnly: false },
+            { label: 'Skills Library', key: 'autoSkillMode', assistantOnly: false }
         ].filter(o => !isAgent || !o.assistantOnly);
 
         const protocolsList = [
-            { label: '🐞 Debug Protocol', icon: 'codicon-bug', key: 'debugMode', assistantOnly: false },
-            { label: '🛡️ Verifier Protocol', icon: 'codicon-shield', key: 'verifierMode', assistantOnly: false },
-            { label: '🧪 Test Protocol', icon: 'codicon-beaker', key: 'testMode', assistantOnly: false },
-            { label: '📖 Docs Protocol', icon: 'codicon-book', key: 'documentationMode', assistantOnly: false },
-            { label: '🐙 Git Integration', icon: 'codicon-git-branch', key: 'gitAutoWorkflow', assistantOnly: false },
-            { label: '🎭 Multi-Agents', icon: 'codicon-organization', key: 'multiAgentMode', assistantOnly: false },
-            { label: '🐂 Multi-Agent (Herd)', icon: 'codicon-organization', key: 'herdMode', assistantOnly: true }
+            { label: 'Debug Protocol', key: 'debugMode', assistantOnly: false },
+            { label: 'Verifier Protocol', key: 'verifierMode', assistantOnly: false },
+            { label: 'Test Protocol', key: 'testMode', assistantOnly: false },
+            { label: 'Docs Protocol', key: 'documentationMode', assistantOnly: false },
+            { label: 'Git Integration', key: 'gitAutoWorkflow', assistantOnly: false },
+            { label: 'Multi-Agent (Herd)', key: 'herdMode', assistantOnly: true }
         ].filter(o => !isAgent || !o.assistantOnly);
 
-        const renderOptRow = (opt: { label: string; icon: string; key: string }) => {
+        const renderOptRow = (opt: { label: string; key: string }) => {
             const checked =                             opt.key === 'autoExecuteTools' ? caps.autoExecuteTools === true :
                             opt.key === 'sparseMode' ? caps.sparseMode === true :
                             opt.key === 'sparqlEnabled' ? caps.sparqlEnabled !== false :
@@ -2414,7 +2451,7 @@ export class BadgesBinder {
             return `
             <div class="hud-opt-row" style="display: flex; align-items: center; justify-content: space-between; gap: 15px; padding: 4px 6px; border-radius: 4px; font-size: 12px; cursor: pointer;">
                 <div style="display: flex; align-items: center; gap: 8px; opacity: 0.9; user-select: none;">
-                    <span class="codicon ${opt.icon || 'codicon-gear'}"></span>
+                    <span class="hud-opt-icon" style="display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;flex-shrink:0;opacity:0.9;">${renderHudOptIcon(opt.key)}</span>
                     <span>${opt.label}</span>
                 </div>
                 <label class="switch" style="width: 28px; height: 16px; margin: 0; flex-shrink: 0; cursor: pointer;">
@@ -2424,32 +2461,13 @@ export class BadgesBinder {
             </div>`;
         };
 
-        const multiAgentSubHtml = caps.multiAgentMode === true ? `
-            <div style="margin: 2px 6px 4px 20px; padding: 6px 8px; border-left: 2px solid var(--vscode-charts-blue); background: rgba(0,0,0,0.12); border-radius: 4px; display: flex; flex-direction: column; gap: 6px; font-size: 11px;">
-                <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
-                    <label for="hud-multi-agent-rounds" style="margin: 0; opacity: 0.85;">Sub-Agent Max Rounds</label>
-                    <input type="number" id="hud-multi-agent-rounds" min="1" max="20" value="${caps.multiAgentMaxRounds || 5}" style="width: 48px; height: 20px; text-align: center; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border); border-radius: 4px; font-size: 11px;">
-                </div>
-                <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
-                    <label for="hud-multi-agent-parallel" style="margin: 0; opacity: 0.85;">Max Parallel Agents</label>
-                    <input type="number" id="hud-multi-agent-parallel" min="1" max="8" value="${caps.multiAgentMaxParallel || 3}" style="width: 48px; height: 20px; text-align: center; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border); border-radius: 4px; font-size: 11px;">
-                </div>
-                <div class="hud-opt-row" style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 0; cursor: pointer;">
-                    <span style="opacity: 0.85;">Build Persona On-Site</span>
-                    <label class="switch" style="width: 26px; height: 14px; margin: 0; flex-shrink: 0; cursor: pointer;">
-                        <input type="checkbox" id="hud-multi-agent-build" ${caps.multiAgentBuildOnSite === true ? 'checked' : ''} style="margin: 0; cursor: pointer;">
-                        <span class="slider" style="border-radius: 14px;"></span>
-                    </label>
-                </div>
-            </div>
-        ` : '';
 
         menu.innerHTML = `
-            <div style="font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.5px; opacity: 0.6; padding: 2px 6px;">🛠️ Tools</div>
+            <div style="font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.5px; opacity: 0.6; padding: 2px 6px;">Tools</div>
             ${toolsList.map(renderOptRow).join('')}
             <div style="height: 1px; background: var(--vscode-menu-separatorBackground); margin: 4px 0;"></div>
-            <div style="font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.5px; opacity: 0.6; padding: 2px 6px;">🛡️ Protocols</div>
-            ${protocolsList.map(opt => renderOptRow(opt) + (opt.key === 'multiAgentMode' ? multiAgentSubHtml : '')).join('')}
+            <div style="font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.5px; opacity: 0.6; padding: 2px 6px;">Protocols</div>
+            ${protocolsList.map(renderOptRow).join('')}
         `;
 
         // Clicking the whole row toggles the checkbox
@@ -2523,48 +2541,6 @@ export class BadgesBinder {
             };
         });
 
-        const maRoundsInp = menu.querySelector('#hud-multi-agent-rounds') as HTMLInputElement | null;
-        if (maRoundsInp) {
-            maRoundsInp.onclick = (e) => e.stopPropagation();
-            maRoundsInp.onchange = (e) => {
-                e.stopPropagation();
-                const val = Math.max(1, Math.min(20, parseInt(maRoundsInp.value, 10) || 5));
-                maRoundsInp.value = String(val);
-                if (state.capabilities) state.capabilities.multiAgentMaxRounds = val;
-                vscode.postMessage({
-                    command: 'updateDiscussionCapabilitiesPartial',
-                    partial: { multiAgentMaxRounds: val }
-                });
-            };
-        }
-
-        const maParallelInp = menu.querySelector('#hud-multi-agent-parallel') as HTMLInputElement | null;
-        if (maParallelInp) {
-            maParallelInp.onclick = (e) => e.stopPropagation();
-            maParallelInp.onchange = (e) => {
-                e.stopPropagation();
-                const val = Math.max(1, Math.min(8, parseInt(maParallelInp.value, 10) || 3));
-                maParallelInp.value = String(val);
-                if (state.capabilities) state.capabilities.multiAgentMaxParallel = val;
-                vscode.postMessage({
-                    command: 'updateDiscussionCapabilitiesPartial',
-                    partial: { multiAgentMaxParallel: val }
-                });
-            };
-        }
-
-        const maBuildCb = menu.querySelector('#hud-multi-agent-build') as HTMLInputElement | null;
-        if (maBuildCb) {
-            maBuildCb.onchange = (e) => {
-                e.stopPropagation();
-                const checked = maBuildCb.checked;
-                if (state.capabilities) state.capabilities.multiAgentBuildOnSite = checked;
-                vscode.postMessage({
-                    command: 'updateDiscussionCapabilitiesPartial',
-                    partial: { multiAgentBuildOnSite: checked }
-                });
-            };
-        }
 
         menu.onclick = (e) => {
             e.stopPropagation();
@@ -2610,9 +2586,9 @@ export class BadgesBinder {
         ];
 
         const levels: Array<{ id: 'strict' | 'guarded' | 'relaxed'; label: string; desc: string }> = [
-            { id: 'strict', label: '🛡️ Strict Guard', desc: 'Confirm commands, deletes, moves & overwrites' },
-            { id: 'guarded', label: '⚖️ Guarded (Recommended)', desc: 'Block destruction, snapshot writes, confirm shrinks' },
-            { id: 'relaxed', label: '🚀 Relaxed (Git-Isolated)', desc: 'Hard-blocks & snapshots only' }
+            { id: 'strict', label: 'Strict Guard', desc: 'Confirm commands, deletes, moves & overwrites' },
+            { id: 'guarded', label: 'Guarded (Recommended)', desc: 'Block destruction, snapshot writes, confirm shrinks' },
+            { id: 'relaxed', label: 'Relaxed (Git-Isolated)', desc: 'Hard-blocks & snapshots only' }
         ];
 
         menu.innerHTML = `
@@ -2621,7 +2597,7 @@ export class BadgesBinder {
             </div>
             <div class="custom-menu-item sec-allow-all-row" style="justify-content: space-between; gap: 10px; background: ${allowAll ? 'rgba(229, 20, 0, 0.2)' : 'transparent'}; border-bottom: 1px solid var(--vscode-menu-separatorBackground);">
                 <div style="display:flex; flex-direction:column; gap:1px;">
-                    <span style="font-weight: 800; color: ${allowAll ? 'var(--vscode-charts-red, #e51400)' : 'inherit'};">☠️ Allow All (Danger Zone)</span>
+                    <span style="font-weight: 800; color: ${allowAll ? 'var(--vscode-charts-red, #e51400)' : 'inherit'};">Allow All (Danger Zone)</span>
                     <span style="font-size: 9.5px; opacity: 0.75;">Full machine control without asking</span>
                 </div>
                 <label class="switch" style="width:28px; height:16px; margin:0; flex-shrink:0;">
@@ -2635,7 +2611,7 @@ export class BadgesBinder {
                     <span style="font-size: 9.5px; opacity: 0.75;">${unauthorizedAction === 'refuse' ? 'Refuse automatically' : 'Ask user for confirmation'}</span>
                 </div>
                 <button type="button" id="sec-unauth-policy-btn" class="code-action-btn secondary-btn" style="height:22px; font-size:10px; padding:0 8px;">
-                    ${unauthorizedAction === 'refuse' ? '🚫 Refuse Auto' : '❓ Ask User'}
+                    ${unauthorizedAction === 'refuse' ? 'Refuse Auto' : 'Ask User'}
                 </button>
             </div>
             <div style="padding: 5px 12px 2px 12px; font-size: 9.5px; font-weight: 800; text-transform: uppercase; opacity: 0.65;">
@@ -2996,25 +2972,37 @@ export function updateBadges() {
         const requireEndTag = caps.requireExplicitEndTag === true;
         const maxRounds = Math.max(1, Number(caps.autoMaxRounds) || 12);
 
-        const activeFlags: string[] = [];
-
-        if (autoApply) activeFlags.push('📝');
-        if (autoScouting) activeFlags.push('🔍');
-        if (autoCode) activeFlags.push('⚡');
-        if (requireEndTag) activeFlags.push('🏁');
-
-        const activeCount = activeFlags.length;
+        const multiAgentActive = caps.multiAgentMode === true;
+        const activeCount = [autoApply, autoScouting, autoCode, requireEndTag, multiAgentActive, autoApplyDoctrine || autoApplyMemories].filter(Boolean).length;
         const hasAnyAuto = activeCount > 0;
-        const badgeLabel = hasAnyAuto
-            ? `⚡ Auto ${activeFlags.join('')} (${activeCount}/5)`
-            : '🛠️ Manual Mode';
+        const badgeLabel = hasAnyAuto ? `Auto (${activeCount}/6)` : 'Manual Mode';
+
+        const multiAgentSubHtml = multiAgentActive ? `
+            <div style="margin: 2px 6px 4px 20px; padding: 6px 8px; border-left: 2px solid var(--vscode-charts-blue); background: rgba(0,0,0,0.12); border-radius: 4px; display: flex; flex-direction: column; gap: 6px; font-size: 11px;">
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+                    <label for="hud-multi-agent-rounds" style="margin: 0; opacity: 0.85;">Sub-Agent Max Rounds</label>
+                    <input type="number" id="hud-multi-agent-rounds" min="1" max="20" value="${caps.multiAgentMaxRounds || 5}" style="width: 48px; height: 20px; text-align: center; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border); border-radius: 4px; font-size: 11px;">
+                </div>
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+                    <label for="hud-multi-agent-parallel" style="margin: 0; opacity: 0.85;">Max Parallel Agents</label>
+                    <input type="number" id="hud-multi-agent-parallel" min="1" max="8" value="${caps.multiAgentMaxParallel || 3}" style="width: 48px; height: 20px; text-align: center; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border); border-radius: 4px; font-size: 11px;">
+                </div>
+                <div class="hud-opt-row" style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 0; cursor: pointer;">
+                    <span style="opacity: 0.85;">Build Persona On-Site</span>
+                    <label class="switch" style="width: 26px; height: 14px; margin: 0; flex-shrink: 0; cursor: pointer;">
+                        <input type="checkbox" id="hud-multi-agent-build" ${caps.multiAgentBuildOnSite === true ? 'checked' : ''} style="margin: 0; cursor: pointer;">
+                        <span class="slider" style="border-radius: 14px;"></span>
+                    </label>
+                </div>
+            </div>
+        ` : '';
 
         const autoWrapper = document.createElement('div');
         autoWrapper.className = 'badge-wrapper';
         autoWrapper.style.position = 'relative';
         autoWrapper.innerHTML = `
             <span id="hud-auto-menu-badge" class="mode-badge ${hasAnyAuto ? 'active auto-tools' : 'inactive'} clickable" style="${hasAnyAuto ? 'background-color: var(--vscode-charts-green); color: white; border-color: var(--vscode-charts-green);' : ''}" title="Composable Automation Options (${activeCount}/5 active). Click to configure.">
-                <span class="codicon ${hasAnyAuto ? 'codicon-zap' : 'codicon-tools'}" style="margin-right: 4px;"></span>
+                <span style="display:inline-flex; align-items:center; margin-right:4px;">${renderHudOptIcon(hasAnyAuto ? 'autoExecuteCode' : '__default', 13)}</span>
                 <span class="badge-label">${badgeLabel}</span>
                 <span class="codicon codicon-chevron-down" style="font-size: 9px; opacity: 0.85; margin-left: 3px;"></span>
             </span>
@@ -3028,56 +3016,64 @@ export function updateBadges() {
                     </div>
                 </div>
                 <div class="hud-opt-row hud-auto-opt-row" data-key="autoApply" style="display:flex; align-items:center; justify-content:space-between; gap:12px; padding:4px 6px; border-radius:4px; font-size:12px; cursor:pointer;" title="Automatically apply & fix generated <file> patches">
-                    <span>📝 Auto-Apply Patches</span>
+                    <span style="display:flex;align-items:center;gap:8px;opacity:0.9;"><span style="display:inline-flex;align-items:center;width:14px;height:14px;flex-shrink:0;">${renderHudOptIcon('autoApply')}</span><span>Auto-Apply Patches</span></span>
                     <label class="switch" style="width:28px; height:16px; margin:0; flex-shrink:0; cursor:pointer;">
                         <input type="checkbox" data-auto-key="autoApply" ${autoApply ? 'checked' : ''} style="margin:0; cursor:pointer;">
                         <span class="slider" style="border-radius:16px;"></span>
                     </label>
                 </div>
                 <div class="hud-opt-row hud-auto-opt-row" data-key="autoExecuteScouting" style="display:flex; align-items:center; justify-content:space-between; gap:12px; padding:4px 6px; border-radius:4px; font-size:12px; cursor:pointer;" title="Automatically execute grep, show_symbol, load_structure, unmute_files, sparql">
-                    <span>🔍 Auto-Execute Scouting</span>
+                    <span style="display:flex;align-items:center;gap:8px;opacity:0.9;"><span style="display:inline-flex;align-items:center;width:14px;height:14px;flex-shrink:0;">${renderHudOptIcon('autoExecuteScouting')}</span><span>Auto-Execute Scouting</span></span>
                     <label class="switch" style="width:28px; height:16px; margin:0; flex-shrink:0; cursor:pointer;">
                         <input type="checkbox" data-auto-key="autoExecuteScouting" ${autoScouting ? 'checked' : ''} style="margin:0; cursor:pointer;">
                         <span class="slider" style="border-radius:16px;"></span>
                     </label>
                 </div>
                 <div class="hud-opt-row hud-auto-opt-row" data-key="allowCodeExecution" style="display:flex; align-items:center; justify-content:space-between; gap:12px; padding:4px 6px; border-radius:4px; font-size:12px; cursor:pointer;" title="Activate system prompts telling the LLM how to issue <execute_code> blocks">
-                    <span>💻 Allow Code Issuing</span>
+                    <span style="display:flex;align-items:center;gap:8px;opacity:0.9;"><span style="display:inline-flex;align-items:center;width:14px;height:14px;flex-shrink:0;">${renderHudOptIcon('allowCodeExecution')}</span><span>Allow Code Issuing</span></span>
                     <label class="switch" style="width:28px; height:16px; margin:0; flex-shrink:0; cursor:pointer;">
                         <input type="checkbox" data-auto-key="allowCodeExecution" ${allowCodeExecution ? 'checked' : ''} style="margin:0; cursor:pointer;">
                         <span class="slider" style="border-radius:16px;"></span>
                     </label>
                 </div>
                 <div class="hud-opt-row hud-auto-opt-row" data-key="autoExecuteCode" style="display:flex; align-items:center; justify-content:space-between; gap:12px; padding:4px 6px 4px 18px; border-radius:4px; font-size:12px; cursor:${allowCodeExecution ? 'pointer' : 'not-allowed'}; opacity:${allowCodeExecution ? '1' : '0.45'};" title="${allowCodeExecution ? 'Auto-run <execute_code> blocks and feed stdout/stderr back to AI' : 'Disabled: turn on Allow Code Issuing first'}">
-                    <span>⚡ Auto-Execute Code</span>
+                    <span style="display:flex;align-items:center;gap:8px;opacity:0.9;"><span style="display:inline-flex;align-items:center;width:14px;height:14px;flex-shrink:0;">${renderHudOptIcon('autoExecuteCode')}</span><span>Auto-Execute Code</span></span>
                     <label class="switch" style="width:28px; height:16px; margin:0; flex-shrink:0; cursor:${allowCodeExecution ? 'pointer' : 'not-allowed'};">
                         <input type="checkbox" data-auto-key="autoExecuteCode" ${autoCode ? 'checked' : ''} ${allowCodeExecution ? '' : 'disabled'} style="margin:0; cursor:${allowCodeExecution ? 'pointer' : 'not-allowed'};">
                         <span class="slider" style="border-radius:16px;"></span>
                     </label>
                 </div>
                 <div class="hud-opt-row hud-auto-opt-row" data-key="autoApplyDoctrine" style="display:flex; align-items:center; justify-content:space-between; gap:12px; padding:4px 6px; border-radius:4px; font-size:12px; cursor:pointer;" title="Automatically apply &lt;mission_briefing&gt; doctrine updates">
-                    <span>🛡️ Auto-Apply Doctrine</span>
+                    <span style="display:flex;align-items:center;gap:8px;opacity:0.9;"><span style="display:inline-flex;align-items:center;width:14px;height:14px;flex-shrink:0;">${renderHudOptIcon('autoApplyDoctrine')}</span><span>Auto-Apply Doctrine</span></span>
                     <label class="switch" style="width:28px; height:16px; margin:0; flex-shrink:0; cursor:pointer;">
                         <input type="checkbox" data-auto-key="autoApplyDoctrine" ${autoApplyDoctrine ? 'checked' : ''} style="margin:0; cursor:pointer;">
                         <span class="slider" style="border-radius:16px;"></span>
                     </label>
                 </div>
                 <div class="hud-opt-row hud-auto-opt-row" data-key="autoApplyMemories" style="display:flex; align-items:center; justify-content:space-between; gap:12px; padding:4px 6px; border-radius:4px; font-size:12px; cursor:pointer;" title="Automatically persist &lt;project_memory&gt; tags">
-                    <span>🧠 Auto-Apply Memories</span>
+                    <span style="display:flex;align-items:center;gap:8px;opacity:0.9;"><span style="display:inline-flex;align-items:center;width:14px;height:14px;flex-shrink:0;">${renderHudOptIcon('autoApplyMemories')}</span><span>Auto-Apply Memories</span></span>
                     <label class="switch" style="width:28px; height:16px; margin:0; flex-shrink:0; cursor:pointer;">
                         <input type="checkbox" data-auto-key="autoApplyMemories" ${autoApplyMemories ? 'checked' : ''} style="margin:0; cursor:pointer;">
                         <span class="slider" style="border-radius:16px;"></span>
                     </label>
                 </div>
                 <div class="hud-opt-row hud-auto-opt-row" data-key="requireExplicitEndTag" style="display:flex; align-items:center; justify-content:space-between; gap:12px; padding:4px 6px; border-radius:4px; font-size:12px; cursor:pointer;" title="Continue reprompting until AI explicitly returns </end> or </done> (up to Max Rounds)">
-                    <span>🏁 Require Explicit End Tag</span>
+                    <span style="display:flex;align-items:center;gap:8px;opacity:0.9;"><span style="display:inline-flex;align-items:center;width:14px;height:14px;flex-shrink:0;">${renderHudOptIcon('requireExplicitEndTag')}</span><span>Require Explicit End Tag</span></span>
                     <label class="switch" style="width:28px; height:16px; margin:0; flex-shrink:0; cursor:pointer;">
                         <input type="checkbox" data-auto-key="requireExplicitEndTag" ${requireEndTag ? 'checked' : ''} style="margin:0; cursor:pointer;">
                         <span class="slider" style="border-radius:16px;"></span>
                     </label>
                 </div>
+                <div class="hud-opt-row hud-auto-opt-row" data-key="multiAgentMode" style="display:flex; align-items:center; justify-content:space-between; gap:12px; padding:4px 6px; border-radius:4px; font-size:12px; cursor:pointer;" title="Enable delegation: the main agent plans and summons narrow-context sub-agents (scout/writer) that report back">
+                    <span style="display:flex;align-items:center;gap:8px;opacity:0.9;"><span style="display:inline-flex;align-items:center;width:14px;height:14px;flex-shrink:0;">${renderHudOptIcon('multiAgentMode')}</span><span>Multi-Agents (Delegation)</span></span>
+                    <label class="switch" style="width:28px; height:16px; margin:0; flex-shrink:0; cursor:pointer;">
+                        <input type="checkbox" data-auto-key="multiAgentMode" ${caps.multiAgentMode === true ? 'checked' : ''} style="margin:0; cursor:pointer;">
+                        <span class="slider" style="border-radius:16px;"></span>
+                    </label>
+                </div>
+                ${multiAgentSubHtml}
                 <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; padding:6px 6px 2px 6px; border-top:1px solid var(--vscode-menu-separatorBackground); margin-top:2px; font-size:11px;">
-                    <label for="hud-auto-max-rounds" style="margin:0; font-weight:600; opacity:0.85;">🔄 Max Rounds</label>
+                    <label for="hud-auto-max-rounds" style="margin:0; font-weight:600; opacity:0.85; display:inline-flex; align-items:center; gap:6px;"><span style="display:inline-flex;align-items:center;width:13px;height:13px;">${renderHudOptIcon('maxRounds', 13)}</span><span>Max Rounds</span></label>
                     <input type="number" id="hud-auto-max-rounds" min="1" max="100" value="${maxRounds}" style="width:56px; height:22px; text-align:center; background:var(--vscode-input-background); color:var(--vscode-input-foreground); border:1px solid var(--vscode-input-border); border-radius:4px; font-size:11px;">
                 </div>
             </div>
@@ -3109,7 +3105,7 @@ export function updateBadges() {
             const syncLegacyAutoFlags = (nextCaps: any) => {
                 const anyAutoTools = !!(nextCaps.autoExecuteScouting || nextCaps.autoExecuteCode);
                 nextCaps.autoExecuteTools = anyAutoTools;
-                (nextCaps as any).autoMode = anyAutoTools || !!nextCaps.autoApply || !!nextCaps.requireExplicitEndTag;
+                (nextCaps as any).autoMode = anyAutoTools || !!nextCaps.autoApply || !!nextCaps.requireExplicitEndTag || !!nextCaps.multiAgentMode;
             };
 
             autoMenu.querySelectorAll('.hud-auto-opt-row').forEach((row: any) => {
@@ -3199,6 +3195,38 @@ export function updateBadges() {
                 };
             });
 
+            const maRoundsInp = autoMenu.querySelector('#hud-multi-agent-rounds') as HTMLInputElement | null;
+            if (maRoundsInp) {
+                maRoundsInp.onclick = (e) => e.stopPropagation();
+                maRoundsInp.onchange = (e) => {
+                    e.stopPropagation();
+                    const val = Math.max(1, Math.min(20, parseInt(maRoundsInp.value, 10) || 5));
+                    maRoundsInp.value = String(val);
+                    if (state.capabilities) state.capabilities.multiAgentMaxRounds = val;
+                    vscode.postMessage({ command: 'updateDiscussionCapabilitiesPartial', partial: { multiAgentMaxRounds: val } });
+                };
+            }
+            const maParallelInp = autoMenu.querySelector('#hud-multi-agent-parallel') as HTMLInputElement | null;
+            if (maParallelInp) {
+                maParallelInp.onclick = (e) => e.stopPropagation();
+                maParallelInp.onchange = (e) => {
+                    e.stopPropagation();
+                    const val = Math.max(1, Math.min(8, parseInt(maParallelInp.value, 10) || 3));
+                    maParallelInp.value = String(val);
+                    if (state.capabilities) state.capabilities.multiAgentMaxParallel = val;
+                    vscode.postMessage({ command: 'updateDiscussionCapabilitiesPartial', partial: { multiAgentMaxParallel: val } });
+                };
+            }
+            const maBuildCb = autoMenu.querySelector('#hud-multi-agent-build') as HTMLInputElement | null;
+            if (maBuildCb) {
+                maBuildCb.onchange = (e) => {
+                    e.stopPropagation();
+                    const checked = maBuildCb.checked;
+                    if (state.capabilities) state.capabilities.multiAgentBuildOnSite = checked;
+                    vscode.postMessage({ command: 'updateDiscussionCapabilitiesPartial', partial: { multiAgentBuildOnSite: checked } });
+                };
+            }
+
             const maxRoundsInput = autoMenu.querySelector('#hud-auto-max-rounds') as HTMLInputElement;
             if (maxRoundsInput) {
                 maxRoundsInput.onclick = (e) => e.stopPropagation();
@@ -3226,6 +3254,7 @@ export function updateBadges() {
                     autoExecuteCode: enable,
                     requireExplicitEndTag: enable,
                     autoExecuteTools: enable,
+                    multiAgentMode: enable,
                     autoMode: enable
                 };
                 if (enable) partial.contextGovernorEnabled = true;
@@ -3263,27 +3292,26 @@ export function updateBadges() {
     // --- Auxiliary HUD Options Dropdown Hub (⚙️ 📊 🔍) ---
 
     const activeIcons: string[] = [];
-    if (!isAgent && caps.fastMode === false) activeIcons.push('📚');
-    if (!isAgent && caps.allowCodeExecution === true) activeIcons.push('💻');
-    if (!isAgent && (caps.autoExecuteTools === true || (caps as any).autoMode === true)) activeIcons.push('⚡');
-    if (caps.sparseMode === true) activeIcons.push('🪶');
-    if (caps.sparqlEnabled !== false) activeIcons.push('📊');
-    if (caps.grepEnabled !== false) activeIcons.push('🔍');
-    if (caps.peekEnabled === true) activeIcons.push('👁️');
-    if (caps.webSearch === true) activeIcons.push('🌍');
-    if (caps.projectMemoryEnabled !== false) activeIcons.push('🧬');
-    if (caps.autoSkillMode === true) activeIcons.push('💡');
-    if (caps.debugMode === true) activeIcons.push('🐞');
-    if (caps.verifierMode === true) activeIcons.push('🛡️');
-    if (caps.testMode === true) activeIcons.push('🧪');
-    if (caps.documentationMode === true) activeIcons.push('📖');
-    if (caps.gitAutoWorkflow === true) activeIcons.push('🐙');
-    if (caps.multiAgentMode === true) activeIcons.push('🎭');
-    if (!isAgent && caps.herdMode === true) activeIcons.push('🐂');
+    if (!isAgent && caps.fastMode === false) activeIcons.push('fastModeOff');
+    if (!isAgent && caps.allowCodeExecution === true) activeIcons.push('allowCodeExecution');
+    if (!isAgent && (caps.autoExecuteTools === true || (caps as any).autoMode === true)) activeIcons.push('autoExecuteTools');
+    if (caps.sparseMode === true) activeIcons.push('sparseMode');
+    if (caps.sparqlEnabled !== false) activeIcons.push('sparqlEnabled');
+    if (caps.grepEnabled !== false) activeIcons.push('grepEnabled');
+    if (caps.peekEnabled === true) activeIcons.push('peekEnabled');
+    if (caps.webSearch === true) activeIcons.push('webSearch');
+    if (caps.projectMemoryEnabled !== false) activeIcons.push('projectMemoryEnabled');
+    if (caps.autoSkillMode === true) activeIcons.push('autoSkillMode');
+    if (caps.debugMode === true) activeIcons.push('debugMode');
+    if (caps.verifierMode === true) activeIcons.push('verifierMode');
+    if (caps.testMode === true) activeIcons.push('testMode');
+    if (caps.documentationMode === true) activeIcons.push('documentationMode');
+    if (caps.gitAutoWorkflow === true) activeIcons.push('gitAutoWorkflow');
+    if (caps.multiAgentMode === true) activeIcons.push('multiAgentMode');
+    if (!isAgent && caps.herdMode === true) activeIcons.push('herdMode');
 
-    const iconsLabel = activeIcons.length > 0 ? activeIcons.join(' ') : '⚙️';
     const optDiv = document.createElement('div');
-    optDiv.innerHTML = BadgesPresenter.renderOptionsHubBadge(iconsLabel);
+    optDiv.innerHTML = BadgesPresenter.renderOptionsHubBadge(activeIcons);
     const optionsParentGroup = optDiv.firstElementChild as HTMLElement;
     BadgesBinder.bindOptionsHubMenu(optionsParentGroup, caps, wasOptionsMenuOpen);
     container.appendChild(optionsParentGroup);

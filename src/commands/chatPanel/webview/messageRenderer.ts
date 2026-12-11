@@ -3475,6 +3475,76 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
                         <div style="flex:1; min-width:180px; display:flex; flex-direction:column; gap:5px;">${timeLegend}</div>
                     </div>
                 </div>`;
+
+            // --- Turn Statistics: Tool Reliability (Success vs Failure) ---
+            let okActions = 0, failActions = 0;
+            let okPatchCount = 0, failPatchCount = 0;
+            const failureItems: Array<{ round: number; kind: 'tool' | 'patch'; label: string; detail: string }> = [];
+            summaryRounds.forEach((r: any) => {
+                if (Array.isArray(r.scoutingActions)) {
+                    r.scoutingActions.forEach((act: any) => {
+                        if (act.success) { okActions++; return; }
+                        failActions++;
+                        failureItems.push({
+                            round: r.round,
+                            kind: 'tool',
+                            label: act.tag || act.name || 'action',
+                            detail: act.detail || ''
+                        });
+                    });
+                }
+                if (Array.isArray(r.patchesApplied)) okPatchCount += r.patchesApplied.length;
+                if (Array.isArray(r.patchesFailed)) {
+                    failPatchCount += r.patchesFailed.length;
+                    r.patchesFailed.forEach((fp: any) => failureItems.push({
+                        round: r.round,
+                        kind: 'patch',
+                        label: fp.filePath || 'patch',
+                        detail: fp.error || ''
+                    }));
+                }
+            });
+            const okTotal = okActions + okPatchCount;
+            const failTotal = failActions + failPatchCount;
+            const relTotal = okTotal + failTotal;
+            const failRatePct = relTotal > 0 ? Math.round((failTotal / relTotal) * 100) : 0;
+            const buildReliabilityPie = (ok: number, fail: number) => {
+                const total = ok + fail || 1;
+                const rr = 42; const circ = 2 * Math.PI * rr;
+                const okLen = (ok / total) * circ;
+                const failLen = (fail / total) * circ;
+                const okPct = Math.round((ok / total) * 100);
+                const failPct = 100 - okPct;
+                const okArc = `<circle cx="60" cy="60" r="${rr}" fill="none" stroke="#2ecc71" stroke-width="16" stroke-dasharray="${okLen.toFixed(2)} ${(circ - okLen).toFixed(2)}" stroke-dashoffset="0" transform="rotate(-90 60 60)"><title>Success: ${ok} (${okPct}%)</title></circle>`;
+                const failArc = fail > 0 ? `<circle cx="60" cy="60" r="${rr}" fill="none" stroke="#e74c3c" stroke-width="16" stroke-dasharray="${failLen.toFixed(2)} ${(circ - failLen).toFixed(2)}" stroke-dashoffset="${(-okLen).toFixed(2)}" transform="rotate(-90 60 60)"><title>Failure: ${fail} (${failPct}%)</title></circle>` : '';
+                return `<svg width="120" height="120" style="display:block;">${okArc}${failArc}<text x="60" y="58" text-anchor="middle" font-size="15" font-weight="700" fill="currentColor">${relTotal}</text><text x="60" y="73" text-anchor="middle" font-size="8" fill="currentColor" opacity="0.7">calls</text></svg>`;
+            };
+            const failColor = failRatePct >= 30 ? 'var(--vscode-charts-red)' : (failRatePct >= 10 ? 'var(--vscode-charts-orange)' : 'var(--vscode-charts-green)');
+            const reliabilityHtml = `
+                <div style="padding:10px 12px; border:1px solid var(--vscode-widget-border); border-radius:6px; background:var(--vscode-sideBar-background); display:flex; flex-direction:column; gap:8px;">
+                    <div style="font-size:11px; font-weight:700; display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+                        <span><i class="codicon codicon-shield" style="color:${failColor};"></i> Tool Reliability (Success vs Failure)</span>
+                        ${failTotal > 0 ? `<button type="button" class="code-action-btn secondary-btn stats-list-failures-btn" style="height:20px; font-size:10px; padding:0 8px;"><i class="codicon codicon-list-unordered" style="color:var(--vscode-charts-red);"></i> List Failures (${failTotal})</button>` : ''}
+                    </div>
+                    <div style="display:flex; gap:14px; align-items:center; flex-wrap:wrap;">
+                        ${relTotal > 0 ? buildReliabilityPie(okTotal, failTotal) : '<div style="opacity:0.6; font-size:11px;">No tool calls recorded.</div>'}
+                        <div style="flex:1; min-width:180px; display:flex; flex-direction:column; gap:5px;">
+                            <div style="display:flex; align-items:center; gap:6px; font-size:10.5px;"><span style="display:inline-block; width:9px; height:9px; border-radius:2px; background:#2ecc71;"></span><span style="flex:1;">Succeeded</span><span style="opacity:0.85;">${okTotal} call(s) | ${relTotal > 0 ? Math.round((okTotal / relTotal) * 100) : 0}%</span></div>
+                            <div style="display:flex; align-items:center; gap:6px; font-size:10.5px;"><span style="display:inline-block; width:9px; height:9px; border-radius:2px; background:#e74c3c;"></span><span style="flex:1;">Failed</span><span style="opacity:0.85;">${failTotal} call(s) | ${failRatePct}%</span></div>
+                            <div style="font-size:9.5px; opacity:0.7; margin-top:2px;">Tool actions: ${okActions} ok / ${failActions} failed Patches: ${okPatchCount} ok / ${failPatchCount} failed</div>
+                        </div>
+                    </div>
+                    ${failTotal > 0 ? `<div class="stats-failures-list" style="display:none; flex-direction:column; gap:4px; max-height:220px; overflow-y:auto; border-top:1px dashed var(--vscode-widget-border); padding-top:8px;">${failureItems.map((f, fi) => `
+                        <div style="display:flex; align-items:flex-start; gap:6px; font-size:10.5px; padding:4px 6px; border-radius:4px; background:var(--vscode-editor-inactiveSelectionBackground);">
+                            <i class="codicon ${f.kind === 'patch' ? 'codicon-diff-removed' : 'codicon-error'}" style="color:var(--vscode-charts-red); flex-shrink:0; margin-top:1px;"></i>
+                            <div style="flex:1; min-width:0; display:flex; flex-direction:column; gap:1px;">
+                                <div><span style="opacity:0.7;">R${f.round}</span> · <span style="font-weight:600; opacity:0.7;">${f.kind === 'patch' ? 'Patch' : 'Tool'}</span> · <code style="word-break:break-all;">${escapeHtml(f.label)}</code></div>
+                                ${f.detail ? `<div style="opacity:0.75; font-size:9.5px; word-break:break-word;">${escapeHtml(f.detail)}</div>` : ''}
+                            </div>
+                            <button type="button" class="code-action-btn secondary-btn stats-jump-failure-btn" data-round="${f.round}" title="Jump to Round ${f.round} in Summary" style="height:18px; font-size:9px; padding:0 6px; flex-shrink:0;">R${f.round} →</button>
+                        </div>`).join('')}</div>` : ''}
+                </div>`;
+
             // --- Turn Statistics: Cumulative token usage over rounds ---
             const cumRounds: Array<{ round: number; cumIn: number; cumOut: number; cumTot: number }> = [];
             let cumIn = 0, cumOut = 0;
@@ -3651,7 +3721,7 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
                     }
 
                     return `
-                    <div style="padding:8px 10px; border:1px solid var(--vscode-widget-border); border-radius:4px; background:var(--vscode-sideBar-background); display:flex; flex-direction:column; gap:4px;">
+                    <div class="harness-round-card" data-round="${r.round}" style="padding:8px 10px; border:1px solid var(--vscode-widget-border); border-radius:4px; background:var(--vscode-sideBar-background); display:flex; flex-direction:column; gap:4px; transition:outline 0.2s;">
                         <div style="font-size:11px; font-weight:700; display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
                             <span>Round ${r.round}</span>
                             ${badges.length > 0 ? `<span style="font-size:10px; font-weight:600; opacity:0.8;">${escapeHtml(badges.join(' · '))}</span>` : ''}
@@ -3743,6 +3813,7 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
                         <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:10px;">
                             ${activityRepartitionHtml}
                             ${timeRepartitionHtml}
+                            ${reliabilityHtml}
                             ${cumulativeChartHtml}
                         </div>
                         <div style="padding:10px 12px; border:1px solid var(--vscode-widget-border); border-radius:6px; background:var(--vscode-sideBar-background);">
@@ -3797,6 +3868,34 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
                 };
             });
 
+            // Toggle the inline failure list inside the Tool Reliability card
+            statsSlot.querySelector('.stats-list-failures-btn')?.addEventListener('click', (e: Event) => {
+                const btn = e.currentTarget as HTMLElement;
+                const listEl = statsSlot.querySelector('.stats-failures-list') as HTMLElement | null;
+                if (!listEl) return;
+                const isOpen = listEl.style.display !== 'none';
+                listEl.style.display = isOpen ? 'none' : 'flex';
+                btn.classList.toggle('apply-btn', !isOpen);
+                btn.classList.toggle('secondary-btn', isOpen);
+            });
+
+            // Jump from a failure entry to its round card in the Summary tab
+            statsSlot.querySelectorAll('.stats-jump-failure-btn').forEach((btn: any) => {
+                btn.onclick = () => {
+                    const targetRound = String(btn.dataset.round || '');
+                    const summaryBtn = statsSlot.querySelector('.stats-tab-btn[data-tab="summary"]') as HTMLElement | null;
+                    if (summaryBtn) summaryBtn.click();
+                    if (targetRound) {
+                        const roundCard = statsSlot.querySelector(`.stats-pane-summary .harness-round-card[data-round="${targetRound}"]`) as HTMLElement | null;
+                        if (roundCard) {
+                            roundCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                            roundCard.style.outline = '2px solid var(--vscode-charts-orange)';
+                            setTimeout(() => { roundCard.style.outline = ''; }, 1500);
+                        }
+                    }
+                };
+            });
+
             statsSlot.querySelector('.stats-export-md-btn')?.addEventListener('click', () => {
                 const mdSections: string[] = [];
                 mdSections.push(`# Harness Performance & Execution Report`);
@@ -3811,29 +3910,32 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
                     mdSections.push(`- **Global Discussion Total**: ${globalTotal.toLocaleString()} tokens across ${discComp.globalTasksCount || 1} task(s) (${(discComp.globalInputTokens || 0).toLocaleString()} in / ${(discComp.globalOutputTokens || 0).toLocaleString()} out)\n- **Current Task Share of Discussion**: ${sharePct}% (Prior tasks: ${(discComp.priorTotalTokens || 0).toLocaleString()} tokens)\n- **Active Context Occupancy**: ${(discComp.activeContextTokens || 0).toLocaleString()} / ${(discComp.contextWindowSize || 128000).toLocaleString()} tokens`);
                 }
                 if (execSummary) {
-                    mdSections.push(`\n## 📋 Multi-Turn Execution Summary\n- **Patches Applied**: ${execSummary.totalApplied || 0}\n- **Scouting / Tool Actions**: ${execSummary.totalScouting || 0}\n- **Failed Patches**: ${execSummary.totalFailed || 0}${execSummary.stoppedByMaxRounds ? `\n- **Stop Reason**: Max Auto-Mode Rounds Reached (${execSummary.maxRoundsLimit}/${execSummary.maxRoundsLimit})` : ''}`);
-                    if (summaryRounds.length > 0) {
-                        const rText = summaryRounds.map(r => {
-                            const items: string[] = [`### Round ${r.round}`];
-                            if (Array.isArray(r.patchesApplied) && r.patchesApplied.length > 0) {
-                                items.push(`- **Applied Patches (${r.appliedCount || r.patchesApplied.length})**: ${r.patchesApplied.map((fp: string) => `\`${fp}\``).join(', ')}`);
-                            }
-                            if (Array.isArray(r.patchesFailed) && r.patchesFailed.length > 0) {
-                                r.patchesFailed.forEach((fp: any) => items.push(`- **Patch Failed** (\`${fp.filePath || ''}\`): ${fp.error || ''}`));
-                            }
-                            if (Array.isArray(r.blockedFiles) && r.blockedFiles.length > 0) {
-                                items.push(`- **Blocked Blind Patch**: ${r.blockedFiles.map((bf: string) => `\`${bf}\``).join(', ')}`);
-                            }
-                            if (Array.isArray(r.scoutingActions) && r.scoutingActions.length > 0) {
-                                r.scoutingActions.forEach((act: any) => items.push(`- ${act.success ? '✅' : '❌'} **${act.tag || act.name}**${act.detail ? `: \`${act.detail}\`` : ''}`));
-                            }
-                            if (Array.isArray(r.notes) && r.notes.length > 0) {
-                                items.push(`- *Outcome*: ${r.notes.join('; ')}`);
-                            }
-                            return items.join('\n');
-                        }).join('\n\n');
-                        mdSections.push(`\n${rText}`);
-                    }
+                    mdSections.push(`\n##Y"< Multi-Turn Execution Summary\n- **Patches Applied**: ${execSummary.totalApplied || 0}\n- **Scouting / Tool Actions**: ${execSummary.totalScouting || 0}\n- **Failed Patches**: ${execSummary.totalFailed || 0}${execSummary.stoppedByMaxRounds ? `\n- **Stop Reason**: Max Auto-Mode Rounds Reached (${execSummary.maxRoundsLimit}/${execSummary.maxRoundsLimit})` : ''}`);
+                }
+                if (relTotal > 0) {
+                    mdSections.push(`\n## 🛡️ Tool Reliability\n- **Total calls**: ${relTotal}\n- **Succeeded**: ${okTotal} (${Math.round((okTotal / relTotal) * 100)}%)\n- **Failed**: ${failTotal} (${failRatePct}%)\n- **Tool actions**: ${okActions} ok / ${failActions} failed\n- **Patches**: ${okPatchCount} ok / ${failPatchCount} failed`);
+                }
+                if (summaryRounds.length > 0) {
+                    const rText = summaryRounds.map(r => {
+                        const items: string[] = [`### Round ${r.round}`];
+                        if (Array.isArray(r.patchesApplied) && r.patchesApplied.length > 0) {
+                            items.push(`- **Applied Patches (${r.appliedCount || r.patchesApplied.length})**: ${r.patchesApplied.map((fp: string) => `\`${fp}\``).join(', ')}`);
+                        }
+                        if (Array.isArray(r.patchesFailed) && r.patchesFailed.length > 0) {
+                            r.patchesFailed.forEach((fp: any) => items.push(`- **Patch Failed** (\`${fp.filePath || ''}\`): ${fp.error || ''}`));
+                        }
+                        if (Array.isArray(r.blockedFiles) && r.blockedFiles.length > 0) {
+                            items.push(`- **Blocked Blind Patch**: ${r.blockedFiles.map((bf: string) => `\`${bf}\``).join(', ')}`);
+                        }
+                        if (Array.isArray(r.scoutingActions) && r.scoutingActions.length > 0) {
+                            r.scoutingActions.forEach((act: any) => items.push(`- ${act.success ? '✅' : '❌'} **${act.tag || act.name}**${act.detail ? `: \`${act.detail}\`` : ''}`));
+                        }
+                        if (Array.isArray(r.notes) && r.notes.length > 0) {
+                            items.push(`- *Outcome*: ${r.notes.join('; ')}`);
+                        }
+                        return items.join('\n');
+                    }).join('\n\n');
+                    mdSections.push(`\n${rText}`);
                 }
                 mdSections.push(`\n## 📈 Per-Round Metrics\n| Round | Input | Output | Duration | Scout/Patch |\n|---|---|---|---|---|\n` +
                     perRound.map(r => `| R${r.round} | ${r.inputTokens} | ${r.outputTokens} | ${((r.durationMs || 0) / 1000).toFixed(1)}s | ${r.scoutingCount}/${r.patchesCount} |`).join('\n'));
@@ -3886,6 +3988,7 @@ ${exportObjectiveHtml}
   <div class="grid">
     <div class="chartcard"><h4>Generation vs Execution Time</h4><div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap;">${timeDonutSvg}<div style="display:flex;flex-direction:column;gap:5px;font-size:12px;"><div>Generation: ${(genMsTotal / 1000).toFixed(1)}s</div><div>Execution: ${(execMsTotal / 1000).toFixed(1)}s</div></div></div></div>
     <div class="chartcard"><h4>Activity Repartition</h4>${activityDonutSvg}</div>
+    <div class="chartcard"><h4>Tool Reliability (Success vs Failure)</h4><div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap;">${relTotal > 0 ? buildReliabilityPie(okTotal, failTotal) : '<p>No tool calls.</p>'}<div style="display:flex;flex-direction:column;gap:5px;font-size:12px;"><div>&#10003; Succeeded: ${okTotal} (${relTotal > 0 ? Math.round((okTotal / relTotal) * 100) : 0}%)</div><div>&#10007; Failed: ${failTotal} (${failRatePct}%)</div></div></div></div>
     <div class="chartcard"><h4>Token Consumption Over Rounds (cumulative)</h4>${cumulativeSvg}</div>
   </div>
   <div class="chartcard" style="margin-top:16px;"><h4>Per-Round Tokens (Blue=Input Green=Output)</h4><svg width="${svgWidth}" height="122">${barsSvg}</svg></div>

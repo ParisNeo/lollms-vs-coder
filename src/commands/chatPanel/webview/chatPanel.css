@@ -3596,6 +3596,85 @@ mark.search-highlight.current-match {
     animation: task-glow-pulse 1.5s infinite ease-in-out;
 }
 
+/* ── Sub-Agent rounds: CSS-only tabs inside the round message ── */
+.agent-rounds-tabs {
+    margin: 10px 0;
+    border: 1px solid var(--vscode-widget-border);
+    border-radius: 8px;
+    overflow: hidden;
+    background: var(--vscode-editorWidget-background);
+}
+.agent-rounds-radio { display: none; }
+.agent-rounds-tabbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px;
+    padding: 4px 6px 0 6px;
+    background: var(--vscode-sideBarSectionHeader-background, rgba(0,0,0,0.15));
+    border-bottom: 1px solid var(--vscode-widget-border);
+}
+.agent-rounds-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px;
+    font-size: 11px;
+    font-weight: 600;
+    border-radius: 6px 6px 0 0;
+    cursor: pointer;
+    color: var(--vscode-descriptionForeground);
+    border: 1px solid transparent;
+    border-bottom: none;
+    user-select: none;
+    white-space: nowrap;
+}
+.agent-rounds-tab:hover { color: var(--vscode-foreground); }
+.agent-rounds-count {
+    font-size: 9px;
+    padding: 0 5px;
+    border-radius: 8px;
+    background: rgba(127,127,127,0.25);
+}
+.agent-rounds-panels { padding: 0; }
+.agent-rounds-panel { display: none; padding: 8px 10px; }
+.agent-round-item + .agent-round-item {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px dashed var(--vscode-widget-border);
+}
+.agent-round-title { font-size: 11px; font-weight: 700; margin-bottom: 4px; opacity: 0.9; }
+.agent-round-pre {
+    margin: 0;
+    padding: 6px 8px;
+    font-family: var(--vscode-editor-font-family, monospace);
+    font-size: 11px;
+    line-height: 1.4;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 320px;
+    overflow: auto;
+    background: var(--vscode-textCodeBlock-background, rgba(0,0,0,0.2));
+    border-radius: 4px;
+}
+/* Show the panel whose tab radio is checked (sibling ordering: all radios precede the panels container) */
+.agent-rounds-tabs > .agent-rounds-radio:nth-of-type(1):checked ~ .agent-rounds-panels > .agent-rounds-panel:nth-child(1),
+.agent-rounds-tabs > .agent-rounds-radio:nth-of-type(2):checked ~ .agent-rounds-panels > .agent-rounds-panel:nth-child(2),
+.agent-rounds-tabs > .agent-rounds-radio:nth-of-type(3):checked ~ .agent-rounds-panels > .agent-rounds-panel:nth-child(3),
+.agent-rounds-tabs > .agent-rounds-radio:nth-of-type(4):checked ~ .agent-rounds-panels > .agent-rounds-panel:nth-child(4),
+.agent-rounds-tabs > .agent-rounds-radio:nth-of-type(5):checked ~ .agent-rounds-panels > .agent-rounds-panel:nth-child(5),
+.agent-rounds-tabs > .agent-rounds-radio:nth-of-type(6):checked ~ .agent-rounds-panels > .agent-rounds-panel:nth-child(6) { display: block; }
+/* Highlight the active tab */
+.agent-rounds-radio:nth-of-type(1):checked ~ .agent-rounds-tabbar .agent-rounds-tab:nth-of-type(1),
+.agent-rounds-radio:nth-of-type(2):checked ~ .agent-rounds-tabbar .agent-rounds-tab:nth-of-type(2),
+.agent-rounds-radio:nth-of-type(3):checked ~ .agent-rounds-tabbar .agent-rounds-tab:nth-of-type(3),
+.agent-rounds-radio:nth-of-type(4):checked ~ .agent-rounds-tabbar .agent-rounds-tab:nth-of-type(4),
+.agent-rounds-radio:nth-of-type(5):checked ~ .agent-rounds-tabbar .agent-rounds-tab:nth-of-type(5),
+.agent-rounds-radio:nth-of-type(6):checked ~ .agent-rounds-tabbar .agent-rounds-tab:nth-of-type(6) {
+    color: var(--vscode-foreground);
+    background: var(--vscode-editorWidget-background);
+    border-color: var(--vscode-widget-border);
+}
+
 /* Substep Progress UI */
 .task-progress-container {
     margin-top: 10px;
@@ -5969,6 +6048,16 @@ details.think-details[open] > summary.think-summary .think-chevron {
     box-sizing: border-box;
     flex-shrink: 0;
     transform-origin: 50% 50% !important;
+}
+
+/* Live "executing tool" card: subtle pulsing border while a discovered action runs. */
+.processing-block.is-running {
+    border-left: 3px solid var(--vscode-charts-blue) !important;
+    animation: lollms-running-pulse 1.4s ease-in-out infinite;
+}
+@keyframes lollms-running-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.72; }
 }
 
 .code-action-btn .spinner, .msg-action-btn .spinner {

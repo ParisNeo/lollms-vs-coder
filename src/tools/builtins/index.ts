@@ -40,6 +40,8 @@ import { moltbookActionTool } from './moltbookAction';
 import { waitTool } from './wait';
 import { analyzeImageTool } from './analyzeImage';
 import { projectMemoryTool } from './projectMemory';
+import { recordFindingsTool } from './recordFindings';
+import { recallFindingsTool } from './recallFindings';
 import { createSvgAssetTool } from './createSvgAsset';
 import { processImageAssetTool } from './processImageAsset';
 import { runVerificationTool } from './runVerification';
@@ -90,6 +92,8 @@ export const allTools: ToolDefinition[] = [
     manageSkillsTool,
     promoteMemoryToSkillTool,
     projectMemoryTool,
+    recordFindingsTool,
+    recallFindingsTool,
     storeKnowledgeTool,
     readMemoryCategoryTool,
     readCodeGraphTool,
@@ -140,5 +144,7 @@ export const enabledToolsList = [
     'build_skill',
     'manage_skills',
     'project_memory',
+    'record_findings',
+    'recall_findings',
     'store_knowledge'
 ];

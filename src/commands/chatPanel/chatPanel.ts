@@ -178,7 +178,12 @@ export class ChatPanel {
             vscode.Uri.joinPath(services.extensionUri, 'media'),
             vscode.workspace.workspaceFolders ? vscode.workspace.workspaceFolders[0].uri : services.extensionUri
         ],
-        retainContextWhenHidden: true // Enabled with optimized state-hydration to speed up tab switching significantly
+        // Keep the webview DOM alive while hidden so tab switching never triggers a re-hydrate
+        // (no spinner, no disk re-read, no DOM rebuild). This is the only way to make switching
+        // between open discussion tabs feel instant; the trade-off is RAM per open panel, but
+        // each panel already owns its own in-memory discussion state and CodeMirror/cytoscape
+        // instances, so destroying+recreating them on every tab flip was pure waste.
+        retainContextWhenHidden: true
       }
     );
     panel.iconPath = vscode.Uri.joinPath(services.extensionUri, 'media', 'lollms-icon.svg');
@@ -218,6 +223,12 @@ export class ChatPanel {
     panel.onDidChangeViewState(e => {
         if (e.webviewPanel.active) {
             ChatPanel.currentPanel = this;
+            // Tab-focus switching bypasses the switchDiscussion command, so an overlay left
+            // behind by an interrupted load would stay frozen forever. Always clear it when
+            // this panel becomes active.
+            if (this._isWebviewReady && !this._isDisposed && this._panel?.webview) {
+                this._panel.webview.postMessage({ command: 'hideDiscussionLoader' });
+            }
         }
     });
 
@@ -1938,11 +1949,17 @@ If you need to modify files, privilege using <unmute_files> to recover full cont
     public async loadDiscussion(): Promise<void> {
           if (this._isDisposed || !this._panel || !this._panel.webview) return;
 
-          // Immediately display responsive blurry overlay and spinner in webview
-          this._panel.webview.postMessage({
-              command: 'showDiscussionLoader',
-              title: this._currentDiscussion?.title ? `Loading "${this._currentDiscussion.title}"...` : 'Loading discussion...'
-          });
+          // Only flash the loader when we actually need to fetch a different discussion from
+          // disk. If this panel already holds the target discussion in memory (e.g. a tab
+          // switch or a re-selection of the currently-open discussion), skip the spinner so
+          // the rehydration feels instantaneous.
+          const isSameDiscussionInMemory = this._currentDiscussion && this._currentDiscussion.id === this.discussionId;
+          if (!isSameDiscussionInMemory) {
+              this._panel.webview.postMessage({
+                  command: 'showDiscussionLoader',
+                  title: this._currentDiscussion?.title ? `Loading "${this._currentDiscussion.title}"...` : 'Loading discussion...'
+              });
+          }
 
           // Guard against accessing properties of a webview panel that is already disposed
           try {
@@ -1987,7 +2004,17 @@ If you need to modify files, privilege using <unmute_files> to recover full cont
                   (discussion as any).includedFiles = JSON.parse(JSON.stringify(globalIncluded));
                   }
               } else {
-                  discussion = await this._discussionManager.getDiscussion(this.discussionId);
+                  try {
+                      discussion = await this._discussionManager.getDiscussion(this.discussionId);
+                  } catch (loadErr: any) {
+                      // A fetch failure must NOT strand the loader overlay on this panel.
+                      this.log(`[loadDiscussion] Failed to read discussion ${this.discussionId}: ${loadErr?.message || loadErr}`, 'ERROR');
+                      if (this._panel && this._panel.webview && !this._isDisposed) {
+                          this._panel.webview.postMessage({ command: 'hideDiscussionLoader' });
+                      }
+                      vscode.window.showErrorMessage(`Lollms: Could not load discussion ${this.discussionId} (${loadErr?.message || loadErr}).`);
+                      discussion = null as any;
+                  }
               }
 
               if (discussion) {
@@ -5261,6 +5288,10 @@ if (isNewUserPrompt && !(message as any).isMultiPartContinuation) {
         const completedDynamicActions: string[] = [];
 
         let lastExecutedFingerprint = "";
+        // Per-action fingerprint guard: blocks the model from re-issuing the SAME tool+params call
+        // repeatedly across rounds (batch-level dedupe above only catches identical consecutive batches).
+        // Cleared whenever a file write/mutation changes the workspace so legitimate re-scouting works.
+        const executedActionFingerprints = new Set<string>();
         const fileActivationCounts = new Map<string, number>();
         const cutByCompressionFiles = new Set<string>();
         let consecutiveCompressionLoopCount = 0;
@@ -5298,7 +5329,8 @@ if (isNewUserPrompt && !(message as any).isMultiPartContinuation) {
             (this._currentDiscussion?.capabilities as any)?.autoExecuteScouting === true ||
             (this._currentDiscussion?.capabilities as any)?.autoExecuteCode === true ||
             (this._discussionCapabilities as any).autoMode === true ||
-            this._discussionCapabilities.agentMode === true;
+            this._discussionCapabilities.agentMode === true ||
+            (this._discussionCapabilities as any).multiAgentMode === true;
 
         const countCodeBlocksInBuffer = (bufferText: string): { xmlCount: number; fencedCount: number } => {
             if (!bufferText) return { xmlCount: 0, fencedCount: 0 };
@@ -6076,7 +6108,13 @@ The user has CONFIRMED and VALIDATED your plan.
                 if (isSparseMode && sparseBlockedTags.has(p.tag)) return false;
                 if (p.tag !== 'execute_code') return true;
                 const allowCodeExec = this._discussionCapabilities.allowCodeExecution === true || (this._currentDiscussion?.capabilities as any)?.allowCodeExecution === true;
-                const autoExecCode = this._discussionCapabilities.autoExecuteCode === true || (this._currentDiscussion?.capabilities as any)?.autoExecuteCode === true;
+                // Auto-mode itself implies auto-execution of code whenever the user has permitted code execution.
+                // Previously this required the SEPARATE `autoExecuteCode` flag, so an `<execute_code>` emitted while
+                // autoMode/agentMode was active was silently dropped -> no discovered action -> the loop fell through
+                // to the clean-stop branch ("it runs a command and just stops"). Treat active auto-mode as sufficient.
+                const autoExecCode = isAutoModeActive ||
+                    this._discussionCapabilities.autoExecuteCode === true ||
+                    (this._currentDiscussion?.capabilities as any)?.autoExecuteCode === true;
                 return allowCodeExec && autoExecCode;
             });
 
@@ -6243,6 +6281,8 @@ The user has CONFIRMED and VALIDATED your plan.
                 const batchFingerprint = discoveredActions.map(a => `${a.tag}:${(a.attrStr || '').trim()}:${a.params}`).join('|');
                 const isDuplicateRepetition = !(turnHasFileUpdates && shouldAutoApplyTurn) && batchFingerprint === lastExecutedFingerprint;
                 lastExecutedFingerprint = (turnHasFileUpdates && shouldAutoApplyTurn) ? "" : batchFingerprint;
+                // A genuine file mutation means workspace state changed → allow re-scouting of the same targets.
+                if (turnHasFileUpdates && shouldAutoApplyTurn) executedActionFingerprints.clear();
 
                 await this.updateMessage(assistantMessageId, currentFullResponseBuffer);
 
@@ -6300,10 +6340,23 @@ The user has CONFIRMED and VALIDATED your plan.
                     let isSuccess = true;
                     let toolDisplayName = action.tag;
 
+                    // Per-action duplicate guard (catches identical repeated calls within a batch and across rounds).
+                    const actionFingerprint = `${action.tag}:${(action.attrStr || '').trim()}:${(action.params || '').trim()}`;
+                    const isDuplicateAction = executedActionFingerprints.has(actionFingerprint) && !isDuplicateRepetition;
+                    if (!isDuplicateAction) executedActionFingerprints.add(actionFingerprint);
+
+                    // Inject a live "executing" card with a spinner BEFORE running the tool, then swap it
+                    // for the completed (checkmark/cross) card once the tool returns.
+                    const pendingBlockId = `pending-${aIdx}-${Math.random().toString(36).substring(7)}`;
+                    const pendingLabel = String(action.tag || 'tool').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' } as any)[c]);
+                    const pendingHtml = `\n\n<details open class="processing-block is-running" data-pending-id="${pendingBlockId}"><summary style="color:var(--vscode-charts-blue);"><span class="spinner" style="width:11px;height:11px;border-width:2px;margin-right:6px;border-color:currentColor;border-bottom-color:transparent;"></span> ${pendingLabel} …</summary><div class="processing-body" style="opacity:.6;">Executing…</div></details>\n\n`;
+                    currentFullResponseBuffer += pendingHtml;
+                    try { this._panel?.webview?.postMessage({ command: 'updateMessage', messageId: assistantMessageId, newContent: currentFullResponseBuffer, isFinal: false }); } catch {}
+
                     try {
-                        if (isDuplicateRepetition) {
+                        if (isDuplicateRepetition || isDuplicateAction) {
                             isSuccess = false;
-                            toolResult = `Error: REPETITIVE CALL DETECTED. You already executed this exact set of actions with identical parameters. Change your approach.`;
+                            toolResult = `Error: REPETITIVE CALL DETECTED. You already executed this exact action (${action.tag}) with identical parameters. Do NOT repeat it — use a different tool, different arguments, or proceed to your final answer.`;
                             completedDynamicActions.push(`Attempted duplicate action ${action.tag} (BLOCKED).`);
                         } else if (action.tag === 'get_tree') {
                             const attrStr = action.attrStr || '';
@@ -7042,11 +7095,15 @@ The user has CONFIRMED and VALIDATED your plan.
                                             id: graphMsgId,
                                             role: 'system',
                                             skipInPrompt: true,
-                                            content: `<div class="waiting-animation" style="display:flex; align-items:center; gap:10px; padding:6px 0;"><div class="spinner"></div><span><strong>Building / Updating Architecture Graph</strong> (0 tokens consumed)...</span></div>`
+                                            content: this.buildGraphBuildAnimationHtml(
+                                                'Building / Updating Architecture Graph',
+                                                'Parsing AST · linking symbols &amp; imports · syncing ABox (0 tokens consumed)'
+                                            )
                                         });
                                         try {
-                                            await this._codeGraphManager.buildGraph((status: string) => {
-                                                this.processManager.updateDescription(processId, `Building Graph: ${status} (0 tokens)`);
+                                            await this._codeGraphManager.buildGraph(undefined, (p: any) => {
+                                                const label = p && typeof p === 'object' ? `${p.status || ''} (${p.percentage ?? 0}%)` : String(p || '');
+                                                this.processManager.updateDescription(processId, `Building Graph: ${label} (0 tokens)`);
                                                 this.updateGeneratingState();
                                             });
                                             await this.updateMessageContent(graphMsgId, `✅ **Architecture Graph Ready** (0 tokens consumed).`);
@@ -7267,10 +7324,20 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                                             }
 
                                             const { spawn } = require('child_process');
+                                            // Force UTF-8 in the child interpreter so emoji / non-ASCII never crashes on Windows cp1252.
+                                            const execEnv = {
+                                                ...process.env,
+                                                PYTHONIOENCODING: 'utf-8',
+                                                PYTHONUTF8: '1',
+                                                PYTHONLEGACYWINDOWSSTDIO: '0',
+                                                LANG: 'en_US.UTF-8',
+                                                LC_ALL: 'en_US.UTF-8'
+                                            };
                                             const execRes = await new Promise<{ stdout: string; stderr: string; code: number; pid?: number; stillRunning?: boolean }>((resolve) => {
                                                 if (isBackground) {
                                                     const child = spawn(cmd, cmdArgs, {
                                                         cwd: folders[0].uri.fsPath,
+                                                        env: execEnv,
                                                         detached: process.platform !== 'win32',
                                                         stdio: ['ignore', 'pipe', 'pipe']
                                                     });
@@ -7317,7 +7384,7 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                                                         }
                                                     }, { once: true });
                                                 } else {
-                                                    execFile(cmd, cmdArgs, { cwd: folders[0].uri.fsPath, encoding: 'utf8', timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (err: any, stdout: string, stderr: string) => {
+                                                    execFile(cmd, cmdArgs, { cwd: folders[0].uri.fsPath, env: execEnv, encoding: 'utf8', timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (err: any, stdout: string, stderr: string) => {
                                                         resolve({ stdout: stdout || '', stderr: stderr || '', code: err ? (typeof err.code === 'number' ? err.code : 1) : 0 });
                                                     });
                                                 }
@@ -7533,7 +7600,12 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                     } else if (action.tag === 'grep') {
                         blockWidgetHtml = `\n\n<details open class="processing-block"><summary style="${summaryColor}"><i class="codicon ${isSuccess ? 'codicon-search' : 'codicon-error'}"></i> Grep Code Search: ${action.params.substring(0, 50)}</summary><div class="processing-body">\n${safeToolResult}\n</div></details>\n\n`;
                     } else if (action.tag === 'query_architecture' || action.tag === 'sparql') {
-                        const sparql = action.params.trim();
+                        // Strip any leaked card/tag markup from the query text so an echoed UI card cannot
+                        // render as literal HTML inside the code fence, and keep it compact.
+                        const sparql = action.params
+                            .replace(/<details\b[\s\S]*?<\/details>/gi, '')
+                            .replace(/<\/?(?:details|summary|svg|circle|path|div)\b[^>]*>/gi, '')
+                            .trim();
                         blockWidgetHtml = `\n\n<details open class="processing-block"><summary style="${summaryColor}"><i class="codicon codicon-graph"></i> ${isSuccess ? 'Architecture Query (SPARQL)' : 'SPARQL Query Failed'}</summary><div class="processing-body">\`\`\`sparql\n${sparql}\n\`\`\`\n\n**Result:**\n${safeToolResult}\n</div></details>\n\n`;
                     } else if (action.tag === 'run_tests') {
                         blockWidgetHtml = `\n\n<details open class="processing-block"><summary style="${summaryColor}"><i class="codicon codicon-beaker"></i> ${isSuccess ? 'Tests Passed' : 'Tests Failed'}: ${toolDisplayName}</summary><div class="processing-body">\n${safeToolResult}\n</div></details>\n\n`;
@@ -7555,8 +7627,13 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                     }
 
                     blockWidgetHtml = this.decorateProcessingCard(blockWidgetHtml, isSuccess);
-                    currentFullResponseBuffer += blockWidgetHtml;
+                    if (pendingHtml && currentFullResponseBuffer.includes(pendingHtml)) {
+                        currentFullResponseBuffer = currentFullResponseBuffer.replace(pendingHtml, blockWidgetHtml);
+                    } else {
+                        currentFullResponseBuffer += blockWidgetHtml;
+                    }
                     fullResponse = currentFullResponseBuffer;
+                    try { this._panel?.webview?.postMessage({ command: 'updateMessage', messageId: assistantMessageId, newContent: currentFullResponseBuffer, isFinal: false }); } catch {}
 
                     const actionDetail = (() => {
                         const rawDetail = action.tag === 'lollms_tool'
@@ -7778,7 +7855,14 @@ Keep each phase focused on a small subset (1–3 files${requestedTargetsList.len
                     ]);
 
                 await runTurn(isInsideMultiPhaseExecution);
-            } else if (requiresEndTagCap && !turnEndTagged && !forceFinalAnswerNoTools) {
+            } else if (!forceFinalAnswerNoTools && (
+                (requiresEndTagCap && !turnEndTagged) ||
+                // Auto-mode safety net: never silently stop when the model returned an empty turn
+                // (no text, no tool calls, no file updates) without an explicit end tag. Nudge it to
+                // continue; the empty-response storm guard below halts after two consecutive empties.
+                (isAutoModeActive && stripThinkingTags(turnResponse).trim().length === 0 &&
+                    discoveredActions.length === 0 && !turnHasFileUpdates)
+            )) {
                 // Empty-response storm guard: if the model returns nothing (no end tag, no actions, no edits)
                 // we must NOT recurse forever re-sending the request. Stop after 2 consecutive empties.
                 const cleanEmptyCheck = stripThinkingTags(turnResponse).trim();
@@ -11451,12 +11535,28 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                             // Ensure Code Graph is built before generating the diagram
                             if (this._codeGraphManager) {
                                 if (this._codeGraphManager.getBuildState() !== 'ready' || this._codeGraphManager.getGraphData().nodes.length === 0) {
+                                    const diagGraphMsgId = 'graph_build_diagram_' + Date.now();
                                     this.processManager.updateDescription(processId, "Building Code Architecture Graph...");
                                     this.updateGeneratingState();
-                                    await this._codeGraphManager.buildGraph((status) => {
-                                        this.processManager.updateDescription(processId, status);
-                                        this.updateGeneratingState();
+                                    await this.addMessageToDiscussion({
+                                        id: diagGraphMsgId,
+                                        role: 'system',
+                                        skipInPrompt: true,
+                                        content: this.buildGraphBuildAnimationHtml(
+                                            'Building Code Architecture Graph',
+                                            `Indexing AST for diagram: ${diagType.id.replace('_', ' ')} (0 tokens consumed)`
+                                        )
                                     });
+                                    try {
+                                        await this._codeGraphManager.buildGraph(undefined, (p: any) => {
+                                            const label = p && typeof p === 'object' ? `${p.status || ''} (${p.percentage ?? 0}%)` : String(p || '');
+                                            this.processManager.updateDescription(processId, label);
+                                            this.updateGeneratingState();
+                                        });
+                                        await this.updateMessageContent(diagGraphMsgId, `✅ **Architecture Graph Ready** — compiling diagram (0 tokens consumed).`);
+                                    } catch (gErr: any) {
+                                        await this.updateMessageContent(diagGraphMsgId, `⚠️ **Architecture Graph Build Warning**: ${gErr?.message || gErr}`);
+                                    }
                                 }
                             }
 
@@ -12616,6 +12716,13 @@ Task:
             case 'inspectPatch':
                 await this.handleInspectPatch(message);
                 break;
+            case 'cancelGraphBuild': {
+                const cancelled = this._codeGraphManager?.cancel?.() === true;
+                if (cancelled) {
+                    vscode.window.showInformationMessage('Code graph build cancelled.');
+                }
+                break;
+            }
             case 'stopGeneration':
                 if (this._currentDiscussion) {
                     const isInterruption = message.isInterruption === true;
@@ -14364,7 +14471,23 @@ ${itemizedReports.join('\n\n---\n\n')}
   }
 
   private formatSafeToolResult(rawResult: string): string {
-      let escaped = String(rawResult || '').replace(
+      // Strip any leaked processing-block / card markup FIRST (echoed UI cards, pending or completed,
+      // that end up inside a tool result — e.g. the model echoing a rendered card back into its own
+      // tool tag body). Escaping alone would leave it as visible literal HTML; we want it gone.
+      let cleaned = String(rawResult || '')
+          // Raw card markup (model echoed a live card verbatim).
+          .replace(/<details\b[^>]*\bprocessing-block\b[\s\S]*?<\/details>/gi, '')
+          .replace(/<details\b[^>]*class=["'][^"']*\bprocessing-block\b[\s\S]*?<\/details>/gi, '')
+          .replace(/<\/?details\b[^>]*>/gi, '')
+          .replace(/<div\b[^>]*class=["'][^"']*\bprocessing-body\b[^"']*["'][^>]*>/gi, '')
+          .replace(/<\/?(?:summary|svg|circle|path)\b[^>]*>/gi, '')
+          // Already-escaped card markup (&lt;details ... processing-block ...&lt;/details&gt;) — the
+          // form that actually leaked into the SPARQL body. Strip it so it never renders as text.
+          .replace(/&lt;details\b[^&]*?\bprocessing-block\b[\s\S]*?&lt;\/details(?:&gt;|>)/gi, '')
+          .replace(/&lt;\/?details\b[^&]*?&gt;/gi, '')
+          .replace(/&lt;div\b[^&]*?processing-body[^&]*?&gt;/gi, '')
+          .replace(/&lt;\/?(?:summary|svg|circle|path|strong|span)\b[^&]*?&gt;/gi, '');
+      let escaped = cleaned.replace(
           /<\/?(?:details|div|summary|script|style|iframe|pre|textarea|xmp|file|delete_code|delete_file|delete_files|think|thinking|thought|analysis|reasoning|lollms_tool|lollms_form|form|execute_code|get_tree|show_file|add_files_to_context|remove_files_from_context|mute_files|unmute_files|load_structure|read_definitions|show_symbol|get_symbol_code|read_symbol|manage_symbols|unpack_directory|peek_files|read_full_file|read_file|read_external_file|grep|grep_search|search_files|sparql|query_architecture|run_tests|load_knowledge|update_knowledge|record_insight|add_insight|mission_briefing|user_instruction|plan|findings|phase|instruction|files_list|agent_round|milestone|project_memory)\b[^>]*>?/gi,
           (m) => m.replace(/</g, '&lt;').replace(/>/g, '&gt;')
       );
@@ -14400,6 +14523,42 @@ ${itemizedReports.join('\n\n---\n\n')}
    *   (self-drawing ring + check/cross) colored via currentColor.
    * DRY: one transform covers every card branch, so future branches inherit it.
    */
+  /**
+   * Returns the shared, richly-animated "building architecture graph" card HTML.
+   * Centralized so every chat-visible graph-build site renders the exact same detailed
+   * SVG (pulsing ring, self-drawing edges, animated colored nodes, sweeping scan line).
+   */
+  private buildGraphBuildAnimationHtml(title: string, subtitle: string): string {
+      return `<style>
+@keyframes gb-edge{0%{stroke-dashoffset:60;opacity:.15}45%{opacity:.9}100%{stroke-dashoffset:0;opacity:.9}}
+@keyframes gb-node{0%,100%{transform:scale(.7);opacity:.35}50%{transform:scale(1.15);opacity:1}}
+@keyframes gb-scan{0%{transform:translateX(-42px)}100%{transform:translateX(84px)}}
+@keyframes gb-pulse{0%,100%{opacity:.25}50%{opacity:.7}}
+.gb-graph .gb-edge{stroke:var(--vscode-charts-blue,#4aa3ff);stroke-width:1.6;fill:none;stroke-dasharray:60;animation:gb-edge 1.8s ease-in-out infinite}
+.gb-graph .gb-e2{animation-delay:.3s}.gb-graph .gb-e3{animation-delay:.55s}.gb-graph .gb-e4{animation-delay:.85s}
+.gb-graph .gb-node{fill:var(--vscode-charts-blue,#4aa3ff);transform-box:fill-box;transform-origin:center;animation:gb-node 1.8s ease-in-out infinite}
+.gb-graph .gb-n2{animation-delay:.2s;fill:var(--vscode-charts-green,#49c05a)}.gb-graph .gb-n3{animation-delay:.45s;fill:var(--vscode-charts-orange,#e08a2e)}.gb-graph .gb-n4{animation-delay:.7s;fill:var(--vscode-charts-purple,#b57bff)}.gb-graph .gb-n5{animation-delay:.95s;fill:var(--vscode-charts-red,#e05252)}
+.gb-graph .gb-scan{fill:var(--vscode-charts-blue,#4aa3ff);opacity:.18;animation:gb-scan 2.2s linear infinite}
+.gb-graph .gb-ring{fill:none;stroke:var(--vscode-charts-blue,#4aa3ff);stroke-width:1;opacity:.3;animation:gb-pulse 1.6s ease-in-out infinite}
+</style><div class="waiting-animation" style="display:flex;align-items:center;gap:12px;padding:8px 0;">
+<svg class="gb-graph" width="120" height="42" viewBox="0 0 120 42" aria-hidden="true" style="overflow:visible;flex:0 0 auto;">
+<circle class="gb-ring" cx="60" cy="21" r="18"/>
+<line class="gb-edge" x1="30" y1="21" x2="60" y2="21"/>
+<line class="gb-edge gb-e2" x1="60" y1="21" x2="90" y2="12"/>
+<line class="gb-edge gb-e3" x1="60" y1="21" x2="90" y2="30"/>
+<line class="gb-edge gb-e4" x1="60" y1="12" x2="60" y2="21"/>
+<rect class="gb-scan" x="20" y="4" width="8" height="34" rx="3"/>
+<circle class="gb-node" cx="30" cy="21" r="5"/>
+<circle class="gb-node gb-n2" cx="60" cy="12" r="4"/>
+<circle class="gb-node gb-n3" cx="60" cy="21" r="2.6"/>
+<circle class="gb-node gb-n4" cx="90" cy="12" r="4.5"/>
+<circle class="gb-node gb-n5" cx="90" cy="30" r="4.5"/>
+</svg>
+<span style="display:flex;flex-direction:column;gap:3px;"><strong style="font-size:12px;">${title}</strong><span style="font-size:10px;opacity:.65;">${subtitle}</span></span>
+<button type="button" class="gb-cancel-btn" data-cmd="cancelGraphBuild" title="Cancel graph build" style="margin-left:auto;align-self:center;background:var(--vscode-button-secondaryBackground,#3a3d41);color:var(--vscode-button-secondaryForeground,#ccc);border:1px solid var(--vscode-button-border,transparent);border-radius:3px;padding:3px 10px;font-size:10px;cursor:pointer;">Cancel</button>
+</div>`;
+  }
+
   private decorateProcessingCard(html: string, isSuccess: boolean): string {
       if (!html || html.indexOf('processing-block') === -1) return html;
       const stateClass = isSuccess ? 'is-success' : 'is-failed';
@@ -15197,23 +15356,32 @@ ${itemizedReports.join('\n\n---\n\n')}
 
       const directivePattern = /\b(objective|goal|mission|task|requirement|please|implement|build|fix|refactor|add|create|must|do not|important)\b/i;
 
-      // 1. Originating objective: first user turn + later directive-laden user turns.
+      // 1. Hierarchical objective capture: the FIRST task (originating mission) and the
+      //    MOST RECENT task stay in rich detail, while older completed tasks are condensed
+      //    to short summaries so the live objective survives compression intact.
       const userTurns = messages.filter(m => m.role === 'user');
       const objectiveParts: string[] = [];
       const seen = new Set<string>();
-      const pushObjective = (raw: string) => {
+      const pushObjective = (raw: string, maxLen: number, label: string) => {
           const clean = raw.replace(/\s+/g, ' ').trim();
           if (!clean) return;
           const key = clean.slice(0, 80);
           if (seen.has(key)) return;
           seen.add(key);
-          objectiveParts.push(clean.slice(0, 500));
+          objectiveParts.push(`${label}${clean.slice(0, maxLen)}`);
       };
-      if (userTurns[0]) pushObjective(extractText(userTurns[0]));
-      for (const ut of userTurns.slice(1)) {
-          if (objectiveParts.join(' ').length > 1600) break;
+      // Originating mission (task 1) — always kept, medium detail.
+      if (userTurns[0]) pushObjective(extractText(userTurns[0]), 500, '');
+      // Older intermediate tasks (task 2, task 3, ...) — heavily condensed.
+      for (const ut of userTurns.slice(1, -1)) {
+          if (objectiveParts.join(' ').length > 1400) break;
           const txt = extractText(ut);
-          if (directivePattern.test(txt)) pushObjective(txt);
+          if (directivePattern.test(txt)) pushObjective(txt, 220, '');
+      }
+      // Most recent task before the cutoff — kept detailed (it is still live work).
+      if (userTurns.length > 1) {
+          const recent = extractText(userTurns[userTurns.length - 1]);
+          if (recent.trim()) pushObjective(recent, 1000, '[MOST RECENT TASK - keep detailed] ');
       }
 
       // 2. Enduring structured blocks: mission briefing, project memory, recent notes.
@@ -15342,6 +15510,7 @@ Rules:
 KEEP <start>-<end> <short reason>
 COMPRESS <start>-<end> <short reason>
 - Prefer COMPRESS for old bulk; prefer KEEP for the current objective and any still-needed specifics.
+- HIERARCHICAL DETAIL: if the transcript spans multiple sequential tasks, COMPRESS the older completed tasks into brief recaps but KEEP (or compress least) the MOST RECENT task's actionable state (files touched, decisions, remaining steps).
 
 MESSAGES:
 ${listing}`;
@@ -16222,7 +16391,39 @@ ${listing}`;
               this._discussionManager.saveDiscussion(this._currentDiscussion).catch(() => {});
           }
 
+          // EMERGENCY PRE-SEND GUARD: after every pruning tier, if the outbound payload STILL
+          // meets/exceeds 99% of the model's hard capacity, the provider will overflow and
+          // return an empty response. Force a final hard truncation of the oldest history so
+          // the send always fits under the model context window.
+          let emergencyTrimmedCount = 0;
+          const emergencyCapTokens = Math.floor(maxTokens * 0.99);
+          if (totalEstimated >= emergencyCapTokens && activeHistory.length > 2) {
+              const historyBudgetChars = Math.max(2000, Math.round(maxTokens * 0.5 * 3.5));
+              const keptTail: ChatMessage[] = [];
+              let accChars = 0;
+              for (let i = activeHistory.length - 1; i >= 0; i--) {
+                  const len = getMsgTextLength([activeHistory[i]]);
+                  if (accChars + len > historyBudgetChars && keptTail.length >= 2) break;
+                  keptTail.unshift(activeHistory[i]);
+                  accChars += len;
+              }
+              emergencyTrimmedCount = activeHistory.length - keptTail.length;
+              if (emergencyTrimmedCount > 0) {
+                  const guardNote: ChatMessage = {
+                      role: 'user',
+                      content: `[EMERGENCY CONTEXT GUARD] Outbound context exceeded 99% of the model capacity (${totalEstimated.toLocaleString()} / ${maxTokens.toLocaleString()} tokens). ${emergencyTrimmedCount} oldest message(s) were hard-trimmed to guarantee the send fits. Rely on the preserved objective & recent task above and continue.`
+                  };
+                  activeHistory = [guardNote, ...keptTail];
+                  historyTokens = Math.ceil(getMsgTextLength(activeHistory) / 3.5);
+                  totalEstimated = recalculateTotal();
+                  this.log(`[Context Compression] EMERGENCY GUARD: hard-trimmed ${emergencyTrimmedCount} message(s); now ~${totalEstimated.toLocaleString()} tok / ${maxTokens.toLocaleString()} limit`, 'WARN');
+              }
+          }
+
           const compressionSummaryLines: string[] = [];
+          if (emergencyTrimmedCount > 0) {
+              compressionSummaryLines.push(`- **Emergency Context Guard**: Outbound load hit 99%+ of the model capacity; hard-trimmed ${emergencyTrimmedCount} oldest message(s) to guarantee the send fits under ${maxTokens.toLocaleString()} tokens.`);
+          }
           if (compactedCodeBlocksCount > 0) {
               compressionSummaryLines.push(`- **Older Code Blocks Compacted**: Replaced ${compactedCodeBlocksCount} duplicate code block(s) in earlier assistant turns with references to active loaded files.`);
           }
@@ -16274,7 +16475,7 @@ ${listing}`;
                   ? `\n\n### Actual Replacement History Sent to the Model\n\n${replacementHistory.content}`
                   : '';
               const compressionBody = `🗜️ **Context Compression Applied — Chose: ${strategyLabel}** (~${initialTotalTokens.toLocaleString()} → ~${totalEstimated.toLocaleString()} tokens / ${maxTokens.toLocaleString()} limit)\n${compressionSummaryLines.join('\n')}${replacementHistoryText}`;
-              compressionCollapsible = `\n\n<details class="processing-block"><summary style="color:var(--vscode-charts-orange);"><i class="codicon codicon-warning"></i> Context Compression Applied — Chose: ${strategyLabel} (~${initialTotalTokens.toLocaleString()} → ~${totalEstimated.toLocaleString()} tokens)</summary><div class="processing-body">\n\n${compressionBody}\n\n</div></details>
+              compressionCollapsible = `\n\n<details class="processing-block"><summary style="color:var(--vscode-charts-orange);"><i class="codicon codicon-warning"></i> Context Compression Applied — Chose: ${strategyLabel} (~${initialTotalTokens.toLocaleString()} → ~${totalEstimated.toLocaleString()} tokens / ${maxTokens.toLocaleString()} limit)</summary><div class="processing-body">\n\n${compressionBody}\n\n</div></details>
 
 \n\n`;
               if (!currentAssistantMessageId) {
@@ -16308,6 +16509,7 @@ ${listing}`;
               .filter(c => !c.muted)
               .map(c => c.block.fullMatch)
               .join('\n\n');
+
 
           const prunedContext: ContextResult = {
               ...currentContext,

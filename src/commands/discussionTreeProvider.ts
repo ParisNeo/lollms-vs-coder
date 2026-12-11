@@ -54,7 +54,10 @@ export class DiscussionTreeProvider implements vscode.TreeDataProvider<vscode.Tr
     async getChildren(element?: vscode.TreeItem): Promise<vscode.TreeItem[]> {
         let allDiscussions: Discussion[] = [];
         try {
-            allDiscussions = await this.discussionManager.getAllDiscussions();
+            // Full-text search needs the message bodies; normal rendering only needs metadata.
+            allDiscussions = this.filterQuery
+                ? await this.discussionManager.getAllDiscussions()
+                : await this.discussionManager.getAllDiscussionSummaries();
         } catch (e) {
             return [new vscode.TreeItem("Error loading discussions.", vscode.TreeItemCollapsibleState.None)];
         }

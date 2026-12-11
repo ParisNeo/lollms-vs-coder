@@ -449,6 +449,58 @@ export class DiscussionManager {
     }
 
     /**
+     * Lightweight listing used by tree views/dashboards. Reads discussions sequentially
+     * and immediately drops the heavy `messages`/`llmHistory` arrays after parse so the
+     * retained heap stays small. Full history is only loaded on demand or during search.
+     */
+    async getAllDiscussionSummaries(): Promise<Discussion[]> {
+        const { getLollmsStorageUri } = require('./utils');
+        const dir = vscode.Uri.joinPath(getLollmsStorageUri(this.context), 'discussions');
+        const results: Discussion[] = [];
+
+        try {
+            const entries = await vscode.workspace.fs.readDirectory(dir);
+            const jsonFiles = entries.filter(([name, type]) =>
+                type !== vscode.FileType.Directory && name.endsWith('.json')
+            );
+
+            // Sequential (not Promise.all) to avoid a huge simultaneous parse peak.
+            for (const [name] of jsonFiles) {
+                const id = path.parse(name).name;
+                const summary = await this.getDiscussionSummary(id);
+                if (summary) results.push(summary);
+            }
+        } catch (error) {
+            // Directory doesn't exist yet
+        }
+
+        return results.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+    }
+
+    /**
+     * Parses a single discussion file but returns it without the message bodies.
+     */
+    async getDiscussionSummary(id: string): Promise<Discussion | null> {
+        const { getLollmsStorageUri } = require('./utils');
+        const filePath = vscode.Uri.joinPath(getLollmsStorageUri(this.context), 'discussions', `${id}.json`);
+        try {
+            const content = await vscode.workspace.fs.readFile(filePath);
+            const jsonString = Buffer.from(content).toString('utf8').trim();
+            if (!jsonString) throw new Error("File is empty");
+
+            const data = JSON.parse(jsonString);
+            // Drop the heavy arrays; keep only metadata the tree needs.
+            return {
+                ...data,
+                messages: [],
+                llmHistory: undefined,
+            } as Discussion;
+        } catch {
+            return this.createRecoverySkeleton(id);
+        }
+    }
+
+    /**
      * Advanced search across all discussions with wildcard support and snippets.
      */
     async searchDiscussionsAdvanced(query: string): Promise<{id: string, title: string, snippet: string}[]> {

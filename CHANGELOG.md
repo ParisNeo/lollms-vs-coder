@@ -4,6 +4,10 @@ Of course! Here is the updated changelog for version **0.3.7**, incorporating th
 
 All notable changes to the "Lollms VS Coder" extension will be documented in this file.
 
+## [2026-12-11 03:54]
+
+- feat(chpt-panel): style & event refinements for interactive workflows
+
 ## [2026-12-09 02:16]
 
 - Fixes minor dependencies and updates chat UI/rendering plugin infrastructure.

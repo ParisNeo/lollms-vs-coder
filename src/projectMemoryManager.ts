@@ -413,8 +413,14 @@ export class ProjectMemoryManager {
 
         if (action !== 'delete') {
             const { MissionBriefingManager } = require('./missionBriefingManager');
-            const isEpisodic = MissionBriefingManager.isEpisodicEventReport(content || '', title || id) ||
-                /^(?:session|turn|step|attempt|task|lesson|fixed_bug)_/i.test(id);
+            // 'findings' are durable, detailed task summaries explicitly meant to be reused
+            // across future tasks (see record_findings), so they are exempt from the
+            // episodic-rejection filter even if their prose contains narrative phrasing.
+            const isFindingsCategory = category === 'findings' || /^finding_/i.test(id);
+            const isEpisodic = !isFindingsCategory && (
+                MissionBriefingManager.isEpisodicEventReport(content || '', title || id) ||
+                /^(?:session|turn|step|attempt|task|lesson|fixed_bug)_/i.test(id)
+            );
             if (isEpisodic) {
                 Logger.info(`[ProjectMemoryManager] Rejected episodic event report '${id}' from long-term memory.`);
                 return;
@@ -925,8 +931,10 @@ export class ProjectMemoryManager {
                 return { engram: e, score: 0 };
             }
 
-            // Isolate session-specific engrams to their own discussion
-            if (e.discussionId && currentDiscussionId && e.discussionId !== currentDiscussionId && e.category !== 'standards' && e.category !== 'rules') {
+            // Isolate session-specific engrams to their own discussion.
+            // 'findings' are intentionally cross-session: they are reusable task summaries
+            // meant to be recalled in FUTURE discussions (see recall_findings).
+            if (e.discussionId && currentDiscussionId && e.discussionId !== currentDiscussionId && e.category !== 'standards' && e.category !== 'rules' && e.category !== 'findings') {
                 return { engram: e, score: 0 };
             }
 
@@ -984,7 +992,21 @@ export class ProjectMemoryManager {
         let memoryLines = "";
         matched.forEach(e => {
             const stamp = e.timestamp ? new Date(e.timestamp).toISOString().slice(0, 10) : 'unknown';
-            memoryLines += `- **[${e.category.toUpperCase()}] ${e.title}** _(recorded ${stamp})_: ${e.content}\n`;
+            // Surface the stable handle + tags so a future task can call recall_findings(handle)
+            let handleHint = '';
+            if (e.category === 'findings') {
+                const tags: string[] = [];
+                if (Array.isArray(e.predicates)) {
+                    for (const p of e.predicates) {
+                        if (p.verb === 'has_tag' && typeof p.targetId === 'string' && p.targetId.startsWith('tag_')) {
+                            tags.push(`#${p.targetId.substring(4)}`);
+                        }
+                    }
+                }
+                const tagPart = tags.length > 0 ? ` ${tags.join(' ')}` : '';
+                handleHint = ` _(handle: \`${e.id}\`${tagPart} — recall_findings for full detail)_`;
+            }
+            memoryLines += `- **[${e.category.toUpperCase()}] ${e.title}** _(recorded ${stamp})${handleHint}: ${e.content}\n`;
         });
 
         // Present cleanly inside a standard collapsible markdown block (collapsed by default)

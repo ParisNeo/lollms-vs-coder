@@ -738,24 +738,27 @@ ${transcript}`;
         // simply reveal it and exit immediately to prevent redundant loading cycles.
         const existingPanel = ChatPanel.panels.get(cleanId);
         if (existingPanel) {
+            // Panel already open for this discussion: reveal it as-is. The webview context is
+            // retained, so its DOM and discussion state are intact — a reload would only cause
+            // a spinner flicker and a redundant disk read for content we already have on screen.
             existingPanel._panel.reveal();
+            // Clear any stale loader left behind by an interrupted/aborted earlier load so a
+            // reveal never shows a frozen spinner.
+            existingPanel._panel.webview.postMessage({ command: 'hideDiscussionLoader' });
             ChatPanel.currentPanel = existingPanel;
-            existingPanel._panel.webview.postMessage({ command: 'showDiscussionLoader', title: 'Switching discussion...' });
-            existingPanel.loadDiscussion();
             return;
         }
 
         if (ChatPanel.currentPanel && ChatPanel.currentPanel.getCurrentDiscussion()?.id === cleanId) {
             ChatPanel.currentPanel._panel.reveal();
-            ChatPanel.currentPanel._panel.webview.postMessage({ command: 'showDiscussionLoader', title: 'Switching discussion...' });
-            ChatPanel.currentPanel.loadDiscussion();
+            ChatPanel.currentPanel._panel.webview.postMessage({ command: 'hideDiscussionLoader' });
             return;
         }
 
-        // If a panel is currently active, show loader immediately on it before transition
-        if (ChatPanel.currentPanel && !ChatPanel.currentPanel.isDisposed) {
-            ChatPanel.currentPanel._panel.webview.postMessage({ command: 'showDiscussionLoader', title: 'Loading discussion...' });
-        }
+        // NEVER flash a loader on the OUTGOING panel: we are switching away from it, and nothing
+        // will ever hide that overlay once the target panel takes focus. It would stay frozen on
+        // "Loading discussion..." until the tab is reloaded (reproduced when opening a second
+        // discussion then switching back). The incoming panel shows its own loader via loadDiscussion.
 
         // 1. Create or show panel (sets internal discussionId)
         const panel = ChatPanel.createOrShow(services, cleanId);

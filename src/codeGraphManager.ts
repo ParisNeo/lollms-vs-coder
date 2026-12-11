@@ -418,6 +418,13 @@ export class CodeGraphManager {
                         if (cleanName) imports.push(cleanName.replace(/\./g, '/'));
                     });
                 }
+            } else if (['c', 'cc', 'cpp', 'cxx', 'h', 'hpp', 'hxx', 'hh'].includes(ext)) {
+                // C / C++ preprocessor includes (both <system> and "local" forms)
+                const includeRegex = /^\s*#\s*include\s*[<"]([^>"]+)[>"]/gm;
+                let m;
+                while ((m = includeRegex.exec(normalizedText)) !== null) {
+                    imports.push(m[1].replace(/\\/g, '/'));
+                }
             }
 
             // 2. EXTRACT CALLS (Functions, Methods, and Member Invocations)
@@ -594,9 +601,11 @@ export class CodeGraphManager {
                 }
 
                 // Class & Interface matching
+                const isCFamily = ['c', 'cc', 'cpp', 'cxx', 'h', 'hpp', 'hxx', 'hh'].includes(ext);
                 const classMatch = line.match(/(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([a-zA-Z0-9_]+)(?:\s+extends\s+([a-zA-Z0-9_]+))?/) ||
                                    line.match(/(?:export\s+)?interface\s+([a-zA-Z0-9_]+)/) ||
-                                   line.match(/^\s*class\s+([a-zA-Z0-9_]+)(?:\s*\(\s*([a-zA-Z0-9_.]+)\s*\))?/);
+                                   line.match(/^\s*class\s+([a-zA-Z0-9_]+)(?:\s*\(\s*([a-zA-Z0-9_.]+)\s*\))?/) ||
+                                   (isCFamily ? line.match(/^\s*(?:template\s*<[^>]*>\s*)?(?:typedef\s+)?(?:struct|union|enum(?:\s+class)?)\s+([a-zA-Z0-9_]+)/) : null);
 
                 if (classMatch) {
                     const className = classMatch[1];
@@ -606,7 +615,9 @@ export class CodeGraphManager {
                     currentClass = {
                         id: classNodeId,
                         label: className,
-                        type: classMatch[0].includes('interface') ? 'interface' : 'class',
+                        type: /\binterface\b/.test(classMatch[0]) ? 'interface'
+                             : /\b(?:struct|union|enum)\b/.test(classMatch[0]) ? 'class'
+                             : 'class',
                         filePath: normalizedPath,
                         startLine: index
                     };
@@ -650,6 +661,23 @@ export class CodeGraphManager {
                         localEdges.push({ source: currentClass.id, target: methodNodeId, label: 'contains' });
                         lastDecorator = '';
                         return;
+                    }
+                }
+
+                // C / C++ standalone function definitions (return type + name + params, optional trailing brace)
+                if (isCFamily && !currentClass) {
+                    // Inline `{ ... }` bodies allowed; a bare `;` (prototype/declaration) is NOT a definition and is skipped.
+                    const cBody = String.raw`(?:const\s*)?(?:\{[^\n]*\}|\{|\s*)$`;
+                    const cFnMatch = line.match(new RegExp(String.raw`^\s*(?:(?:static|inline|extern|virtual|constexpr|unsigned|signed|const|long)\s+)*(?:[A-Za-z_][\w:<>,\s\*&]*?)\s+([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)\s*\([^;]*\)\s*` + cBody));
+                    const cCtorMatch = line.match(new RegExp(String.raw`^\s*([A-Za-z_]\w*)::(~?[A-Za-z_]\w*)\s*\([^;]*\)\s*` + cBody));
+                    if (cCtorMatch && !reservedKeywords.has(cCtorMatch[2])) {
+                        const fnName = `${cCtorMatch[1]}::${cCtorMatch[2]}`;
+                        const fnNodeId = `fn_${nextNodeIdNum++}`;
+                        localNodes.push({ id: fnNodeId, label: fnName, type: 'method', filePath: normalizedPath, startLine: index });
+                    } else if (cFnMatch && !reservedKeywords.has(cFnMatch[1]) && cFnMatch[1] !== 'if' && cFnMatch[1] !== 'while') {
+                        const fnName = cFnMatch[1];
+                        const fnNodeId = `fn_${nextNodeIdNum++}`;
+                        localNodes.push({ id: fnNodeId, label: fnName, type: 'function', filePath: normalizedPath, startLine: index });
                     }
                 }
 
@@ -722,14 +750,23 @@ export class CodeGraphManager {
         return this.lastError;
     }
 
-    public cancel() {
+    /**
+     * Cancels an in-flight build. Idempotent. Resets the active-promise so a new
+     * buildGraph() can be started immediately after cancellation.
+     */
+    public cancel(): boolean {
+        const wasBuilding = this.buildState === 'building' || !!this.activeBuildPromise;
         if (this.abortController) {
             this.abortController.abort();
+            this.abortController = undefined;
         }
+        this.activeBuildPromise = null;
         this.buildState = 'idle';
+        this.lastError = undefined;
         if (this.contextSetter) {
             this.contextSetter('buildState', 'idle');
         }
+        return wasBuilding;
     }
 
     public reset() {
@@ -841,6 +878,7 @@ export class CodeGraphManager {
     /**
      * Rebuilds the graph, using thread pools for parallel file reads and parsing.
      */
+
     public buildGraph(focusPath?: string, progress?: (progress: { percentage: number; status: string }) => void): Promise<void> {
         if (this.activeBuildPromise) {
             return this.activeBuildPromise;
@@ -866,45 +904,28 @@ export class CodeGraphManager {
             const signal = this.abortController.signal;
 
             try {
-                if (progress) progress({ percentage: 10, status: "Scouting codebase structure..." });
+                if (progress) progress({ percentage: 5, status: "Discovering source files..." });
 
-                const patterns = [
-                    '**/*.py',
-                    '**/*.vue',
-                    '**/*.ts',
-                    '**/*.js',
-                    '**/*.tsx',
-                    '**/*.jsx',
-                    '**/*.sh',
-                    '**/*.bash',
-                    '**/*.bat',
-                    '**/*.cmd',
-                    '**/*.ps1',
-                    '**/*.cs',
-                    '**/*.cpp',
-                    '**/*.rs',
-                    '**/*.go',
-                    '**/*.java'
-                ];
-
+                // Single brace-glob scan is dramatically faster than one findFiles per extension
+                // (each findFiles call walks the whole tree; 16 of them was the main build bottleneck).
                 const excludePattern = '**/{.git,node_modules,venv,.venv,env,.env,out,dist,bin,build,.lollms,.lollms_code,lollms_code,.claude,claude,__pycache__,.vscode,.idea,.next,.nuxt,.output,coverage}/**';
+                const extBrace = '{py,vue,ts,js,tsx,jsx,sh,bash,bat,cmd,ps1,cs,cpp,cc,cxx,c,h,hpp,hxx,hh,rs,go,java}';
 
                 let rawFiles: vscode.Uri[] = [];
-                for (const pattern of patterns) {
-                    if (signal.aborted) return;
-                    try {
-                        const matches = await vscode.workspace.findFiles(
-                            new vscode.RelativePattern(this.workspaceRoot, pattern),
-                            excludePattern,
-                            2000
-                        );
-                        rawFiles.push(...matches);
-                    } catch {}
-                }
+                try {
+                    rawFiles = await vscode.workspace.findFiles(
+                        new vscode.RelativePattern(this.workspaceRoot, `**/*.${extBrace}`),
+                        excludePattern,
+                        5000
+                    );
+                } catch {}
+                if (signal.aborted) return;
+
+                if (progress) progress({ percentage: 15, status: `Found ${rawFiles.length} source files` });
 
                 // Robust Direct Filesystem Fallback: If findFiles returned 0 files, crawl directory directly
                 if (rawFiles.length === 0 && !signal.aborted) {
-                    const targetExts = new Set(['.py', '.vue', '.ts', '.js', '.tsx', '.jsx', '.sh', '.bash', '.bat', '.cmd', '.ps1', '.cs', '.cpp', '.rs', '.go', '.java']);
+                    const targetExts = new Set(['.py', '.vue', '.ts', '.js', '.tsx', '.jsx', '.sh', '.bash', '.bat', '.cmd', '.ps1', '.cs', '.cpp', '.cc', '.cxx', '.c', '.h', '.hpp', '.hxx', '.hh', '.rs', '.go', '.java']);
                     const walkDir = (dirFsPath: string): void => {
                         if (signal.aborted) return;
                         try {
@@ -948,6 +969,8 @@ export class CodeGraphManager {
 
                 const total = files.length;
                 let processed = 0;
+                let lastReport = 0;
+                const CHUNK = 50;
 
                 for (let i = 0; i < files.length; i++) {
                     if (signal.aborted) return;
@@ -964,14 +987,19 @@ export class CodeGraphManager {
                     }
 
                     processed++;
-                    if (progress && processed % 15 === 0) {
+
+                    // Throttled progress: at most one message per ~120ms, plus first/last file.
+                    const now = Date.now();
+                    if (progress && (processed === 1 || processed === total || now - lastReport > 120)) {
+                        lastReport = now;
                         const pct = 20 + Math.round((processed / total) * 70);
                         progress({ percentage: pct, status: `Parsing ${path.basename(relPath)} [${processed}/${total}]` });
                     }
 
-                    // Cooperative yield to keep UI responsive
-                    if (i % 30 === 0) {
+                    // Yield to the event loop every CHUNK files so cancel clicks / UI stay responsive.
+                    if (i > 0 && i % CHUNK === 0) {
                         await new Promise(r => setTimeout(r, 0));
+                        if (signal.aborted) return;
                     }
                 }
 
@@ -980,6 +1008,9 @@ export class CodeGraphManager {
                 if (progress) progress({ percentage: 92, status: "Establishing graph links & docstrings..." });
 
                 this.linkGraphStructure();
+
+                // Cancellation may have been requested while linkGraphStructure ran (it is synchronous).
+                if (signal.aborted) return;
 
                 this.buildState = 'ready';
                 if (this.contextSetter) {
@@ -991,16 +1022,23 @@ export class CodeGraphManager {
                     const { KnowledgeManager } = require('./knowledgeManager');
                     const activeFolder = vscode.workspace.workspaceFolders?.[0];
                     const km = new KnowledgeManager({} as any);
-                    await km.syncCodeGraph(this.graph.nodes, this.graph.edges, activeFolder);
+                    // The ABox sync can stall on large repos; never let it block graph readiness.
+                    await Promise.race([
+                        km.syncCodeGraph(this.graph.nodes, this.graph.edges, activeFolder),
+                        new Promise<void>((_, reject) => setTimeout(() => reject(new Error('syncCodeGraph timeout (15s)')), 15000))
+                    ]);
                 } catch (syncErr) {
                     console.warn('[CodeGraphManager] Failed to sync to unified TTL graph ABox:', syncErr);
                 }
+
+                if (signal.aborted) return;
 
                 if (progress) progress({ percentage: 100, status: "Architecture map synchronized." });
 
                 await this.saveToDiskCache();
 
             } catch (err: any) {
+                if (signal.aborted) return;
                 this.buildState = 'error';
                 this.lastError = err?.message || String(err);
                 if (this.contextSetter) {
@@ -1013,6 +1051,7 @@ export class CodeGraphManager {
 
         return this.activeBuildPromise;
     }
+
 
     /**
      * Fast incremental file update. Offloads ONLY the changed file to a worker,
@@ -1430,7 +1469,7 @@ export class CodeGraphManager {
             const isWin = process.platform === 'win32';
             const lowerMap = isWin ? new Map(Array.from(fileNodeIds.keys()).map(k => [k.toLowerCase(), k])) : null;
 
-            const extensions = ['', '.ts', '.js', '.tsx', '.jsx', '.py', '.vue', '.cs', '.cpp', '.h', '/index.ts', '/index.js', '/__init__.py'];
+            const extensions = ['', '.ts', '.js', '.tsx', '.jsx', '.py', '.vue', '.cs', '.c', '.cc', '.cpp', '.cxx', '.h', '.hpp', '.hxx', '.hh', '/index.ts', '/index.js', '/__init__.py'];
 
             const tryCandidate = (candidate: string): string | undefined => {
                 for (const ext of extensions) {
@@ -1442,6 +1481,15 @@ export class CodeGraphManager {
                 }
                 return undefined;
             };
+
+            // 0. C/C++ include with an explicit source extension (e.g. #include "util.h").
+            // Must be tried verbatim BEFORE dot→slash normalization, which would corrupt "util.h" → "util/h".
+            if (/\.(?:c|cc|cpp|cxx|h|hpp|hxx|hh)$/i.test(cleanImport)) {
+                const direct = tryCandidate(path.posix.join(currentDir, cleanImport));
+                if (direct) return direct;
+                const fromRoot = tryCandidate(cleanImport);
+                if (fromRoot) return fromRoot;
+            }
 
             // 1. Python leading dots handling (e.g. .utils, ..services)
             if (cleanImport.startsWith('.')) {
@@ -1888,6 +1936,11 @@ export class CodeGraphManager {
 
         let solutions: SparqlBinding[] = [{}];
 
+        // Hard cap on intermediate result rows. Without it a multi-triple join over a large
+        // graph explodes combinatorially (and `push(...arr)` later blows the call stack with
+        // "Maximum call stack size exceeded"). Truncating keeps the engine responsive and honest.
+        const MAX_SOLUTIONS = 5000;
+
         for (const pattern of triplePatterns) {
             const nextSolutions: SparqlBinding[] = [];
 
@@ -1928,11 +1981,14 @@ export class CodeGraphManager {
                         if (pattern.o.startsWith('?') && !binding[pattern.o]) newBinding[pattern.o] = fact.s;
                         nextSolutions.push(newBinding);
                     }
+                    if (nextSolutions.length >= MAX_SOLUTIONS) break;
                 }
+                if (nextSolutions.length >= MAX_SOLUTIONS) break;
             }
 
             solutions = nextSolutions;
             if (solutions.length === 0) break;
+            if (solutions.length >= MAX_SOLUTIONS) break;
         }
 
         if (filters.length > 0) {
@@ -1941,7 +1997,12 @@ export class CodeGraphManager {
             );
         }
 
-        rawSolutions.push(...solutions);
+        // Accumulate via a bounded loop — `push(...solutions)` spreads into call arguments and
+        // overflows the stack once the array is large ("Maximum call stack size exceeded").
+        for (const sol of solutions) {
+            if (rawSolutions.length >= MAX_SOLUTIONS) break;
+            rawSolutions.push(sol);
+        }
 
         if (askMatch) {
             const hasResult = rawSolutions.length > 0;
@@ -2040,7 +2101,8 @@ export class CodeGraphManager {
             });
         }
 
-        finalSolutions = finalSolutions.slice(0, limit);
+        const cappedLimit = Math.max(1, Math.min(limit, MAX_SOLUTIONS));
+        finalSolutions = finalSolutions.slice(0, cappedLimit);
 
         const selectStr = selectMatch![2].trim();
         let targetColumns: string[] = [];

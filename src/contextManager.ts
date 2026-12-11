@@ -2341,6 +2341,10 @@ private _cachedTreeString: string | null = null;
       if (ext === '.html' || ext === '.htm') {
         const htmlRes = await this.extractHtmlStructure(uri);
         if (stat) {
+          if (this._definitionsCache.size >= 100) {
+              const oldestDef = this._definitionsCache.keys().next().value;
+              if (oldestDef !== undefined) this._definitionsCache.delete(oldestDef);
+          }
           this._definitionsCache.set(cacheKey, { mtime: stat.mtime, size: stat.size, definitions: htmlRes.definitions });
         }
         return htmlRes.definitions;

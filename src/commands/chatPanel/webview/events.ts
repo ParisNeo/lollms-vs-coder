@@ -474,9 +474,20 @@ window.addEventListener('paste', (e: ClipboardEvent) => {
     const bindClick = (el: HTMLElement | null, command: string, params?: any) => {
         if (el) el.addEventListener('click', () => {
             vscode.postMessage({ command, ...params });
-            dom.moreActionsMenu.classList.remove('visible');
         });
     };
+
+    // Delegated handler for dynamically-rendered inline action buttons (e.g. the
+    // "Cancel" button on the graph-build animation card). Buttons opt in via
+    // data-cmd="<message command>" and can carry extra params via data-* attrs.
+    document.body.addEventListener('click', (e: Event) => {
+        const target = e.target as HTMLElement | null;
+        const btn = target?.closest?.('[data-cmd]') as HTMLElement | null;
+        if (!btn || !btn.dataset?.cmd) return;
+        const command = btn.dataset.cmd;
+        e.preventDefault();
+        vscode.postMessage({ command });
+    });
 
 
     if (dom.agentToolsButton) {

@@ -92,9 +92,31 @@ class SubAgentPanel {
     open(): void {
         this.ensureMounted();
         if (this.root) this.root.style.display = 'flex';
+        this.mountIntoCurrentRound();
         this.collapsed = false;
         this.toggleCollapse();
         this.toggleCollapse(); // ensure expanded after ensureMounted default
+    }
+
+    /**
+     * Prefer rendering inside the latest assistant round message so the panel
+     * lives in the conversation flow (per-round tab) rather than a floating overlay.
+     * Falls back to fixed positioning when no round container is present.
+     */
+    private mountIntoCurrentRound(): void {
+        if (!this.root) return;
+        const wrappers = document.querySelectorAll('.message-wrapper[data-message-id]');
+        const lastWrapper = wrappers.length ? wrappers[wrappers.length - 1] as HTMLElement : null;
+        const target = lastWrapper ? (lastWrapper.querySelector('.message-body') as HTMLElement | null) : null;
+        if (target) {
+            this.root.style.position = 'relative';
+            this.root.style.bottom = 'auto';
+            this.root.style.right = 'auto';
+            this.root.style.width = '100%';
+            this.root.style.maxWidth = '100%';
+            this.root.style.margin = '8px 0 4px 0';
+            if (this.root.parentElement !== target) target.appendChild(this.root);
+        }
     }
 
     collapse(): void {

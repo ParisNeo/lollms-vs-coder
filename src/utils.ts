@@ -1067,10 +1067,29 @@ export function applySearchReplace(content: string, searchBlock: string, replace
         }
     }
 
+    // --- FAIL SOFT: surface the closest candidate region so the caller can self-correct in the same turn ---
+    let hint = "";
+    try {
+        const anchorLine = searchLines.find(l => l.trim().length > 6) || searchLines[0] || "";
+        const anchorTrim = anchorLine.trim();
+        if (anchorTrim.length > 3) {
+            const cLines = normalizedContent.split('\n');
+            let bestIdx = -1, bestSim = 0;
+            for (let i = 0; i < cLines.length; i++) {
+                const sim = calculateLineSimilarity(cLines[i], anchorLine);
+                if (sim > bestSim) { bestSim = sim; bestIdx = i; }
+            }
+            if (bestIdx !== -1 && bestSim >= 0.5) {
+                const ctx = cLines.slice(Math.max(0, bestIdx - 2), bestIdx + 3).map(l => '    ' + l).join('\n');
+                hint = `\nClosest candidate region (line ${bestIdx + 1}, similarity ${(bestSim * 100).toFixed(0)}%):\n${ctx}\n`;
+            }
+        }
+    } catch { /* hint is best-effort */ }
+
     return { 
         success: false, 
         result: content, 
-        error: "The SEARCH block was not found in the file. Ensure the code you are trying to match is identical to the file content, including indentation and blank lines." 
+        error: `The SEARCH block was not found in the file. Ensure it matches the file content exactly (indentation & blank lines).${hint}`
     };
 }
 

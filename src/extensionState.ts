@@ -87,7 +87,17 @@ export async function runCommandInTerminal(
             const shell = isWin ? 'powershell.exe' : '/bin/bash';
             const shellArgs = isWin ? ['-NoProfile', '-Command', command] : ['-c', command];
             
-            const child = spawn(shell, shellArgs, { cwd, env: process.env });
+            // Force UTF-8 in the child interpreter so emoji / non-ASCII never crash on Windows cp1252.
+            const child = spawn(shell, shellArgs, {
+                cwd,
+                env: {
+                    ...process.env,
+                    PYTHONIOENCODING: 'utf-8',
+                    PYTHONUTF8: '1',
+                    LANG: 'en_US.UTF-8',
+                    LC_ALL: 'en_US.UTF-8'
+                }
+            });
             let output = "";
             
             child.stdout.on('data', (data) => output += data.toString());

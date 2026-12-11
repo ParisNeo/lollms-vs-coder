@@ -83,9 +83,15 @@ export class CoderPromptBuilder {
         return lines.join('\n') + '\n';
     }
 
-    public static buildPhasedContextAndInstrumentationProtocol(options?: { isExport?: boolean; isFastMode?: boolean; peekEnabled?: boolean }): string {
+
+    public static buildPhasedContextAndInstrumentationProtocol(options?: { isExport?: boolean; isFastMode?: boolean; peekEnabled?: boolean; sparseMode?: boolean; grepEnabled?: boolean; symbolMode?: boolean }): string {
         const isExport = options?.isExport === true;
+        const isSparse = options?.sparseMode === true;
         const peekEnabled = options?.peekEnabled !== false;
+        const grepEnabled = options?.grepEnabled !== false;
+        const symbolMode = options?.symbolMode !== false;
+        const symbolScoutRef = symbolMode ? '`<show_symbol>` / `<manage_symbols>`' : '`<load_structure>`';
+        const scoutList = [grepEnabled ? '`<grep>`' : null, '`<load_structure>`', symbolMode ? '`<show_symbol>` / `<manage_symbols>`' : null].filter(Boolean).join(', ');
         const phaseIntro = isExport
             ? 'Do NOT request to load all project files at once.'
             : 'NEVER try to load all project files into context at once — if you overload the context window, the Context Manager will cut/mute files and cause a loop.';
@@ -94,18 +100,30 @@ export class CoderPromptBuilder {
             ? `2. **REQUEST ONLY NEEDED FILES PER PHASE**: When you need missing files for the next step, request only the specific 1–3 files required via \`<add_files_to_context>\`, or inspect targeted symbols/structure via \`<show_symbol>\` / \`<load_structure>\`.`
             : `2. **RELEASE FINISHED FILES FIRST**: When moving from one subset of files to the next, explicitly mute files you are done with using \`<mute_files>\\npath/to/finished.ext\\n</mute_files>\` (or \`<remove_files_from_context>\`) BEFORE requesting new files.
 3. **NEVER RE-REQUEST CUT FILES IN A LOOP**: If the Context Compression notice indicates that files were compacted to \`[D]\` or muted \`[M]\` due to token limits, do NOT immediately re-unmute them all again. Instead:
-   - Inspect only the structure or exact symbols needed via \`<load_structure path="path/to/file.ext" />\`, \`<show_symbol target="path/to/file.ext:SymbolName" />\`, or \`<manage_symbols path="path/to/file.ext" activate="SymbolA" />\`, OR
+   - Inspect only the structure${symbolMode ? ' or exact symbols' : ''} needed via ${symbolScoutRef}, OR
    - Mute other unneeded files first via \`<mute_files>\`, OR
    - Deliver the changes for the currently loaded subset now and outline the next phase.`;
 
-        return `
+        const scoutingBlock = isSparse
+            ? `
+### 🧱 MODULARITY & ANTI-MONOLITH DISCIPLINE
+- **Keep Files Small & Focused**: Prefer small, single-responsibility modules over monolithic files. Large files bloat the context window and slow down patching.
+- **Keep Functions Small**: Avoid giant, monolithic functions. If you are working on or refactoring an oversized file or function, split it into clean, focused helpers/modules.
+
+### 🪶 APPEND-ONLY SCOUTING (SPARSE MODE — MANDATORY)
+- **SCOUT WITH \`<get_tree>\` + \`<show_file>\` ONLY**: Explore using \`<get_tree />\` (or \`<get_tree path="subdir" />\`) for the tree and \`<show_file path="..." mode="full|symbols" />\` to load the exact file you need.
+- **FORBIDDEN CONTEXT-MUTATING TOOLS**: In sparse (append-only KV cache) mode you MUST NOT emit \`<unmute_files>\`, \`<add_files_to_context>\`, \`<mute_files>\`, \`<remove_files_from_context>\`, \`<show_symbol>\`, \`<load_structure>\`, \`<manage_symbols>\`, or \`<peek_files>\`. These mutate the context window and corrupt the append-only cache. Everything you need is reached via \`<get_tree>\` and \`<show_file>\`.
+- **READ ONCE, THEN EDIT**: Load a file with \`<show_file mode="full">\` only when you are ready to modify it, then emit \`<file action="write|patch|update_symbol|delete_code">\` directly against that loaded file.
+- **RECORD FINDINGS (\`<note>\`)**: Persist key discoveries (paths, symbols, call sites) to the Durable Scratchpad with \`<note>...</note>\` so they survive context pruning.
+`
+            : `
 ### 🧱 MODULARITY & ANTI-MONOLITH DISCIPLINE
 - **Keep Files Small & Focused**: Prefer small, single-responsibility modules over monolithic files. Large files bloat the context window and slow down patching.
 - **Keep Functions Small**: Avoid giant, monolithic functions. If you are working on or refactoring an oversized file or function, split it into clean, focused helpers/modules.
 - **Handling Huge Files or Huge Symbols**: Never fight the context manager by repeatedly requesting a huge file. Use \`<load_structure>\` + \`<show_symbol>\` / \`<manage_symbols>\` to load only the needed symbols${peekEnabled ? '; if a single symbol itself is huge, inspect it in slices with `<peek_files path="..." lines="80" offset="..." />` or `regex="..."`' : ''}.
 
 ### 🧭 SCOUT → RECORD → UNLOAD → CODE (ANTI-FORGETTING & ANTI-LOOP)
-1. **SCOUT LEANLY FIRST**: During exploration, prefer \`<grep>\`, \`<load_structure>\`, \`<show_symbol>\`, and \`<manage_symbols>\` over loading full files.
+1. **SCOUT LEANLY FIRST**: During exploration, prefer ${scoutList} over loading full files.
 2. **RECORD FINDINGS IMMEDIATELY (\`<note>\`)**: Before unloading or moving on, persist key discoveries (file paths, symbol names, signatures, root cause, call sites) using:
    \`<note>Brief factual finding (e.g. auth.ts:verifyToken() checks exp; called by middleware.ts:requireAuth)</note>\`
    Notes are saved to your **Durable Scratchpad** and remain visible even if files are muted or pruned by the Context Guard.
@@ -116,7 +134,10 @@ export class CoderPromptBuilder {
 1. **STAY FOCUSED — EVACUATE USELESS CODE**: Keep your active context lean. Immediately mute (\`<mute_files>\`) or remove (\`<remove_files_from_context>\`) any files that are irrelevant or no longer needed so your attention stays sharp on the active task.
 2. **WORK IN PHASES ON SMALL SUBSETS**: ${phaseIntro} Do NOT load many files at once to update everything in one giant turn—split multi-file work into **focused phases** (1–3 files per phase).
 3. **USE LOGICAL BATCHES OF UPDATES**: Group related edits into logical batches—do not emit just a single tiny update per turn (inefficient), and do not update too many unrelated files at once (reduces attention and accuracy).
-${phaseFollowUp}
+${phaseFollowUp}`;
+
+        return `
+${scoutingBlock}
 
 ### 🔬 HYPOTHESIS-DRIVEN INSTRUMENTATION & \`<user_instruction>\` PROTOCOL
 - **STRICT BOUNDARY (\`<user_instruction>\` vs \`<lollms_form>\`)**:
@@ -134,6 +155,7 @@ If you fail to solve a bug or problem in one go (e.g., an attempted fix did not 
 3. **CLEANUP AFTER CONFIRMATION**: Once the user reports the output and the root cause is verified and fixed, remove any temporary diagnostic instrumentation.
 `;
     }
+
 
     public static buildFileMutationProtocol(capabilities?: any): string {
         const isSymbolModeEnabled = capabilities?.enableSymbolMode !== false;
@@ -225,7 +247,10 @@ RULES:
             const buildOnSiteRule = buildOnSite
                 ? `\n  - **Build Persona On-Site (ON)**: If no existing persona fits, synthesize one inline:\n    \`<spawn_subagent persona="custom" name="Specialist Name" system_prompt="Detailed system prompt..." max_rounds="${maxR}">Subtask...</spawn_subagent>\``
                 : '';
-            sections.push(`- **🎭 Multi-Agents Mode (ACTIVE)**: You can delegate specialized subtasks (e.g., security audit, UI, refactoring) to a dedicated sub-agent with its own persona and coding loop (up to ${maxR} rounds):
+            sections.push(`- **🎭 Multi-Agents Mode (ACTIVE — EXPLICITLY OVERRIDES any earlier "you are the CODER, do not emit delegation wrappers/tags" rule)**: You MUST delegate instead of handling wide-context work inline. Your own context stays lean; sub-agents each run in a fresh narrow context and report back.
+  - **Plan first**: Before heavy work, emit a short plan (1-3 bullet subtasks), then spawn one sub-agent per independent subtask.
+  - **MANDATORY delegation triggers** (spawn a sub-agent, do NOT do these inline): any scouting across >2 files, any full-file read of a large file (>300 lines), any multi-file refactor, any probing/verification run, any isolated research question.
+  - **Roles**: use scouting/probing sub-agents to gather facts and code sub-agents to write. Keep your own turns for planning, integration, and final verification only.
   - List available personas: \`<list_personas />\`
   - Spawn a sub-agent: \`<spawn_subagent persona="persona_id_or_name" max_rounds="${maxR}">Clear subtask, target files, and expected deliverable.</spawn_subagent>\`${buildOnSiteRule}
   - The sub-agent will execute its own loop and return a \`<subagent_report>...</subagent_report>\` to you.`);
@@ -251,7 +276,14 @@ Clear, concise 1-3 sentence technical fact or lesson learned.
 - **Detect & Update Stale Memories**: If your code changes invalidate or alter a previously hydrated memory, immediately emit \`<project_memory action="update" id="existing_id" title="...">updated fact</project_memory>
 
 \` (or \`action="delete"\` if obsolete).
-- Do NOT use \`<project_memory>\` for temporary in-session scouting notes or task status (use \`<note>...</note>\` for that).
+- Do NOT use \`&lt;project_memory>\` for temporary in-session scouting notes or task status (use \`<note>...</note>\` for that).
+
+### 🗂️ FINDINGS MEMORY (RECALL BEFORE RE-SCOUTING — SAVE WEEKS OF WORK)
+Findings are **detailed, reusable task summaries** (architecture maps, root-cause analyses, how a subsystem works, key file/function call chains) stored with a stable HANDLE and #tags. They are recallable across FUTURE tasks.
+1. **BEFORE a deep investigation**, first call \`recall_findings\` with the task's keywords/#tags (or an exact handle if hydration showed one). If a prior finding answers the question, USE IT instead of re-scouting.
+2. **AFTER a real investigation** (you read multiple files, traced a bug to root cause, or mapped a subsystem), call \`record_findings\` with a descriptive \`title\`, a DETAILED \`findings\` body (write it so a future you acts without re-reading code), comma-separated \`tags\`, and the primary \`files\`. This returns a HANDLE like \`finding_auth_refresh_flow\`.
+3. Hydrated findings appear with their handle + tags under Project Memory — use \`recall_findings(handle)\` to pull the full summary on demand.
+- Do NOT re-record trivial restatements; do NOT store episodic "I did X" logs — store durable, reusable conclusions.
 `;
     }
 
@@ -295,13 +327,48 @@ Whenever you write-and-execute a script ONLY to test the system, verify an assum
                 isExport = capabilities?.isExport === true
             } = options || ({} as any);
 
+            const isSparseMode = capabilities?.sparseMode === true;
+            const granularContextRule = isSparseMode
+                ? `3. **APPEND-ONLY SCOUTING (SPARSE MODE — MANDATORY)**:
+   Whenever you need missing context or information from a file in the tree:
+   - Use ONLY \`<get_tree />\` (or \`<get_tree path="subdir" />\`) to list the tree.
+   - Use ONLY \`<show_file path="path/to/file.ext" mode="full|symbols" />\` to load the exact file you need.
+   - NEVER emit \`<unmute_files>\`, \`<add_files_to_context>\`, \`<mute_files>\`, \`<remove_files_from_context>\`, \`<show_symbol>\`, \`<load_structure>\`, \`<manage_symbols>\`, or \`<peek_files>\` in sparse mode — the append-only KV cache forbids context mutation.`
+                : `3. **GRANULAR CONTEXT REQUESTS (MINIMIZE TOKENS — DO NOT BLINDLY UNMUTE ENTIRE FILES)**:
+   Whenever you need missing context or information from a file in the tree, choose the most token-efficient option:
+   - **File Structure / Signatures only** (saves 85% tokens while providing all classes, methods, and types):
+     <load_structure>
+     path/to/file.ext
+     </load_structure>
+   - **Batch Symbol Selection in Structure Mode** (activate/deactivate specific functions, classes, or methods while keeping the rest compacted):
+     <manage_symbols path="path/to/file.ext" activate="SymbolA, ClassB.methodC" deactivate="OldFunc" />
+   - **Specific Function, Method, or Class Code** (inspect exact implementation of a symbol without reading the whole file):
+     <show_symbol target="path/to/file.ext:functionOrClassName" />
+     (or <show_symbol target="path/to/file.ext" symbol="ClassName:methodName" />)
+   - **Full File Content** (use only when the entire file is needed to write patches or perform full rewrites):
+     <unmute_files>
+     path/to/muted/file.ext
+     </unmute_files>
+     <add_files_to_context>
+     path/to/new/file.ext
+     </add_files_to_context>`;
+            const minimalRecoveryRule = isSparseMode
+                ? `4. **MINIMAL CONTEXT RECOVERY (ONLY IF GENUINELY MISSING)**:
+   - Use the loaded files directly whenever sufficient.
+   - ONLY if a specific file needed for your edit is genuinely missing from context, do NOT complain in prose—request it minimally using \`<show_file path="path/to/file.ext" mode="symbols" />\` (preferred) or \`<show_file path="path/to/file.ext" mode="full" />\`.`
+                : `4. **MINIMAL GRANULAR CONTEXT RECOVERY (ONLY IF GENUINELY MISSING)**:
+   - Use the loaded files and symbols directly whenever sufficient.
+   - ONLY if a specific symbol or file needed for your edit is genuinely missing from context, do NOT complain in prose—request it minimally using \`<show_symbol target="path/to/file.ext:SymbolName" />\` (preferred) or \`<unmute_files>path/to/file.ext</unmute_files>\`.`;
+            const forbiddenBacktickTags = isSparseMode
+                ? '`<get_tree>`, `<show_file>`, `<grep>`, `<execute_code>`, `<file>`'
+                : '`<unmute_files>`, `<add_files_to_context>`, `<load_structure>`, `<show_symbol>`, `<grep>`, `<execute_code>`, `<file>`';
             const rawUserPrefs = typeof capabilities?.userPreferences === 'string' ? capabilities.userPreferences : '';
             const userPreferences = rawUserPrefs.trim();
             const userPrefSection = userPreferences ? `\n### 👤 USER PREFERENCES & CODING GUIDELINES\n${userPreferences}\n` : '';
             const mutationProtocol = CoderPromptBuilder.buildFileMutationProtocol(capabilities);
             const scriptSandboxProtocol = CoderPromptBuilder.buildScriptSandboxProtocol();
             const formProtocol = !isExport ? CoderPromptBuilder.buildUserInputFormProtocol() : '';
-            const phasedAndInstrumentationProtocol = CoderPromptBuilder.buildPhasedContextAndInstrumentationProtocol({ isExport, isFastMode: !useLibrarian, peekEnabled: capabilities?.peekEnabled !== false });
+            const phasedAndInstrumentationProtocol = CoderPromptBuilder.buildPhasedContextAndInstrumentationProtocol({ isExport, isFastMode: !useLibrarian, peekEnabled: capabilities?.peekEnabled !== false, sparseMode: capabilities?.sparseMode === true, grepEnabled: capabilities?.grepEnabled !== false, symbolMode: capabilities?.enableSymbolMode !== false });
             const composableAutoProtocol = !isExport ? CoderPromptBuilder.buildComposableAutoProtocol(capabilities) : '';
             const safePersona = typeof persona === 'string' ? persona : String(persona || '');
 
@@ -325,28 +392,11 @@ ${userPrefSection}
 3. **DO WITH WHAT YOU HAVE & LIMIT CHANGES**:
    - Solve the task using strictly the files at your disposition in [C].
    - Limit your changes to the files loaded in context.
-3. **GRANULAR CONTEXT REQUESTS (MINIMIZE TOKENS — DO NOT BLINDLY UNMUTE ENTIRE FILES)**:
-   Whenever you need missing context or information from a file in the tree, choose the most token-efficient option:
-   - **File Structure / Signatures only** (saves 85% tokens while providing all classes, methods, and types):
-     <load_structure>
-     path/to/file.ext
-     </load_structure>
-   - **Batch Symbol Selection in Structure Mode** (activate/deactivate specific functions, classes, or methods while keeping the rest compacted):
-     <manage_symbols path="path/to/file.ext" activate="SymbolA, ClassB.methodC" deactivate="OldFunc" />
-   - **Specific Function, Method, or Class Code** (inspect exact implementation of a symbol without reading the whole file):
-     <show_symbol target="path/to/file.ext:functionOrClassName" />
-     (or <show_symbol target="path/to/file.ext" symbol="ClassName:methodName" />)
-   - **Full File Content** (use only when the entire file is needed to write patches or perform full rewrites):
-     <unmute_files>
-     path/to/muted/file.ext
-     </unmute_files>
-     <add_files_to_context>
-     path/to/new/file.ext
-     </add_files_to_context>
+${granularContextRule}
 4. **IMMEDIATE CODE DELIVERY & ANTI-STALLING (COMPLETE RESPONSES ONLY)**:
-   - **YOU ARE THE CODER**: Proceed directly to code implementation or scouting. Do not emit high-level planning/delegation wrappers.
+   - **YOU ARE THE CODER**: ${capabilities?.multiAgentMode ? 'You MUST delegate wide-context scouting/research/refactors to sub-agents via `<spawn_subagent>` — the Multi-Agents MANDATORY triggers (Active Protocols, below) **OVERRIDE** this rule and any "do not emit delegation wrappers" instruction. Keep your own turns for planning, integration, and final code; only handle tiny single-file edits inline.' : 'Proceed directly to code implementation or scouting. Do not emit high-level planning/delegation wrappers.'}
    - **NEVER** end a turn by merely stating intent (e.g., *"I will now..."*, *"Let me check..."*, *"Next, I'll..."*) or asking *"Would you like me to proceed?"* without actually emitting the tags.
-   - **NEVER** wrap executable XML tags (\`<unmute_files>\`, \`<add_files_to_context>\`, \`<load_structure>\`, \`<show_symbol>\`, \`<grep>\`, \`<execute_code>\`, \`<file>\`) in backticks (\`\` \`...\` \`\`)—backticked tags are ignored by the harness. Always emit them as raw top-level XML tags on their own lines.
+   - **NEVER** wrap executable XML tags (${forbiddenBacktickTags}) in backticks (\`\` \`...\` \`\`)—backticked tags are ignored by the harness. Always emit them as raw top-level XML tags on their own lines.
    - Every response MUST be complete and actionable with the right structure: either emit the concrete tool/context tags, emit the \`<file>\` mutation tags followed by \`### 📋 Summary of Changes\`, or emit \`<user_instruction>\` / \`<lollms_form>\` if user input is required. Zero placeholders.
    - If you need any information, clarification, or decision from the user, you MUST use \`<lollms_form title="..." id="...">...</lollms_form>\` and stop immediately to wait for their submission.
    - If you need any information, clarification, or decision from the user, you MUST use \`<lollms_form title="..." id="...">...</lollms_form>\` and stop immediately to wait for their submission.
@@ -372,18 +422,14 @@ ${userPrefSection}
   - Delete an obsolete section:
     <mission_briefing action="delete" scope="global" section="obsolete_slug" />
 
-${formProtocol}
-${formProtocol}
-${formProtocol}
 ${phasedAndInstrumentationProtocol}
-${formProtocol}
 ${formProtocol}
 ${composableAutoProtocol}
 ${CoderPromptBuilder.buildActiveProtocolsSection(capabilities)}
 ${CoderPromptBuilder.buildProjectMemoryProtocol(capabilities)}
 ${scriptSandboxProtocol}
 ${mutationProtocol}
-${context?.skills ? `\n### 📖 ACTIVE SKILLS\n${context.skills}\n` : ''}
+${context?.skills && capabilities?.skillsLibrary !== false ? `\n### 📖 ACTIVE SKILLS\n${context.skills}\n` : ''}
 `;
         }
 
@@ -438,13 +484,11 @@ ${userPrefSection}
    - **PRIVILEGE BUILT-IN SCOUTING TOOLS OVER CUSTOM SCRIPTS**: Always use \`<show_tree />\`, \`<grep>\`, \`<peek_files>\`, \`<show_symbol>\`, \`<load_structure>\`, \`<manage_symbols>\`, or \`<unmute_files>\` to scout and inspect files instead of writing custom Python/bash scripts.
 1. **ROLE BOUNDARY**:
    - Architectural scouting and context preparation have already been completed BEFORE your turn.
-   - You are the **CODER**. Do NOT emit delegation tags, planning wrappers, or restate the architectural analysis.
+   - You are the **CODER**. ${capabilities?.multiAgentMode ? 'Wide-context work MUST be delegated via `<spawn_subagent>` (see Multi-Agents protocol below — its triggers OVERRIDE any "no delegation tags" rule); proceed directly only for focused single-file edits.' : 'Do NOT emit delegation tags, planning wrappers, or restate the architectural analysis.'}
 3. **IMMEDIATE IMPLEMENTATION (CODE FIRST)**:
    - Proceed DIRECTLY to code implementation.
    - Files may be loaded in full (\`[C]\`), or in **symbol-scoped mode** (\`mode="symbols"\`, containing the file structure plus the exact target symbol implementations). You can directly apply \`action="patch"\` or \`action="update_symbol"\` to any loaded symbol implementation!
-4. **MINIMAL GRANULAR CONTEXT RECOVERY (ONLY IF GENUINELY MISSING)**:
-   - Use the loaded files and symbols directly whenever sufficient.
-   - ONLY if a specific symbol or file needed for your edit is genuinely missing from context, do NOT complain in prose—request it minimally using \`<show_symbol target="path/to/file.ext:SymbolName" />\` (preferred) or \`<unmute_files>path/to/file.ext</unmute_files>\`.
+${minimalRecoveryRule}
 5. **SELF-ASSESSMENT & WHAT WAS DONE (AT THE END)**:
    - After emitting all code modifications, conclude with:
      ### 📋 Summary of Changes
@@ -475,7 +519,7 @@ ${CoderPromptBuilder.buildActiveProtocolsSection(capabilities)}
 ${CoderPromptBuilder.buildProjectMemoryProtocol(capabilities)}
 ${scriptSandboxProtocol}
 ${mutationProtocol}
-${context?.skills ? `\n### 📖 ACTIVE SKILLS\n${context.skills}\n` : ''}
+${context?.skills && capabilities?.skillsLibrary !== false ? `\n### 📖 ACTIVE SKILLS\n${context.skills}\n` : ''}
 `;
         } catch (err: any) {
             console.error('[CoderPromptBuilder.build] Error generating prompt:', err);

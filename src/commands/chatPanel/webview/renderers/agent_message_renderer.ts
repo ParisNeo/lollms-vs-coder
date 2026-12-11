@@ -103,9 +103,86 @@ export function renderAgentMessage(messageId: string, rawContent: any, isFinal: 
             </div>`;
         });
 
+        processedHtml = renderAgentRounds(processedHtml);
+
         layout.innerHTML = (window as any).DOMPurify.sanitize(processedHtml);
     } else {
         // Fallback to standard rich markdown renderer
         renderMessageContent(messageId, rawContent, isFinal);
     }
+}
+
+/**
+ * Render <agent_round type="..." title="..." status="...">content</agent_round>
+ * blocks as CSS-only tabs INSIDE the current round message. Rounds emitted by the
+ * same sub-agent (title contains "(label) — Round N") are grouped under one tab.
+ * Tolerates both raw and HTML-escaped (&lt;agent_round) forms.
+ */
+let agentRoundsUid = 0;
+function renderAgentRounds(html: string): string {
+    const tagRe = /(?:&lt;|<)agent_round\b([^>]*?)(?:&gt;|>)([\s\S]*?)(?:&lt;\/|<\/)agent_round(?:&gt;|>)/gi;
+    const blocks: { title: string; status: string; label: string; content: string }[] = [];
+    let m: RegExpExecArray | null;
+    while ((m = tagRe.exec(html)) !== null) {
+        const attrs: Record<string, string> = {};
+        m[1].replace(/(\w+)=["']([^"']*)["']/g, (_: string, k: string, v: string) => { attrs[k] = v; return ''; });
+        const title = (attrs.title || 'Sub-Agent').trim();
+        const status = (attrs.status || 'done').toLowerCase();
+        // Group key: parenthesised label "(label)" if present, else title minus "— Round N".
+        const labelMatch = title.match(/\(([^)]+)\)/);
+        const label = (labelMatch ? labelMatch[1] : title.replace(/\s*[—\-]\s*Round\s*\d+.*$/i, '')).trim() || title;
+        const content = m[2]
+            .replace(/&lt;/g, '<')
+            .replace(/&gt;/g, '>')
+            .replace(/&amp;/g, '&');
+        blocks.push({ title, status, label, content });
+    }
+    if (blocks.length === 0) return html;
+
+    // Group rounds by their owning sub-agent label, preserving first-seen order.
+    const groups = new Map<string, typeof blocks>();
+    for (const b of blocks) {
+        if (!groups.has(b.label)) groups.set(b.label, []);
+        groups.get(b.label)!.push(b);
+    }
+
+    const uid = `agr${++agentRoundsUid}`;
+    const labels = Array.from(groups.keys());
+    let tabInputs = '';
+    let tabBar = '';
+    labels.forEach((label, i) => {
+        const groupBlocks = groups.get(label)!;
+        const isRunning = groupBlocks.some(b => b.status === 'running');
+        const dot = isRunning ? '🟡' : '🟢';
+        tabInputs += `<input type="radio" class="agent-rounds-radio" name="${uid}" id="${uid}-${i}" ${i === 0 ? 'checked' : ''}>`;
+        tabBar += `<label for="${uid}-${i}" class="agent-rounds-tab">${dot} ${escapeHtml(label)} <span class="agent-rounds-count">${groupBlocks.length}</span></label>`;
+    });
+
+    let panels = '';
+    labels.forEach((label) => {
+        const groupBlocks = groups.get(label)!;
+        const roundsHtml = groupBlocks.map(b => {
+            const isRunning = b.status === 'running';
+            const badge = isRunning ? '⏳' : '✅';
+            return `<div class="agent-round-item">
+                <div class="agent-round-title">${badge} ${escapeHtml(b.title)}</div>
+                <pre class="agent-round-pre">${escapeHtml(b.content.trim())}</pre>
+            </div>`;
+        }).join('');
+        panels += `<div class="agent-rounds-panel">${roundsHtml}</div>`;
+    });
+
+    const tabbedHtml = `<div class="agent-rounds-tabs">${tabInputs}<div class="agent-rounds-tabbar">${tabBar}</div><div class="agent-rounds-panels">${panels}</div></div>`;
+
+    // Replace the FIRST block with the tab UI and drop the remaining blocks so the
+    // tabbed view stands in for all of them at their original position.
+    let replacedFirst = false;
+    return html.replace(tagRe, () => {
+        if (!replacedFirst) { replacedFirst = true; return tabbedHtml; }
+        return '';
+    });
+}
+
+function escapeHtml(s: string): string {
+    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }

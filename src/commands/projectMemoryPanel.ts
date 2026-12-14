@@ -1,10 +1,10 @@
-import * as vscode from 'vscode';
-import { ProjectMemoryManager, MemoryEntry } from '../projectMemoryManager';
-import { Logger } from '../logger';
+
+import * as path from 'path';
 
 export class ProjectMemoryPanel {
     public static currentPanel: ProjectMemoryPanel | undefined;
     private readonly _panel: vscode.WebviewPanel;
+    private _extensionUri: vscode.Uri;
     private _disposables: vscode.Disposable[] = [];
 
     public static createOrShow(extensionUri: vscode.Uri, manager: ProjectMemoryManager) {
@@ -542,6 +542,11 @@ export class ProjectMemoryPanel {
                             <button id="dream-btn" class="secondary" title="Reorganize and consolidate memories now (deterministic)."><i class="codicon codicon-cloud"></i> Dream</button>
                             <button id="dream-llm-btn" class="secondary" title="Use the LLM to generate topical hashtags and discover semantic links between memories."><i class="codicon codicon-sparkle"></i> Dream with LLM</button>
                             <button id="show-add-btn"><i class="codicon codicon-add"></i> Add</button>
+                        </div>
+                        <div class="search-bar" style="position:relative; width:100%; margin-top:8px;">
+                            <i class="codicon codicon-search" style="position:absolute; left:10px; top:50%; transform:translateY(-50%); opacity:0.6; pointer-events:none;"></i>
+                            <input type="text" id="memory-search" placeholder="Search memories... (* = any, ? = one char, | = or)" style="width:100%; padding:8px 10px 8px 32px; box-sizing:border-box;" />
+                            <span id="search-count" style="position:absolute; right:10px; top:50%; transform:translateY(-50%); font-size:10px; opacity:0.7; pointer-events:none;"></span>
                         </div>
                     </div>
 
@@ -1329,6 +1334,133 @@ export class ProjectMemoryPanel {
                     renderSvgFallbackGraph();
                     window.onresize = debounce(renderSvgFallbackGraph, 150);
                 }
+
+                // --- GLOBAL MEMORY SEARCH (wildcard + group/OR style) ---
+                function wildcardTest(text, pat) {
+                    let ti = 0, pi = 0, starT = -1, starP = -1;
+                    while (ti < text.length) {
+                        if (pi < pat.length && (pat[pi] === '?' || pat[pi] === text[ti])) {
+                            ti++; pi++;
+                        } else if (pi < pat.length && pat[pi] === '*') {
+                            starP = pi; starT = ti; pi++;
+                        } else if (starP !== -1) {
+                            pi = starP + 1; starT++; ti = starT;
+                        } else {
+                            return false;
+                        }
+                    }
+                    while (pi < pat.length && pat[pi] === '*') pi++;
+                    return pi === pat.length;
+                }
+
+                function buildSearchMatcher(pattern) {
+                    const alts = pattern.toLowerCase().split('|')
+                        .map(function(s){ return s.trim(); })
+                        .filter(function(s){ return s.length > 0; });
+                    return function(text) {
+                        const t = (text || '').toLowerCase();
+                        for (let a = 0; a < alts.length; a++) {
+                            if (wildcardTest(t, alts[a])) return true;
+                        }
+                        return false;
+                    };
+                }
+
+                function applyGraphHighlight(matchedIds) {
+                    if (typeof cy !== 'undefined' && cy) {
+                        cy.nodes().forEach(function(node) {
+                            if (!matchedIds) {
+                                node.removeStyle('opacity border-width border-color');
+                            } else if (matchedIds.has(node.id())) {
+                                node.style({ 'opacity': 1.0, 'border-width': 4, 'border-color': '#ff9d00' });
+                            } else {
+                                node.style('opacity', 0.15);
+                            }
+                        });
+                    } else {
+                        document.querySelectorAll('.svg-node').forEach(function(el) {
+                            const id = el.getAttribute('data-id');
+                            if (!matchedIds) { el.style.opacity = ''; }
+                            else if (matchedIds.has(id)) { el.style.opacity = '1'; }
+                            else { el.style.opacity = '0.15'; }
+                        });
+                    }
+                }
+
+                function refreshTierHeaders() {
+                    const abox = document.getElementById('abox-list-area');
+                    if (!abox) return;
+                    const children = Array.prototype.slice.call(abox.children);
+                    let currentHeader = null;
+                    let currentHasVisible = false;
+                    const headerVisibility = [];
+                    children.forEach(function(child) {
+                        if (child.tagName === 'H3') {
+                            if (currentHeader) headerVisibility.push({ header: currentHeader, visible: currentHasVisible });
+                            currentHeader = child;
+                            currentHasVisible = false;
+                        } else if (child.classList && child.classList.contains('memory-card')) {
+                            if (child.style.display !== 'none') currentHasVisible = true;
+                        }
+                    });
+                    if (currentHeader) headerVisibility.push({ header: currentHeader, visible: currentHasVisible });
+                    headerVisibility.forEach(function(h) {
+                        h.header.style.display = h.visible ? '' : 'none';
+                    });
+                }
+
+                function setupMemorySearch() {
+                    const searchInput = document.getElementById('memory-search');
+                    if (!searchInput) return;
+                    const countEl = document.getElementById('search-count');
+
+                    const runSearch = function() {
+                        const raw = searchInput.value.trim();
+                        const cards = document.querySelectorAll('.memory-card[data-id]');
+                        const matchedIds = new Set();
+                        let visible = 0;
+
+                        if (!raw) {
+                            cards.forEach(function(c) { c.style.display = ''; });
+                            if (countEl) countEl.textContent = '';
+                            refreshTierHeaders();
+                            applyGraphHighlight(null);
+                            return;
+                        }
+
+                        const matcher = buildSearchMatcher(raw);
+                        cards.forEach(function(card) {
+                            const id = card.getAttribute('data-id') || '';
+                            const titleEl = card.querySelector('.title-input');
+                            const contentEl = card.querySelector('.content-input');
+                            const badgeEl = card.querySelector('.badge');
+                            let preds = '';
+                            card.querySelectorAll('.pred-verb, .pred-target-custom, .pred-target-select').forEach(function(el) {
+                                preds += ' ' + (el.value || '');
+                            });
+                            const hay = [id, titleEl ? titleEl.value : '', contentEl ? contentEl.value : '', badgeEl ? badgeEl.textContent : '', preds].join(' ');
+                            if (matcher(hay)) {
+                                card.style.display = '';
+                                matchedIds.add(id);
+                                visible++;
+                            } else {
+                                card.style.display = 'none';
+                            }
+                        });
+
+                        if (countEl) countEl.textContent = visible + '/' + cards.length;
+                        refreshTierHeaders();
+                        applyGraphHighlight(matchedIds);
+                    };
+
+                    const debouncedRun = debounce(runSearch, 180);
+                    searchInput.addEventListener('input', debouncedRun);
+                    searchInput.addEventListener('keydown', function(e) {
+                        if (e.key === 'Escape') { searchInput.value = ''; runSearch(); }
+                    });
+                }
+
+                setupMemorySearch();
             </script>
         </body>
         </html>`;

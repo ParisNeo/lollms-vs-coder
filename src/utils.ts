@@ -4,8 +4,13 @@ import * as os from 'os';
 import { MemoryManager } from './memoryManager';
 import { execSync } from 'child_process';
 import { PromptTemplates } from './promptTemplates';
+import { sanitizeDisabledProtocolMentions } from './system_prompts/protocolSanitizer';
 import { Logger } from './logger';
 import * as crypto from 'crypto';
+
+
+
+
 
 export function stripLibrarianReferences(text: string): string {
     if (!text || typeof text !== 'string') return '';
@@ -23,6 +28,10 @@ export function stripLibrarianReferences(text: string): string {
         .replace(/\n{3,}/g, '\n\n')
         .trim();
 }
+
+
+
+
 
 
 /**
@@ -1594,7 +1603,11 @@ You are operating under strict **Agentic Engineering** constraints to prevent Th
             .replace(/^[^\n]*\bexecute_code\b[^\n]*(?:\n|$)/gim, '')
             .replace(/\n{3,}/g, '\n\n');
     }
-    return isLibrarianInactive ? stripLibrarianReferences(combinedSystemPrompt) : combinedSystemPrompt;
+    const assembledPrompt = isLibrarianInactive ? stripLibrarianReferences(combinedSystemPrompt) : combinedSystemPrompt;
+    // FINAL GATE: strip any deactivated protocol/tool surface right before the
+    // prompt is handed to the LLM (catches leaks from any upstream builder —
+    // e.g. a deactivated `peek_files` that an earlier branch still advertised).
+    return sanitizeDisabledProtocolMentions(assembledPrompt, capabilities as any, isSparseMode);
 }
 
 /**

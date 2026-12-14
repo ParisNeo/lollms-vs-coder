@@ -28,6 +28,96 @@ import {
     syncExpansionBlocks
 } from './ui.js';
 
+// ── Streaming coalescer (main-thread relief at 100+ tok/s) ──────────────────
+// The extension host posts one `appendMessageChunk` IPC message PER TOKEN.
+// At >100 tok/s that floods the single-threaded webview event loop with
+// hundreds of dispatches/sec, each doing O(buffer-length) regex sweeps plus a
+// JSON.stringify(entireBuffer) — quadratic work that starves paint and input.
+// We now accumulate chunks per message and process them in one batched pass on
+// a ~40ms (25 fps) cadence: smooth typewriter feel, ~10x less main-thread work.
+const STREAM_COALESCE_INTERVAL_MS = 40;
+// The think-timestamp scan is the heaviest part (three full-buffer regex sweeps).
+// It only needs to observe state changes, so run it at most every 250ms.
+const THINK_SCAN_INTERVAL_MS = 250;
+const pendingChunkBuffers = new Map<string, { buffer: string; thinkScannedAt: number | null }>();
+/** Message ids whose HUD activity state has already been set for the current stream. */
+const streamActivityActivated = new Set<string>();
+let streamCoalesceTimer: number | null = null;
+
+/** Derives per-think-block start/end timestamps from the accumulated buffer. */
+function updateThinkTimings(wrapper: HTMLElement, buffer: string, nowMs: number) {
+    const scannableForThink = buffer
+        .replace(/&lt;file\b[^>]*>[\s\S]*?(?:<\/file>|$)/gi, '')
+        .replace(/```[\s\S]*?(?:```|$)|`[^`\r\n]+`/g, '');
+    const openThinkCount = (scannableForThink.match(/<(?:think|thinking|thought|analysis|reasoning)\b[^>]*>/gi) || []).length;
+    const closeThinkCount = (scannableForThink.match(/<\/(?:think|thinking|thought|analysis|reasoning)\s*>/gi) || []).length;
+
+    if (!(wrapper as any)._thinkTimings) {
+        (wrapper as any)._thinkTimings = [] as Array<{ start: number; end?: number }>;
+    }
+    const thinkTimings = (wrapper as any)._thinkTimings as Array<{ start: number; end?: number }>;
+
+    if (closeThinkCount > openThinkCount && thinkTimings.length === 0) {
+        const inferredStart = parseInt(wrapper.dataset.firstTokenTime || wrapper.dataset.startTime || String(nowMs), 10);
+        thinkTimings.push({ start: isNaN(inferredStart) ? nowMs : inferredStart, end: nowMs });
+    } else {
+        while (thinkTimings.length < openThinkCount) {
+            thinkTimings.push({ start: nowMs });
+        }
+        for (let ti = 0; ti < Math.min(closeThinkCount, thinkTimings.length); ti++) {
+            if (thinkTimings[ti].end === undefined) {
+                thinkTimings[ti].end = nowMs;
+            }
+        }
+    }
+
+    if (thinkTimings.length > 0 && !wrapper.dataset.thinkStartTime) {
+        wrapper.dataset.thinkStartTime = String(thinkTimings[0].start);
+    }
+    if (thinkTimings.length > 0 && thinkTimings[thinkTimings.length - 1].end !== undefined) {
+        wrapper.dataset.thinkEndTime = String(thinkTimings[thinkTimings.length - 1].end);
+    }
+}
+
+/** Drains every queued chunk in a single batched pass (one pass per frame). */
+function flushPendingChunks() {
+    streamCoalesceTimer = null;
+    if (pendingChunkBuffers.size === 0) return;
+
+    const now = Date.now();
+
+    pendingChunkBuffers.forEach((entry, messageId) => {
+        if (!entry.buffer) return;
+
+        const stream = state.streamingMessages[messageId];
+        const wrapper = document.querySelector(`.message-wrapper[data-message-id='${messageId}']`) as HTMLElement | null;
+        if (!stream || !wrapper) { pendingChunkBuffers.delete(messageId); return; }
+
+        stream.buffer += entry.buffer;
+        entry.buffer = '';
+
+        const messageDiv = wrapper.querySelector('.message') as HTMLElement | null;
+        if (messageDiv) messageDiv.dataset.originalContent = JSON.stringify(stream.buffer);
+
+        if (entry.thinkScannedAt === null || now - entry.thinkScannedAt >= THINK_SCAN_INTERVAL_MS) {
+            updateThinkTimings(wrapper, stream.buffer, now);
+            entry.thinkScannedAt = now;
+        }
+
+        scheduleRender(messageId);
+    });
+
+    if (dom.messagesDiv && isScrolledToBottom(dom.messagesDiv)) {
+        requestAnimationFrame(() => scrollMessagesToBottom(dom.messagesDiv as HTMLElement));
+    }
+}
+
+function scheduleChunkFlush() {
+    if (streamCoalesceTimer === null) {
+        streamCoalesceTimer = window.setTimeout(flushPendingChunks, STREAM_COALESCE_INTERVAL_MS);
+    }
+}
+
 export async function handleExtensionMessage(event: MessageEvent) {
     try {
         const message = event.data;
@@ -97,7 +187,12 @@ export async function handleExtensionMessage(event: MessageEvent) {
                 {
                     const stream = state.streamingMessages[message.id];
                     if (!stream) break;
-                    setHudActivityState('generating');
+                    // Activity mode is constant for a whole stream: resolve it once per
+                    // message instead of re-querying/writing the HUD on every token.
+                    if (!streamActivityActivated.has(message.id)) {
+                        streamActivityActivated.add(message.id);
+                        setHudActivityState('generating');
+                    }
                     const wrapper = document.querySelector(`.message-wrapper[data-message-id='${message.id}']`) as HTMLElement;
                     if (!wrapper) break;
                     if (!wrapper.dataset.firstTokenReceived) {
@@ -130,51 +225,12 @@ export async function handleExtensionMessage(event: MessageEvent) {
                             annotationSpan.textContent = `(${modelName} | TTFT: ${ttft}s)`;
                         }
                     }
-                    stream.buffer += message.chunk;
-
-                    // Track per-block thinking start/end timestamps for duration calculation
-                    const scannableForThink = stream.buffer
-                        .replace(/<file\b[^>]*>[\s\S]*?(?:<\/file>|$)/gi, '')
-                        .replace(/```[\s\S]*?(?:```|$)|`[^`\r\n]+`/g, '');
-                    const openThinkCount = (scannableForThink.match(/<(?:think|thinking|thought|analysis|reasoning)\b[^>]*>/gi) || []).length;
-                    const closeThinkCount = (scannableForThink.match(/<\/(?:think|thinking|thought|analysis|reasoning)\s*>/gi) || []).length;
-
-                    if (!(wrapper as any)._thinkTimings) {
-                        (wrapper as any)._thinkTimings = [] as Array<{ start: number; end?: number }>;
-                    }
-                    const thinkTimings = (wrapper as any)._thinkTimings as Array<{ start: number; end?: number }>;
-                    const nowMs = Date.now();
-
-                    if (closeThinkCount > openThinkCount && thinkTimings.length === 0) {
-                        const inferredStart = parseInt(wrapper.dataset.firstTokenTime || wrapper.dataset.startTime || String(nowMs), 10);
-                        thinkTimings.push({ start: isNaN(inferredStart) ? nowMs : inferredStart, end: nowMs });
-                    } else {
-                        while (thinkTimings.length < openThinkCount) {
-                            thinkTimings.push({ start: nowMs });
-                        }
-                        for (let ti = 0; ti < Math.min(closeThinkCount, thinkTimings.length); ti++) {
-                            if (thinkTimings[ti].end === undefined) {
-                                thinkTimings[ti].end = nowMs;
-                            }
-                        }
-                    }
-
-                    if (thinkTimings.length > 0 && !wrapper.dataset.thinkStartTime) {
-                        wrapper.dataset.thinkStartTime = String(thinkTimings[0].start);
-                    }
-                    if (thinkTimings.length > 0 && thinkTimings[thinkTimings.length - 1].end !== undefined) {
-                        wrapper.dataset.thinkEndTime = String(thinkTimings[thinkTimings.length - 1].end);
-                    }
-
-                    const messageDiv = wrapper.querySelector('.message') as HTMLElement;
-                    if(messageDiv) {
-                        messageDiv.dataset.originalContent = JSON.stringify(stream.buffer);
-                    }
-                    const wasAtBottom = dom.messagesDiv && isScrolledToBottom(dom.messagesDiv);
-                    scheduleRender(message.id);
-                    if (wasAtBottom && dom.messagesDiv) {
-                        requestAnimationFrame(() => scrollMessagesToBottom(dom.messagesDiv));
-                    }
+                    // Token-rate path: NEVER scan or touch the DOM here. Chunks are
+                    // queued and drained by flushPendingChunks() at ~25 fps.
+                    const pending = pendingChunkBuffers.get(message.id) || { buffer: '', thinkScannedAt: null };
+                    pending.buffer += message.chunk;
+                    pendingChunkBuffers.set(message.id, pending);
+                    scheduleChunkFlush();
                 }
                 break;
             case 'finalizeMessage':
@@ -184,6 +240,9 @@ export async function handleExtensionMessage(event: MessageEvent) {
                         if (stream.timer) clearTimeout(stream.timer);
                         delete state.streamingMessages[message.id];
                     }
+                    // Drop any queued-but-unflushed tail: finalContent is authoritative.
+                    pendingChunkBuffers.delete(message.id);
+                    streamActivityActivated.delete(message.id);
 
                     // Do NOT prematurely force setGeneratingState(false) here.
                     // Subsequent pipeline steps (agent turns, tool executions, audits) may still be running.
@@ -631,6 +690,29 @@ export async function handleExtensionMessage(event: MessageEvent) {
                     });
                 }
                 break;
+            case 'showContinueButton':
+                {
+                    const wrapper = document.querySelector(`.message-wrapper[data-message-id='${message.messageId}']`) as HTMLElement | null;
+                    if (!wrapper) break;
+                    wrapper.querySelector('.lollms-continue-turn-btn')?.remove();
+                    const btn = document.createElement('button');
+                    btn.type = 'button';
+                    btn.className = 'code-action-btn apply-btn lollms-continue-turn-btn';
+                    btn.style.cssText = 'margin-top:10px; height:28px; font-size:11.5px; font-weight:600; padding:0 16px; display:inline-flex; align-items:center; gap:6px; background:var(--vscode-charts-orange,#e08a2e) !important; color:#fff !important;';
+                    btn.innerHTML = '<i class="codicon codicon-debug-continue"></i> Continue Generation';
+                    btn.title = `Turn ended without an explicit end tag${message.reason ? ' (' + message.reason + ')' : ''}. Click to force the LLM to continue.`;
+                    btn.onclick = () => {
+                        btn.disabled = true;
+                        btn.innerHTML = '<div class="spinner" style="border-color: rgba(255,255,255,0.35); border-top-color: #ffffff;"></div> Continuing...';
+                        vscode.postMessage({ command: 'continueGeneration', messageId: message.messageId });
+                    };
+                    const body = (wrapper.querySelector('.message-body') as HTMLElement) || wrapper;
+                    body.appendChild(btn);
+                }
+                break;
+            case 'clearContinueButtons':
+                document.querySelectorAll('.lollms-continue-turn-btn').forEach(el => el.remove());
+                break;
             case 'collapseLibrarianMessages':
                 collapseAllLibrarianMessages();
                 break;
@@ -961,6 +1043,9 @@ export async function handleExtensionMessage(event: MessageEvent) {
                             applyBtn.title = isApplied ? 'Successfully applied' : (isPatch ? 'Review Diff & Apply Patch' : 'Apply File Content');
                         }
                     });
+                }
+                if (message.isGenerating) {
+                    document.querySelectorAll('.lollms-continue-turn-btn').forEach(el => el.remove());
                 }
                 // Forward flags to the UI renderer
                 setGeneratingState(
@@ -2094,6 +2179,10 @@ export async function handleExtensionMessage(event: MessageEvent) {
                 if (message.currentModel) {
                     state.currentModelName = message.currentModel;
                 }
+                if (message.defaultModel) {
+                    // Persist the config-level default model so the wizard can prioritize it.
+                    (state as any).defaultModelName = message.defaultModel;
+                }
                 const incomingModels = Array.isArray(message.models) ? message.models : [];
                 const existingModels = Array.isArray((state as any).models) ? (state as any).models : [];
                 const models = (incomingModels.length === 0 && message.preserveOnEmpty && existingModels.length > 0)
@@ -2112,19 +2201,48 @@ export async function handleExtensionMessage(event: MessageEvent) {
 
                     serverGroups.forEach((modelsInServer, serverName) => {
                         const optGroup = document.createElement('optgroup');
-                        optGroup.label = `🖥️ ${serverName} (${modelsInServer.length})`;
+                        // Native <select> cannot render SVG; use clean plain-text labels (no emojis).
+                        optGroup.label = `${serverName} (${modelsInServer.length})`;
                         modelsInServer.forEach((m: any) => {
                             const option = document.createElement('option');
                             option.value = m.id;
                             option.dataset.hasVision = m.hasVision ? 'true' : 'false';
-                            const eyePrefix = m.hasVision ? '👁️ ' : '';
                             const rawName = m.id.includes('::') ? m.id.split('::')[1] : m.id;
-                            option.textContent = eyePrefix + rawName;
+                            option.textContent = rawName;
                             optGroup.appendChild(option);
                         });
                         dom.modelSelector.appendChild(optGroup);
                     });
-                    dom.modelSelector.value = message.currentModel || '';
+                    // Robust value assignment: prefer an exact match, then a case-insensitive
+                    // raw-name match, then finally the config default (never silently fall back to
+                    // the first option when the active model is temporarily unavailable).
+                    const normalizeModelKey = (v: string): string => {
+                        const raw = String(v || '');
+                        const idx = raw.indexOf('::');
+                        return (idx >= 0 ? raw.substring(idx + 2) : raw).toLowerCase().trim();
+                    };
+                    const targetVal = message.currentModel || '';
+                    const allOptions = Array.from(dom.modelSelector.options);
+                    let chosenValue = '';
+                    if (targetVal) {
+                        const exact = allOptions.find(o => o.value === targetVal);
+                        if (exact) {
+                            chosenValue = exact.value;
+                        } else {
+                            const wantedRaw = normalizeModelKey(targetVal);
+                            const rawMatch = allOptions.find(o => normalizeModelKey(o.value) === wantedRaw);
+                            if (rawMatch) chosenValue = rawMatch.value;
+                        }
+                    }
+                    if (!chosenValue && (state as any).defaultModelName) {
+                        const wantedDefault = normalizeModelKey((state as any).defaultModelName);
+                        const defMatch = allOptions.find(o => normalizeModelKey(o.value) === wantedDefault);
+                        if (defMatch) chosenValue = defMatch.value;
+                    }
+                    if (!chosenValue && allOptions.length > 0) {
+                        chosenValue = allOptions[0].value;
+                    }
+                    dom.modelSelector.value = chosenValue;
 
                     import('./ui.js').then(ui => {
                         if (typeof (ui as any).populateRepairModelSelect === 'function') {
@@ -2151,11 +2269,13 @@ export async function handleExtensionMessage(event: MessageEvent) {
                 if (dom.personalitySelector) {
                     dom.personalitySelector.value = message.currentPersonalityId;
                 }
-                // Refresh wizard select if modal is open
-                if (dom.wizardModal.classList.contains('visible') && dom.wizardPersonality) {
-                    dom.wizardPersonality.innerHTML = state.personalities.map(p => 
-                        `<option value="${p.id}" ${p.id === state.currentPersonalityId ? 'selected' : ''}>${p.name}</option>`
-                    ).join('');
+                // Refresh wizard persona dropdown if modal is open
+                if (dom.wizardModal.classList.contains('visible')) {
+                    import('./ui.js').then(ui => {
+                        if (typeof (ui as any).populateWizardPersonalitySelect === 'function') {
+                            (ui as any).populateWizardPersonalitySelect();
+                        }
+                    });
                 }
                 updateBadges();
                 break;

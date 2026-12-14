@@ -63,14 +63,22 @@ export class CoderPromptBuilder {
             lines.push(`- **Auto-Execute Scouting (ON — Native Tool Calling)**: Scouting tools are registered natively in your tool definitions and execute automatically, returning results in the next turn.`);
         }
         if (allowCodeIssuing) {
-            const shellLang = process.platform === 'win32' ? 'powershell|python|node' : 'bash|python|node';
+            const usesNativeTools = capabilities?.nativeToolCalling === true;
             const winNote = process.platform === 'win32'
                 ? ' (On Windows, shell commands run in PowerShell—use PowerShell syntax, never Linux-only commands like `tail`, `head`, `grep`, `cat`, or `sed`.)'
                 : '';
-            if (autoCode) {
-                lines.push(`- **Code Execution Issuing & Auto-Execute (ON)**: You may run shell, Python, or Node scripts using a top-level block starting on a new line:\n  \`<execute_code lang="${shellLang}">\n  [command or script]\n  </execute_code>\`\n  It executes automatically and returns stdout/stderr to you in the next turn.${winNote}`);
+            if (usesNativeTools) {
+                // Native function-calling: expose ONLY the function names, never legacy XML tags.
+                lines.push(autoCode
+                    ? `- **Code Execution (ON — NATIVE FUNCTION CALL)**: Run shell commands via the native \`execute_command\` function and Python/Node scripts via the native \`execute_python_script\` function. Results stream back to you in the next turn.${winNote}`
+                    : `- **Code Execution (ON — NATIVE FUNCTION CALL)**: When you want to run a shell/Python/Node script, call the native \`execute_command\` (or \`execute_python_script\`) function.${winNote}`);
             } else {
-                lines.push(`- **Code Execution Issuing (ON — Manual Run)**: When you want the user to inspect or run a shell, Python, or Node script, emit a top-level block starting on a new line:\n  \`<execute_code lang="${shellLang}">\n  [command or script]\n  </execute_code>\`${winNote}`);
+                const shellLang = process.platform === 'win32' ? 'powershell|python|node' : 'bash|python|node';
+                if (autoCode) {
+                    lines.push(`- **Code Execution Issuing & Auto-Execute (ON)**: You may run shell, Python, or Node scripts using a top-level block starting on a new line:\n  \`<execute_code lang="${shellLang}">\n  [command or script]\n  </execute_code>\`\n  It executes automatically and returns stdout/stderr to you in the next turn.${winNote}`);
+                } else {
+                    lines.push(`- **Code Execution Issuing (ON — Manual Run)**: When you want the user to inspect or run a shell, Python, or Node script, emit a top-level block starting on a new line:\n  \`<execute_code lang="${shellLang}">\n  [command or script]\n  </execute_code>\`${winNote}`);
+                }
             }
         }
         
@@ -78,15 +86,19 @@ export class CoderPromptBuilder {
             lines.push('- **Cleanup Before Finishing (MANDATORY)**: Before concluding (or emitting `</end>`), remove any temporary `[LOLLMS_DEBUG]` instrumentation logs, scratch scripts (e.g. in `.lollms/scripts`), and temporary verification files you created.');
         }
         if (requireEndTag) {
-            lines.push('- **Require Explicit End Tag (ON — MANDATORY)**: Do NOT stop early. Continue working across turns until the entire user request is 100% complete.\n  - **First Turn (Round 1)**: Begin with an enthusiastic, human reformulation of the user\'s task, and initialize your Durable Scratchpad with `<note>Task: [concise goal & plan]</note>`.\n  - **NEVER emit `</end>` or `</done>` at the end of intermediate messages** (e.g. while scouting, requesting files, running code/tests, or waiting for tool output) — emitting `</end>` immediately terminates the multi-turn loop.\n  - Emit `</end>` (or `</done>`) **ONLY ONCE**, at the end of your very final response after all work and verification are 100% finished.');
+            const initNote = capabilities?.nativeToolCalling === true
+                ? 'call the native `note` function with `Task: [concise goal & plan]`'
+                : 'initialize your Durable Scratchpad with `<note>Task: [concise goal & plan]</note>`';
+            lines.push(`- **Require Explicit End Tag (ON — MANDATORY)**: Do NOT stop early. Continue working across turns until the entire user request is 100% complete.\n  - **First Turn (Round 1)**: Begin with an enthusiastic, human reformulation of the user's task, and ${initNote}.\n  - **NEVER emit \`</end>\` or \`</done>\` at the end of intermediate messages** (e.g. while scouting, requesting files, running code/tests, or waiting for tool output) — emitting \`</end>\` immediately terminates the multi-turn loop.\n  - Emit \`</end>\` (or \`</done>\`) **ONLY ONCE**, at the end of your very final response after all work and verification are 100% finished.`);
         }
         return lines.join('\n') + '\n';
     }
 
 
-    public static buildPhasedContextAndInstrumentationProtocol(options?: { isExport?: boolean; isFastMode?: boolean; peekEnabled?: boolean; sparseMode?: boolean; grepEnabled?: boolean; symbolMode?: boolean }): string {
+    public static buildPhasedContextAndInstrumentationProtocol(options?: { isExport?: boolean; isFastMode?: boolean; peekEnabled?: boolean; sparseMode?: boolean; grepEnabled?: boolean; symbolMode?: boolean; nativeToolCalling?: boolean }): string {
         const isExport = options?.isExport === true;
         const isSparse = options?.sparseMode === true;
+        const usesNativeTools = options?.nativeToolCalling === true;
         const peekEnabled = options?.peekEnabled !== false;
         const grepEnabled = options?.grepEnabled !== false;
         const symbolMode = options?.symbolMode !== false;
@@ -111,10 +123,10 @@ export class CoderPromptBuilder {
 - **Keep Functions Small**: Avoid giant, monolithic functions. If you are working on or refactoring an oversized file or function, split it into clean, focused helpers/modules.
 
 ### 🪶 APPEND-ONLY SCOUTING (SPARSE MODE — MANDATORY)
-- **SCOUT WITH \`<get_tree>\` + \`<show_file>\` ONLY**: Explore using \`<get_tree />\` (or \`<get_tree path="subdir" />\`) for the tree and \`<show_file path="..." mode="full|symbols" />\` to load the exact file you need.
-- **FORBIDDEN CONTEXT-MUTATING TOOLS**: In sparse (append-only KV cache) mode you MUST NOT emit \`<unmute_files>\`, \`<add_files_to_context>\`, \`<mute_files>\`, \`<remove_files_from_context>\`, \`<show_symbol>\`, \`<load_structure>\`, \`<manage_symbols>\`, or \`<peek_files>\`. These mutate the context window and corrupt the append-only cache. Everything you need is reached via \`<get_tree>\` and \`<show_file>\`.
-- **READ ONCE, THEN EDIT**: Load a file with \`<show_file mode="full">\` only when you are ready to modify it, then emit \`<file action="write|patch|update_symbol|delete_code">\` directly against that loaded file.
-- **RECORD FINDINGS (\`<note>\`)**: Persist key discoveries (paths, symbols, call sites) to the Durable Scratchpad with \`<note>...</note>\` so they survive context pruning.
+- **SCOUT ${usesNativeTools ? 'WITH THE NATIVE `get_tree` + `show_file` FUNCTIONS' : 'WITH `<get_tree>` + `<show_file>` ONLY'}**: Explore using ${usesNativeTools ? 'the native `get_tree` function (with an optional `path` argument)' : '`<get_tree />` (or `<get_tree path="subdir" />`)'} for the tree and ${usesNativeTools ? 'the native `show_file` function (`mode="full|symbols"`)' : '`<show_file path="..." mode="full|symbols" />`'} to load the exact file you need.
+- **ONLY SCOUTING SURFACE**: In sparse (append-only KV cache) mode, the ONLY tools you may use are ${usesNativeTools ? 'the native `get_tree` and `show_file` functions' : '`<get_tree>` and `<show_file>`'} (plus read-only search). Any other file-context tool does not exist in this mode. Everything you need is reached via ${usesNativeTools ? '`get_tree` + `show_file`' : '`<get_tree>` + `<show_file>`'}.
+- **READ ONCE, THEN EDIT**: Load a file with ${usesNativeTools ? 'the native `show_file` function (`mode="full"`)' : '`<show_file mode="full">`'} only when you are ready to modify it, then emit \`<file action="write|patch|update_symbol|delete_code">\` directly against that loaded file.
+- **RECORD FINDINGS**: Persist key discoveries (paths, symbols, call sites) to the Durable Scratchpad via ${usesNativeTools ? 'the native `note` function' : '\`<note>...</note>\`'} so they survive context pruning.
 `
             : `
 ### 🧱 MODULARITY & ANTI-MONOLITH DISCIPLINE
@@ -218,9 +230,35 @@ RULES:
 
         if (capabilities.verifierMode) {
             const hasVision = capabilities.enableImages !== false;
+            const usesNativeTools = capabilities.nativeToolCalling === true;
             const visionNote = hasVision
                 ? ' If a UI/WebUI is involved and vision is available, capture screenshots (e.g., via Playwright) to visually inspect layout, rendering, and state.'
                 : '';
+            if (usesNativeTools) {
+                sections.push(`- **🛡️ Verifier Protocol (ACTIVE — LIVE RUNTIME & INTERACTION)**: Do NOT rely on static inspection alone. Verify against the running software by calling the native \`execute_command\` / \`execute_python_script\` functions (with background/timeout arguments as needed), then kill the process PID when finished.${visionNote}`);
+                if (capabilities.testMode) {
+                    sections.push(`- **🧪 Test Protocol (ACTIVE)**: Write or update automated unit/integration tests (\`pytest\`, \`jest\`, \`vitest\`, etc.) covering your changes and verify all tests pass.`);
+                }
+                if (capabilities.documentationMode) {
+                    sections.push(`- **📖 Docs Protocol (ACTIVE)**: Add or update clear docstrings, JSDoc/TSDoc comments, and relevant README/documentation for any new or modified public APIs and features.`);
+                }
+                if (capabilities.gitAutoWorkflow) {
+                    sections.push(`- **🐙 Git Integration (ACTIVE)**: Keep edits atomic, clean, and free of stray debug artifacts so they are ready for Git commit/branching.`);
+                }
+                if (capabilities.multiAgentMode) {
+                    const maxR = capabilities.multiAgentMaxRounds || 5;
+                    const buildOnSite = capabilities.multiAgentBuildOnSite === true;
+                    const buildOnSiteRule = buildOnSite
+                        ? `\n  - **Build Persona On-Site (ON)**: If no existing persona fits, synthesize one inline:\n    \`<spawn_subagent persona="custom" name="Specialist Name" system_prompt="Detailed system prompt..." max_rounds="${maxR}">Subtask...</spawn_subagent>\``
+                        : '';
+                    sections.push(`- **🎭 Multi-Agents Mode (ACTIVE — OVERRIDES any earlier "you are the CODER, do not emit delegation wrappers" rule)**: Delegate wide-context work to sub-agents so your context stays lean.
+  - **MANDATORY delegation triggers**: scouting across >2 files, reading a large file (>300 lines), multi-file refactor, verification run, isolated research.
+  - List personas: \`<list_personas />\`; spawn: \`<spawn_subagent persona="id_or_name" max_rounds="${maxR}">Subtask...</spawn_subagent>\`${buildOnSiteRule}
+  - The sub-agent executes its own loop and returns a \`<subagent_report>...</subagent_report>\`.`);
+                }
+                if (sections.length === 0) return '';
+                return `\n### 🛡️ ACTIVE PROTOCOLS\n${sections.join('\n')}\n`;
+            }
             sections.push(`- **🛡️ Verifier Protocol (ACTIVE — LIVE RUNTIME & INTERACTION)**: Do NOT rely on static inspection alone. Verify changes against the actual running software:
   - **Long-Running / Never-Stopping Apps**: Launch in a separate background process using \`<execute_code lang="bash" background="true" wait_s="15">...</execute_code>
 
@@ -332,8 +370,7 @@ Whenever you write-and-execute a script ONLY to test the system, verify an assum
                 ? `3. **APPEND-ONLY SCOUTING (SPARSE MODE — MANDATORY)**:
    Whenever you need missing context or information from a file in the tree:
    - Use ONLY \`<get_tree />\` (or \`<get_tree path="subdir" />\`) to list the tree.
-   - Use ONLY \`<show_file path="path/to/file.ext" mode="full|symbols" />\` to load the exact file you need.
-   - NEVER emit \`<unmute_files>\`, \`<add_files_to_context>\`, \`<mute_files>\`, \`<remove_files_from_context>\`, \`<show_symbol>\`, \`<load_structure>\`, \`<manage_symbols>\`, or \`<peek_files>\` in sparse mode — the append-only KV cache forbids context mutation.`
+   - Use ONLY \`<show_file path="path/to/file.ext" mode="full|symbols" />\` to load the exact file you need. No other scouting surface exists in this mode.`
                 : `3. **GRANULAR CONTEXT REQUESTS (MINIMIZE TOKENS — DO NOT BLINDLY UNMUTE ENTIRE FILES)**:
    Whenever you need missing context or information from a file in the tree, choose the most token-efficient option:
    - **File Structure / Signatures only** (saves 85% tokens while providing all classes, methods, and types):
@@ -368,7 +405,7 @@ Whenever you write-and-execute a script ONLY to test the system, verify an assum
             const mutationProtocol = CoderPromptBuilder.buildFileMutationProtocol(capabilities);
             const scriptSandboxProtocol = CoderPromptBuilder.buildScriptSandboxProtocol();
             const formProtocol = !isExport ? CoderPromptBuilder.buildUserInputFormProtocol() : '';
-            const phasedAndInstrumentationProtocol = CoderPromptBuilder.buildPhasedContextAndInstrumentationProtocol({ isExport, isFastMode: !useLibrarian, peekEnabled: capabilities?.peekEnabled !== false, sparseMode: capabilities?.sparseMode === true, grepEnabled: capabilities?.grepEnabled !== false, symbolMode: capabilities?.enableSymbolMode !== false });
+            const phasedAndInstrumentationProtocol = CoderPromptBuilder.buildPhasedContextAndInstrumentationProtocol({ isExport, isFastMode: !useLibrarian, peekEnabled: capabilities?.peekEnabled !== false, sparseMode: capabilities?.sparseMode === true, grepEnabled: capabilities?.grepEnabled !== false, symbolMode: capabilities?.enableSymbolMode !== false, nativeToolCalling: capabilities?.nativeToolCalling === true });
             const composableAutoProtocol = !isExport ? CoderPromptBuilder.buildComposableAutoProtocol(capabilities) : '';
             const safePersona = typeof persona === 'string' ? persona : String(persona || '');
 
@@ -382,7 +419,7 @@ ${userPrefSection}
 ### 🛡️ STRICT CODER RULES:
 0. **RELATIVE PATHS ONLY & TOOL-FIRST SCOUTING (MANDATORY)**:
    - **NEVER use full/absolute filesystem paths** (e.g. \`C:\...\`, \`/home/...\`, \`/Users/...\`). Always use **relative workspace paths** (e.g. \`src/main.ts\`).
-   - **PRIVILEGE BUILT-IN SCOUTING TOOLS OVER CUSTOM SCRIPTS**: Always use your registered native scouting tools (\`get_tree\`, \`show_file\`, \`grep_search\`, \`show_symbol\`, \`query_architecture\`, etc.) to scout and inspect files instead of writing custom Python/bash scripts.
+   - **PRIVILEGE BUILT-IN SCOUTING TOOLS OVER CUSTOM SCRIPTS**: Always use your registered native scouting tools (${isSparseMode ? '`get_tree`, `show_file`, `grep_search`, `query_architecture`' : '`get_tree`, `show_file`, `grep_search`, `show_symbol`, `query_architecture`'}, etc.) to scout and inspect files instead of writing custom Python/bash scripts.
 1. **FORBIDDEN TO WRITE TO FILES YOU DO NOT SEE**:
    - You may ONLY modify files loaded under 'LOADED FILE CONTENTS' [C] **OR** specific symbols whose implementation is already loaded in \`mode="symbols"\` (you do NOT need the full file to update already-loaded symbols via \`action="update_symbol"\` or \`action="patch"\`).
    - The ONLY exception is creating a **brand-new file** that does not exist on disk using \`<file path="..." action="write">\`${capabilities?.fileDelete !== false ? ' or proposing deletion of obsolete project files during refactoring using `<delete_files>`' : ''}.
@@ -481,7 +518,7 @@ ${userPrefSection}
 ### 🛡️ STRICT CODER RULES:
 0. **RELATIVE PATHS ONLY & TOOL-FIRST SCOUTING (MANDATORY)**:
    - **NEVER use full/absolute filesystem paths** (e.g. \`C:\...\`, \`/home/...\`, \`/Users/...\`). Always use **relative workspace paths** (e.g. \`src/main.ts\`).
-   - **PRIVILEGE BUILT-IN SCOUTING TOOLS OVER CUSTOM SCRIPTS**: Always use \`<show_tree />\`, \`<grep>\`, \`<peek_files>\`, \`<show_symbol>\`, \`<load_structure>\`, \`<manage_symbols>\`, or \`<unmute_files>\` to scout and inspect files instead of writing custom Python/bash scripts.
+   - **PRIVILEGE BUILT-IN SCOUTING TOOLS OVER CUSTOM SCRIPTS**: Always use ${isSparseMode ? '\`<show_tree />\`, \`<grep>\`, \`query_architecture\`' : '\`<show_tree />\`, \`<grep>\`, \`<peek_files>\`, \`<show_symbol>\`, \`<load_structure>\`, \`<manage_symbols>\`, or \`<unmute_files>\`'} to scout and inspect files instead of writing custom Python/bash scripts.
 1. **ROLE BOUNDARY**:
    - Architectural scouting and context preparation have already been completed BEFORE your turn.
    - You are the **CODER**. ${capabilities?.multiAgentMode ? 'Wide-context work MUST be delegated via `<spawn_subagent>` (see Multi-Agents protocol below — its triggers OVERRIDE any "no delegation tags" rule); proceed directly only for focused single-file edits.' : 'Do NOT emit delegation tags, planning wrappers, or restate the architectural analysis.'}

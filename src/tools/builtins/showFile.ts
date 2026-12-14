@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import { ToolDefinition, ToolExecutionEnv } from '../tool';
 import { extractSymbolFromDocument } from './showSymbol';
+import { resolveAuthorizedScoutPath } from '../../utils/authorizedScoutRoots';
 
 export type ShowFileMode = 'full' | 'symbols' | 'symbols_expanded';
 
@@ -39,6 +40,12 @@ export const showFileTool: ToolDefinition = {
             type: 'array',
             description: 'List of symbol names (or comma-separated string) to expand with full implementation when using symbols mode (e.g. ["MyClass:myMethod", "helperFunc"]).',
             required: false
+        },
+        {
+            name: 'force',
+            type: 'boolean',
+            description: 'In Sparse Mode, large files are not loaded in full by default to protect the context window. Set force=true to bypass the large-file warning and load the entire file anyway.',
+            required: false
         }
     ],
     async execute(
@@ -51,6 +58,7 @@ export const showFileTool: ToolDefinition = {
             expanded?: string | string[];
             expanded_symbols?: string | string[];
             symbols?: string | string[];
+            force?: boolean | string;
         },
         env: ToolExecutionEnv,
         signal: AbortSignal
@@ -99,7 +107,10 @@ export const showFileTool: ToolDefinition = {
             effectiveMode = 'full';
         }
 
-        const resolution = await env.contextManager.resolveWorkspaceFromPath(rawPath);
+        const scoutRes = resolveAuthorizedScoutPath(rawPath);
+        const resolution = scoutRes
+            ? { folder: undefined, relativePath: scoutRes.absolutePath.replace(/\\/g, '/'), uri: scoutRes.uri }
+            : await env.contextManager.resolveWorkspaceFromPath(rawPath);
         if (!resolution) {
             return { success: false, output: `❌ File not found: '${rawPath}'. Use <get_tree /> to verify the exact path.` };
         }
@@ -118,6 +129,32 @@ export const showFileTool: ToolDefinition = {
         }
 
         const displayPath = resolution.relativePath || rawPath;
+
+        // Sparse Mode large-file guard: when running in Sparse Mode (KV-cache friendly),
+        // loading a huge file in FULL would bloat the context. Warn the LLM instead and
+        // steer it toward grepping, SPARQL/architecture queries, symbols mode, or peeking.
+        const forceRequested = params?.force === true || String(params?.force).toLowerCase() === 'true';
+        if (effectiveMode === 'full' && env.sparseMode === true && !forceRequested) {
+            const LARGE_FILE_TOKEN_THRESHOLD = 8000;
+            const approxBytes = typeof stat.size === 'number' ? stat.size : 0;
+            const approxTokens = approxBytes > 0 ? Math.max(1, Math.ceil(approxBytes / 3.5)) : 0;
+            if (approxBytes > 0 && approxTokens > LARGE_FILE_TOKEN_THRESHOLD) {
+                const approxKb = (approxBytes / 1024).toFixed(1);
+                return {
+                    success: false,
+                    output:
+                        `### ⚠️ LARGE FILE WARNING — \`${displayPath}\` (mode: full, ~${approxKb} KB, ~${approxTokens} tokens)\n` +
+                        `This file is large (~${approxTokens} tokens) and loading it entirely would risk bloating the Sparse Mode context. **No content was loaded.**\n\n` +
+                        `**Recommended alternatives (pick the narrowest that fits your goal):**\n` +
+                        `- 🔍 \`<grep>\` — locate exact keywords, identifiers, or lines so you can load only what you need.\n` +
+                        `- 📊 \`<query_architecture>\` / \`<sparql>\` — query the code graph for classes, functions, and relationships (when enabled).\n` +
+                        `- 🧩 \`<show_file path="${displayPath}" mode="symbols" />\` — signatures and definitions only.\n` +
+                        `- 🎯 \`<show_file path="${displayPath}" mode="symbols" expanded_symbols="Sym1,Sym2" />\` — full implementation of specific symbols only.\n` +
+                        `- 👁️ \`<peek_at_context>\` — small contextual slices (when enabled).\n\n` +
+                        `If you truly need the whole file in context, re-call with \`force\`: \`<show_file path="${displayPath}" mode="full" force="true" />\`.`
+                };
+            }
+        }
         const ext = path.extname(displayPath).toLowerCase().replace(/^\./, '') || 'text';
 
         if (effectiveMode === 'full') {

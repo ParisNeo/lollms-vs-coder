@@ -429,6 +429,10 @@
                             <span id="generating-status-text">Lollms is thinking...</span>
                         </div>
                         <div class="generating-actions-group">
+                            <button id="appendToPipelineButton" class="stop-btn-orange" style="display: none; background: var(--vscode-charts-purple) !important; border-color: var(--vscode-charts-purple) !important; color: white !important;" title="Append this prompt as the next task in the pipeline">
+                                <i class="codicon codicon-run-all"></i>
+                                <span>Append Task</span>
+                            </button>
                             <button id="raiseHandButton" class="stop-btn-orange" style="display: none;" title="Pause agent and give feedback">
                                 <i class="codicon codicon-hand"></i>
                                 <span>Pause</span>
@@ -2554,7 +2558,15 @@
                         <div class="form-group" style="margin: 0;">
                             <label for="wizard-model">Target Model</label>
                             <div style="display: flex; align-items: center; gap: 6px;">
-                                <select id="wizard-model" style="flex: 1; min-width: 0;"></select>
+                                <div class="wz-select" id="wizard-model-select" style="flex: 1; min-width: 0;">
+                                    <button type="button" class="wz-select-trigger" id="wizard-model-trigger">
+                                        <i class="codicon codicon-server-environment wz-select-leading"></i>
+                                        <span class="wz-select-label" id="wizard-model-label">Loading models…</span>
+                                        <i class="codicon codicon-chevron-down wz-select-caret"></i>
+                                    </button>
+                                    <div class="custom-menu wz-select-menu" id="wizard-model-menu"></div>
+                                    <select id="wizard-model" style="display: none;"></select>
+                                </div>
                                 <button type="button" id="wizard-refresh-models-btn" class="code-action-btn secondary-btn" style="height: 34px; width: 34px; padding: 0; justify-content: center; flex-shrink: 0;" title="Refresh models list">
                                     <i class="codicon codicon-refresh"></i>
                                 </button>
@@ -2562,7 +2574,15 @@
                         </div>
                         <div class="form-group" style="margin: 0;">
                             <label for="wizard-personality">Specialist Persona</label>
-                            <select id="wizard-personality" style="width:100%;"></select>
+                            <div class="wz-select" id="wizard-personality-select" style="width: 100%;">
+                                <button type="button" class="wz-select-trigger" id="wizard-personality-trigger">
+                                    <i class="codicon codicon-account wz-select-leading"></i>
+                                    <span class="wz-select-label" id="wizard-personality-label">Loading personas…</span>
+                                    <i class="codicon codicon-chevron-down wz-select-caret"></i>
+                                </button>
+                                <div class="custom-menu wz-select-menu" id="wizard-personality-menu"></div>
+                                <select id="wizard-personality" style="display: none;"></select>
+                            </div>
                         </div>
                     </div>
 
@@ -2877,6 +2897,25 @@
                     if (document.body) {
                         document.body.classList.toggle('has-active-plan', hasActive);
                     }
+                }
+            });
+
+            // Append-to-Pipeline button: only meaningful while generating
+            document.addEventListener('click', function(e) {
+                const target = e.target;
+                if (!target) return;
+                const pipeBtn = target.closest('#appendToPipelineButton');
+                if (pipeBtn) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const input = document.getElementById('messageInput');
+                    const prompt = input ? input.value.trim() : '';
+                    if (!prompt) {
+                        vscode.postMessage({ command: 'showWarning', message: 'Type the next task in the composer, then click Append Task.' });
+                        return;
+                    }
+                    vscode.postMessage({ command: 'appendToPipeline', prompt });
+                    if (input) input.value = '';
                 }
             });
 

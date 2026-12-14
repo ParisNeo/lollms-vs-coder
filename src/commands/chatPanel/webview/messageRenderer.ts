@@ -2534,7 +2534,7 @@ function renderAiderDiff(pre: HTMLElement, rawCode: string, filePath: string, me
 
 
 // ─── EMBEDDED AGENT MODE: round fences (<agent_round>) render inside the SAME answer block ───
-const AGENT_ROUND_RE = /<agent_round\b([^>]*)>([\s\S]*?)<\/agent_round>/gi;
+const AGENT_ROUND_RE = /(?:&lt;|<)agent_round\b([^>]*?)(?:&gt;|>)([\s\S]*?)(?:&lt;\/|<\/)agent_round(?:&gt;|>)/gi;
 
 export interface AgentRoundAttrs {
     type: 'plan' | 'tool' | 'exec' | 'verify' | 'question';
@@ -3404,6 +3404,25 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
             const discComp = stats.discussionComparison || null;
             const objectiveText = typeof stats.objective === 'string' ? stats.objective.trim() : '';
 
+            // Definitive stop reason for this turn (set by the extension host in chatPanel.ts).
+            // Prefer the flat field, then the nested executionSummary copy for older payloads.
+            const rawStopReason = String(stats.stopReason || execSummary?.stopReason || 'unknown');
+            const STOP_REASON_LABELS: Record<string, { label: string; icon: string; color: string }> = {
+                explicit_end_tag: { label: 'Explicit End Tag', icon: 'codicon-pass-filled', color: 'var(--vscode-charts-green)' },
+                clean_stop: { label: 'Natural Completion', icon: 'codicon-check', color: 'var(--vscode-charts-green)' },
+                single_turn: { label: 'Single Turn (Auto-Apply Off)', icon: 'codicon-circle-large-outline', color: 'var(--vscode-charts-blue)' },
+                max_rounds: { label: 'Max Rounds Reached', icon: 'codicon-warning', color: 'var(--vscode-charts-orange)' },
+                form_presented: { label: 'Waiting for Form Answer', icon: 'codicon-comment-discussion', color: 'var(--vscode-charts-blue)' },
+                delete_files_confirmation: { label: 'Waiting for Delete Confirmation', icon: 'codicon-trash', color: 'var(--vscode-charts-orange)' },
+                user_interaction: { label: 'Waiting for User Response', icon: 'codicon-person', color: 'var(--vscode-charts-blue)' },
+                loop_protection: { label: 'Stopped (Loop Protection)', icon: 'codicon-shield', color: 'var(--vscode-charts-purple)' },
+                empty_response: { label: 'Stopped (Empty Responses)', icon: 'codicon-debug-disconnect', color: 'var(--vscode-charts-red)' },
+                multi_phase_plan: { label: 'Multi-Phase Plan', icon: 'codicon-list-ordered', color: 'var(--vscode-charts-purple)' },
+                unknown: { label: 'Unknown', icon: 'codicon-question', color: 'var(--vscode-descriptionForeground)' }
+            };
+            const stopMeta = STOP_REASON_LABELS[rawStopReason] || { label: rawStopReason, icon: 'codicon-circle-outline', color: 'var(--vscode-descriptionForeground)' };
+            const stopReasonChip = `<span style="display:inline-flex; align-items:center; gap:4px; font-size:10.5px;"><i class="codicon ${stopMeta.icon}" style="color:${stopMeta.color};"></i> <span style="opacity:0.85;">Stop Reason:</span> <strong style="color:${stopMeta.color};">${escapeHtml(stopMeta.label)}</strong></span>`;
+
             // --- Turn Statistics: Activity Repartition (Scouting / Coding / Explaining) ---
             let scoutR = 0, codeR = 0, explainR = 0, scoutTok = 0, codeTok = 0, explainTok = 0;
             perRound.forEach((r: any) => {
@@ -3758,7 +3777,8 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
                     `<span><strong>${execSummary.totalApplied || 0}</strong> Patch(es) Applied</span>`,
                     `<span><strong>${execSummary.totalScouting || 0}</strong> Scouting/Tool Action(s)</span>`,
                     execSummary.totalFailed > 0 ? `<span style="color:var(--vscode-charts-red);"><strong>${execSummary.totalFailed}</strong> Failed</span>` : '',
-                    execSummary.stoppedByMaxRounds ? `<span style="color:var(--vscode-charts-orange);">⚠️ Max Rounds Reached (${execSummary.maxRoundsLimit})</span>` : ''
+                    execSummary.stoppedByMaxRounds ? `<span style="color:var(--vscode-charts-orange);">⚠️ Max Rounds Reached (${execSummary.maxRoundsLimit})</span>` : '',
+                    stopReasonChip
                 ].filter(Boolean).join(' · ') : '';
 
                 summaryPaneHtml = `
@@ -3772,6 +3792,79 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
                 </div>`;
             }
 
+            // ── Dedicated Stop Reason Tab ──────────────────────────────────────
+            // Human-friendly explanation per stop reason, so operators can diagnose turns without the raw enum.
+            const STOP_REASON_DESCRIPTIONS: Record<string, string> = {
+                explicit_end_tag: 'The model finished its work and emitted the explicit end tag (</end>), signaling the turn is complete.',
+                clean_stop: 'The turn naturally concluded after all discovered actions were applied.',
+                single_turn: 'Auto Mode / auto-apply is disabled; the turn only ran a single round.',
+                max_rounds: 'The turn reached the maximum auto-mode rounds before completing. Increase the round limit or split the task into smaller phases.',
+                form_presented: 'A form was rendered for the user; the turn is paused until the form is answered.',
+                delete_files_confirmation: 'A delete-files confirmation was surfaced; the turn is paused pending user approval.',
+                user_interaction: 'The turn is waiting for a user response before proceeding.',
+                loop_protection: 'The turn was halted by loop protection to prevent an infinite cycle of repeated actions.',
+                empty_response: 'The model returned consecutive empty responses; the turn was stopped to avoid an empty feedback loop.',
+                multi_phase_plan: 'A multi-phase execution plan was produced and the turn yielded for phased execution.',
+                unknown: 'No definitive stop reason was recorded for this turn.'
+            };
+            const stopDescription = STOP_REASON_DESCRIPTIONS[rawStopReason] || 'No description available for this stop reason.';
+            const hitCapFlag = hitCap || rawStopReason === 'max_rounds' || execSummary?.stoppedByMaxRounds === true;
+            const stopSuggestion = rawStopReason === 'max_rounds'
+                ? 'Consider raising the auto-mode round limit in settings, or break the task into smaller sub-tasks.'
+                : rawStopReason === 'empty_response'
+                ? 'The model may have hit a provider issue. Check the model connection, retry, or reduce the context size.'
+                : rawStopReason === 'loop_protection'
+                ? 'Inspect the round log for repeated scouting actions that kept failing, and correct the root cause before re-running.'
+                : (rawStopReason === 'form_presented' || rawStopReason === 'delete_files_confirmation' || rawStopReason === 'user_interaction')
+                ? 'This is an expected pause — interact with the form/confirmation card that was surfaced above to continue.'
+                : '';
+            const stopRelRatioPct = relTotal > 0 ? Math.round((okTotal / relTotal) * 100) : 0;
+            const stopPaneHtml = `
+                    <div class="stats-tab-pane stats-pane-stop" style="display:none; flex-direction:column; gap:10px;">
+                        <div style="padding:18px 20px; border-radius:10px; background:linear-gradient(135deg, rgba(0,0,0,0.18), rgba(0,0,0,0.06)); border:2px solid ${stopMeta.color}; display:flex; align-items:center; gap:18px; flex-wrap:wrap;">
+                            <div style="width:56px; height:56px; border-radius:50%; background:${stopMeta.color}; display:flex; align-items:center; justify-content:center; flex-shrink:0;">
+                                <i class="codicon ${stopMeta.icon}" style="font-size:28px; color:#ffffff;"></i>
+                            </div>
+                            <div style="flex:1; min-width:160px;">
+                                <div style="font-size:10px; font-weight:800; letter-spacing:0.5px; text-transform:uppercase; opacity:0.72;">Turn End Reason</div>
+                                <div style="font-size:22px; font-weight:800; color:${stopMeta.color}; line-height:1.2;">${escapeHtml(stopMeta.label)}</div>
+                                <div style="font-size:11px; font-family:var(--vscode-editor-font-family, monospace); opacity:0.65; margin-top:2px;">${escapeHtml(rawStopReason)}</div>
+                            </div>
+                            <div style="display:flex; flex-direction:column; align-items:flex-end; gap:3px; flex-shrink:0;">
+                                <span style="font-size:9px; opacity:0.6; text-transform:uppercase; font-weight:700;">Rounds</span>
+                                <span style="font-size:16px; font-weight:700; font-family:var(--vscode-editor-font-family, monospace);">${roundsUsed} / ${roundLimit}</span>
+                                ${hitCapFlag ? `<span style="font-size:9.5px; color:var(--vscode-charts-orange); font-weight:700;"><i class="codicon codicon-warning"></i> CAP HIT</span>` : ''}
+                            </div>
+                        </div>
+                        <div style="padding:12px 14px; border:1px solid var(--vscode-widget-border); border-radius:6px; background:var(--vscode-sideBar-background);">
+                            <div style="font-size:11px; font-weight:700; margin-bottom:6px;"><i class="codicon codicon-info" style="color:${stopMeta.color};"></i> What This Means</div>
+                            <div style="font-size:12px; line-height:1.5; opacity:0.9;">${escapeHtml(stopDescription)}</div>
+                        </div>
+                        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(140px, 1fr)); gap:8px;">
+                            <div style="padding:10px 12px; border:1px solid var(--vscode-widget-border); border-radius:6px; background:var(--vscode-editor-background);">
+                                <div style="font-size:9.5px; opacity:0.7; text-transform:uppercase; font-weight:700;">Rounds Consumed</div>
+                                <div style="font-size:18px; font-weight:700; color:var(--vscode-charts-purple);">${roundsUsed}</div>
+                                <div style="font-size:9.5px; opacity:0.65;">of ${roundLimit} allowed (${budgetPct}%)</div>
+                            </div>
+                            <div style="padding:10px 12px; border:1px solid var(--vscode-widget-border); border-radius:6px; background:var(--vscode-editor-background);">
+                                <div style="font-size:9.5px; opacity:0.7; text-transform:uppercase; font-weight:700;">Patches Applied</div>
+                                <div style="font-size:18px; font-weight:700; color:var(--vscode-charts-green);">${execSummary?.totalApplied || 0}</div>
+                                <div style="font-size:9.5px; opacity:0.65;">${execSummary?.totalFailed || 0} failed</div>
+                            </div>
+                            <div style="padding:10px 12px; border:1px solid var(--vscode-widget-border); border-radius:6px; background:var(--vscode-editor-background);">
+                                <div style="font-size:9.5px; opacity:0.7; text-transform:uppercase; font-weight:700;">Scouting Actions</div>
+                                <div style="font-size:18px; font-weight:700; color:var(--vscode-charts-blue);">${execSummary?.totalScouting || 0}</div>
+                                <div style="font-size:9.5px; opacity:0.65;">tool/action calls</div>
+                            </div>
+                            <div style="padding:10px 12px; border:1px solid var(--vscode-widget-border); border-radius:6px; background:var(--vscode-editor-background);">
+                                <div style="font-size:9.5px; opacity:0.7; text-transform:uppercase; font-weight:700;">Tool Reliability</div>
+                                <div style="font-size:18px; font-weight:700; color:${failColor};">${relTotal > 0 ? stopRelRatioPct + '%' : '—'}</div>
+                                <div style="font-size:9.5px; opacity:0.65;">${relTotal > 0 ? okTotal + ' ok / ' + failTotal + ' failed' : 'no tool calls'}</div>
+                            </div>
+                        </div>
+                        ${stopSuggestion ? `<div style="padding:12px 14px; border-left:4px solid var(--vscode-charts-blue); background:rgba(0,122,204,0.08); border-radius:6px; font-size:12px; line-height:1.5;"><strong><i class="codicon codicon-lightbulb"></i> Suggestion:</strong> ${escapeHtml(stopSuggestion)}</div>` : ''}
+                    </div>`;
+
             const summaryPieces = [
                 `${stats.rounds} Round(s)`,
                 `${(stats.totalTokens || 0).toLocaleString()} tok (${(stats.totalInputTokens || 0).toLocaleString()} in / ${(stats.totalOutputTokens || 0).toLocaleString()} out)`,
@@ -3784,6 +3877,7 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
             if (discComp) {
                 summaryPieces.push(`Discussion Total: ${(discComp.globalTotalTokens || 0).toLocaleString()} tok`);
             }
+            summaryPieces.push(`Stop: ${stopMeta.label}`);
 
             const detailsId = `harness-stats-${messageId}`;
             let wasOpen = false;
@@ -3792,6 +3886,170 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
                 wasOpen = existingStatsDetails ? existingStatsDetails.open : false;
             } catch {}
 
+            // ─── Patch Ledger: EVERY applied AND failed patch across all rounds, with repair tracking ───
+            interface FlatPatchEntry { round: number; path: string; }
+            interface PatchLedgerEntry { round: number; path: string; status: 'applied' | 'failed' | 'pending'; error?: string; repairedByRound?: number; blockId?: string; }
+            const flatPatches: FlatPatchEntry[] = [];
+            const patchLedger: PatchLedgerEntry[] = [];
+            summaryRounds.forEach((r: any) => {
+                (Array.isArray(r.patchesFailed) ? r.patchesFailed : []).forEach((fp: any) => {
+                    const p = typeof fp === 'string' ? fp : (fp?.filePath || '');
+                    if (!p) return;
+                    patchLedger.push({ round: r.round, path: p, status: 'failed', error: typeof fp === 'object' ? (fp.error || '') : '' });
+                });
+                (Array.isArray(r.patchesApplied) ? r.patchesApplied : []).forEach((fp: any) => {
+                    const p = typeof fp === 'string' ? fp : (fp?.filePath || '');
+                    if (!p) return;
+                    flatPatches.push({ round: r.round, path: p });
+                    patchLedger.push({ round: r.round, path: p, status: 'applied' });
+                });
+            });
+            // Fallback bridge: the host's per-round arrays can be empty even when patches were really
+            // applied (manual Apply buttons / pipeline count-only reports). In that case, rebuild the
+            // ledger from the ACTUAL rendered patch blocks so the tab is never silently missing.
+            // This ALWAYS runs (not only when empty) so earlier rounds are merged in, not dropped.
+            {
+                // Auto-mode creates a NEW assistant message per round (chatPanel.ts), so patches
+                // applied in earlier rounds live in OTHER message bubbles. Scan every message in
+                // the active discussion (ending at this one) — not just the current messageId —
+                // otherwise the ledger silently shows only the last round's patches.
+                try {
+                    const wrappers = Array.from(document.querySelectorAll('.message-wrapper[data-message-id]')) as HTMLElement[];
+                    let stopIdx = wrappers.length - 1;
+                    const selfIdx = wrappers.findIndex(w => w.dataset.messageId === messageId);
+                    if (selfIdx >= 0) stopIdx = selfIdx;
+                    const fallbackRound = Math.max(1, summaryRounds.length || 1);
+                    const seenBlocks = new Set<string>();
+                    // Bound the scan to THIS TURN only: walk back to the last user message so
+                    // patches from earlier turns in the same discussion are never leaked in.
+                    let turnStartIdx = 0;
+                    for (let wi = stopIdx; wi >= 0; wi--) {
+                        const w = wrappers[wi];
+                        if (!w) continue;
+                        if (w.classList.contains('user-message-wrapper') || w.querySelector('.user-message')) {
+                            turnStartIdx = wi + 1;
+                            break;
+                        }
+                    }
+                    for (let wi = turnStartIdx; wi <= stopIdx; wi++) {
+                        const wid = wrappers[wi]?.dataset.messageId || '';
+                        if (!wid) continue;
+                        let domPatches: any[] = [];
+                        try { domPatches = getPatchesForMessage(wid) || []; } catch { continue; }
+                        domPatches.forEach((p: any) => {
+                            const pth = String(p?.path || '').trim();
+                            if (!pth) return;
+                            // Collapse multi-hunk entries of the same block file into a single ledger row.
+                            const dedupeKey = `${p?.blockId || (wid + ':' + pth)}::${pth}`;
+                            if (seenBlocks.has(dedupeKey)) return;
+                            seenBlocks.add(dedupeKey);
+                            const isApplied = !!p?.isApplied;
+                            // Merge: if the host already recorded this file from a per-round array,
+                            // keep that richer entry (real round number) and only add what is missing.
+                            const hostHasPath = patchLedger.some(e => e.status === 'applied' && _pathMatches(e.path, pth));
+                            if (isApplied && hostHasPath) return;
+                            // Unapplied-but-valid blocks are PENDING, never "failed".
+                            patchLedger.push({
+                                round: fallbackRound,
+                                path: pth,
+                                status: isApplied ? 'applied' : 'pending',
+                                blockId: p?.blockId || undefined
+                            });
+                            if (isApplied) flatPatches.push({ round: fallbackRound, path: pth });
+                        });
+                    }
+                } catch { /* DOM bridge is best-effort; never break the stats panel */ }
+            }
+
+            // A failed patch counts as "repaired" when the SAME file applies successfully in a LATER round.
+            patchLedger.filter(e => e.status === 'failed').forEach(entry => {
+                const repaired = patchLedger.find(o => o.status === 'applied' && o.round > entry.round && _pathMatches(o.path, entry.path));
+                if (repaired) entry.repairedByRound = repaired.round;
+            });
+            const _ledgerRank = (s: string) => s === 'failed' ? 0 : (s === 'pending' ? 1 : 2);
+            patchLedger.sort((a, b) => (a.round - b.round) || (_ledgerRank(a.status) - _ledgerRank(b.status)));
+
+            // Visibility guard: the host can report appliedCount > 0 while its per-round path
+            // arrays are empty. Never hide the tab in that case — surface the reported count.
+            const hostReportedApplied = Number(execSummary?.totalApplied) || 0;
+            const hasPatchesTab = patchLedger.length > 0 || hostReportedApplied > 0;
+            const appliedTotal = flatPatches.length || hostReportedApplied;
+            const failedTotal = patchLedger.filter(e => e.status === 'failed').length;
+            const pendingTotal = patchLedger.filter(e => e.status === 'pending').length;
+            const repairedTotal = patchLedger.filter(e => e.status === 'failed' && e.repairedByRound !== undefined).length;
+            let patchesPaneHtml = '';
+            if (hasPatchesTab) {
+                const ledgerRowsHtml = patchLedger.map((entry, idx) => {
+                    const isApplied = entry.status === 'applied';
+                    const isPending = entry.status === 'pending';
+                    const repaired = !isApplied && entry.repairedByRound !== undefined;
+                    const safePathAttr = escapeHtml(entry.path).replace(/"/g, '&quot;');
+                    const displayPath = escapeHtml(entry.path);
+                    const cleanPath = entry.path.includes(':') && !/^[a-zA-Z]:[\\/]/.test(entry.path) ? entry.path.split(':')[0] : entry.path;
+                    const cleanPathAttr = escapeHtml(cleanPath).replace(/"/g, '&quot;');
+                    const rowBorder = !isApplied && !repaired
+                        ? (isPending ? 'var(--vscode-widget-border)' : 'var(--vscode-charts-red)')
+                        : (!isApplied ? 'var(--vscode-charts-blue)' : 'var(--vscode-widget-border)');
+
+                    const statusIcon = isApplied
+                        ? '<i class="codicon codicon-pass-filled" style="color:var(--vscode-charts-green); font-size:13px;"></i>'
+                        : (isPending
+                            ? '<i class="codicon codicon-circle-large-outline" style="color:var(--vscode-descriptionForeground); font-size:13px;"></i>'
+                            : (repaired
+                                ? '<i class="codicon codicon-check" style="color:var(--vscode-charts-blue); font-size:13px;"></i>'
+                                : '<i class="codicon codicon-error" style="color:var(--vscode-charts-red); font-size:13px;"></i>'));
+                    const statusPill = isApplied
+                        ? '<span style="font-size:9.5px; font-weight:700; color:var(--vscode-charts-green); background:rgba(46,204,113,0.12); border:1px solid rgba(46,204,113,0.35); border-radius:10px; padding:1px 7px; white-space:nowrap; flex-shrink:0;">✓ Applied</span>'
+                        : (isPending
+                            ? '<span style="font-size:9.5px; font-weight:700; color:var(--vscode-descriptionForeground); background:rgba(128,128,128,0.12); border:1px solid rgba(128,128,128,0.35); border-radius:10px; padding:1px 7px; white-space:nowrap; flex-shrink:0;">◷ Pending</span>'
+                            : (repaired
+                                ? `<span style="font-size:9.5px; font-weight:700; color:var(--vscode-charts-blue); background:rgba(52,152,219,0.12); border:1px solid rgba(52,152,219,0.35); border-radius:10px; padding:1px 7px; white-space:nowrap; flex-shrink:0;">↻ Repaired in R${entry.repairedByRound}</span>`
+                                : '<span style="font-size:9.5px; font-weight:700; color:var(--vscode-charts-red); background:rgba(231,76,60,0.12); border:1px solid rgba(231,76,60,0.35); border-radius:10px; padding:1px 7px; white-space:nowrap; flex-shrink:0;">✗ Failed</span>'));
+
+                    return `
+                    <div class="patch-ledger-row" data-patch-path="${safePathAttr}" data-patch-round="${entry.round}" data-patch-idx="${idx}" data-patch-status="${entry.status}"
+                         style="display:flex; align-items:center; gap:8px; padding:6px 10px; border:1px solid ${rowBorder}; border-radius:4px; background:var(--vscode-editor-background);">
+                        <button type="button" class="patch-ledger-undo-btn" data-path="${safePathAttr}" data-round="${entry.round}" data-block-id="${escapeHtml(entry.blockId || '')}" title="Undo this applied patch"
+                                style="width:22px; height:22px; padding:0; flex-shrink:0; display:inline-flex; align-items:center; justify-content:center; border:1px solid var(--vscode-widget-border); border-radius:4px; background:transparent; cursor:${isApplied ? 'pointer' : 'not-allowed'}; opacity:${isApplied ? '0.9' : '0.3'};" ${isApplied ? '' : 'disabled'}>
+                            <i class="codicon codicon-discard" style="font-size:12px; color:${isApplied ? 'var(--vscode-charts-red)' : 'var(--vscode-descriptionForeground)'};"></i>
+                        </button>
+                        <span style="display:inline-flex; align-items:center; flex-shrink:0;">${statusIcon}</span>
+                        <span style="font-size:9.5px; opacity:0.6; font-weight:700; min-width:26px; flex-shrink:0;">R${entry.round}</span>
+                        <a href="#" class="patch-file-link" data-path="${cleanPathAttr}" title="Open ${cleanPathAttr} in editor"
+                           style="flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--vscode-textLink-foreground); text-decoration:none; font-family:var(--vscode-editor-font-family); font-size:11px; cursor:pointer;">${displayPath}</a>
+                        ${statusPill}
+                        <button type="button" class="icon-btn patch-jump-btn" data-path="${safePathAttr}" data-block-id="${escapeHtml(entry.blockId || '')}" title="Jump to this patch's position in the chat"
+                                style="width:22px; height:22px; padding:0; flex-shrink:0; opacity:0.8;">
+                            <i class="codicon codicon-link-external" style="font-size:12px; color:var(--vscode-textLink-foreground);"></i>
+                        </button>
+                    </div>${!isApplied && entry.error ? `<div style="font-size:10px; color:var(--vscode-charts-red); opacity:0.85; padding:0 10px 6px 58px; word-break:break-word; font-family:var(--vscode-editor-font-family);">${escapeHtml(entry.error)}</div>` : ''}`;
+                }).join('');
+
+                patchesPaneHtml = `
+                <div class="stats-tab-pane stats-pane-patches" style="display:none; flex-direction:column; gap:8px;">
+                    <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 12px; border:1px solid var(--vscode-widget-border); border-radius:6px; background:var(--vscode-sideBar-background); flex-wrap:wrap;">
+                        <div style="font-size:11.5px; font-weight:700; display:flex; flex-direction:column; gap:3px;">
+                            <span><i class="codicon codicon-diff-multiple" style="color:var(--vscode-charts-blue);"></i> Patch Ledger (${patchLedger.length} entr${patchLedger.length !== 1 ? 'ies' : 'y'})</span>
+                            <span style="font-size:9.5px; opacity:0.7; font-weight:normal; display:flex; gap:10px; flex-wrap:wrap;">
+                                <span style="color:var(--vscode-charts-green);">✓ ${appliedTotal} applied</span>
+                                ${failedTotal > 0 ? `<span style="color:var(--vscode-charts-red);">✗ ${failedTotal} failed</span>` : ''}
+                                ${pendingTotal > 0 ? `<span style="color:var(--vscode-descriptionForeground);">◷ ${pendingTotal} pending</span>` : ''}
+                                ${repairedTotal > 0 ? `<span style="color:var(--vscode-charts-blue);">↻ ${repairedTotal} auto-repaired</span>` : ''}
+                            </span>
+                        </div>
+                        <button type="button" class="code-action-btn secondary-btn patch-undo-last-btn"
+                                style="height:24px; font-size:10.5px; padding:0 10px; border-color:var(--vscode-charts-red); color:var(--vscode-charts-red);">
+                            <i class="codicon codicon-discard"></i> Undo Last Patch
+                        </button>
+                    </div>
+                    <div style="display:flex; flex-direction:column; gap:4px; max-height:420px; overflow-y:auto;">
+                        ${ledgerRowsHtml || `<div style="padding:12px; border:1px dashed var(--vscode-widget-border); border-radius:6px; font-size:11px; line-height:1.5; opacity:0.85;">
+                            <div style="font-weight:700; margin-bottom:4px;"><i class="codicon codicon-info" style="color:var(--vscode-charts-blue);"></i> ${hostReportedApplied} patch(es) applied this turn</div>
+                            <div style="opacity:0.8;">The harness reported <strong>${hostReportedApplied}</strong> applied patch(es), but no matching patch block was found in this message's DOM — so per-file rows cannot be listed. Scroll the message above to review the applied code blocks directly.</div>
+                        </div>`}
+                    </div>
+                </div>`;
+            }
 
             statsSlot.innerHTML = `
             <details class="harness-stats-collapsible" id="${detailsId}" ${wasOpen ? 'open' : ''} style="margin-top:8px; border:1px solid var(--vscode-widget-border); border-radius:6px; background:var(--vscode-editor-background);">
@@ -3802,7 +4060,9 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
                     <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
                         <button type="button" class="code-action-btn apply-btn stats-tab-btn" data-tab="charts" style="height:22px; font-size:10px; padding:0 8px;">📊 Charts &amp; Tokens</button>
                         ${hasSummaryTab ? `<button type="button" class="code-action-btn secondary-btn stats-tab-btn" data-tab="summary" style="height:22px; font-size:10px; padding:0 8px;">📋 Summary &amp; Rounds</button>` : ''}
+                        ${hasPatchesTab ? `<button type="button" class="code-action-btn secondary-btn stats-tab-btn" data-tab="patches" style="height:22px; font-size:10px; padding:0 8px;">🧾 Patch Ledger (${patchLedger.length || hostReportedApplied})</button>` : ''}
                         <button type="button" class="code-action-btn secondary-btn stats-tab-btn" data-tab="table" style="height:22px; font-size:10px; padding:0 8px;">📈 Per-Round Table</button>
+                        <button type="button" class="code-action-btn secondary-btn stats-tab-btn" data-tab="stop" style="height:22px; font-size:10px; padding:0 8px; border-color:${stopMeta.color}; color:${stopMeta.color};">🛑 Stop Reason</button>
                         <div style="flex:1;"></div>
                         <button type="button" class="code-action-btn secondary-btn stats-export-md-btn" style="height:22px; font-size:10px; padding:0 8px;"><i class="codicon codicon-markdown"></i> Export MD</button>
                         <button type="button" class="code-action-btn secondary-btn stats-export-html-btn" style="height:22px; font-size:10px; padding:0 8px;"><i class="codicon codicon-code"></i> Export HTML / PDF</button>
@@ -3822,6 +4082,8 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
                         </div>
                     </div>
                     ${summaryPaneHtml}
+                    ${stopPaneHtml}
+                    ${patchesPaneHtml}
                     <div class="stats-tab-pane stats-pane-table" style="display:none; overflow-x:auto;">
                         <table style="width:100%; border-collapse:collapse; font-size:11px; text-align:left;">
                             <thead><tr><th style="padding:4px 8px;">Round</th><th style="padding:4px 8px;">Input</th><th style="padding:4px 8px;">Output</th><th style="padding:4px 8px;">Time</th><th style="padding:4px 8px;">Scout/Patch</th></tr></thead>
@@ -3861,12 +4123,107 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
                     });
                     const chartsEl = statsSlot.querySelector('.stats-pane-charts') as HTMLElement | null;
                     const summaryEl = statsSlot.querySelector('.stats-pane-summary') as HTMLElement | null;
+                    const stopEl = statsSlot.querySelector('.stats-pane-stop') as HTMLElement | null;
                     const tableEl = statsSlot.querySelector('.stats-pane-table') as HTMLElement | null;
+                    const patchesEl = statsSlot.querySelector('.stats-pane-patches') as HTMLElement | null;
                     if (chartsEl) chartsEl.style.display = t === 'charts' ? 'flex' : 'none';
                     if (summaryEl) summaryEl.style.display = t === 'summary' ? 'flex' : 'none';
+                    if (stopEl) stopEl.style.display = t === 'stop' ? 'flex' : 'none';
                     if (tableEl) tableEl.style.display = t === 'table' ? 'block' : 'none';
+                    if (patchesEl) patchesEl.style.display = t === 'patches' ? 'flex' : 'none';
                 };
             });
+
+            // ─── Patch Ledger tab: file links, jump-to-block, per-entry undo, undo-last handlers ───
+            statsSlot.querySelectorAll('.patch-file-link').forEach((link: any) => {
+                link.onclick = (e: MouseEvent) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const p = link.dataset.path;
+                    if (!p) return;
+                    // Open the modified file in the editor...
+                    vscode.postMessage({ command: 'openFile', path: p });
+                    // ...and surface the exact modification position in the chat (patch block).
+                    jumpToPatchInChat(p);
+                };
+            });
+
+            statsSlot.querySelectorAll('.patch-jump-btn').forEach((btn: any) => {
+                btn.onclick = (e: MouseEvent) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const directBlockId = btn.dataset.blockId;
+                    const directEl = directBlockId ? document.getElementById(directBlockId) : null;
+                    if (directEl) {
+                        if (directEl.tagName.toLowerCase() === 'details') (directEl as HTMLDetailsElement).open = true;
+                        directEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                        directEl.classList.add('flash-highlight');
+                        setTimeout(() => directEl.classList.remove('flash-highlight'), 1500);
+                        return;
+                    }
+                    const p = btn.dataset.path;
+                    if (p && !jumpToPatchInChat(p)) {
+                        btn.innerHTML = '<i class="codicon codicon-warning" style="font-size:11px; color:var(--vscode-charts-orange);"></i>';
+                        setTimeout(() => { btn.innerHTML = '<i class="codicon codicon-link-external" style="font-size:12px; color:var(--vscode-textLink-foreground);"></i>'; }, 1200);
+                    }
+                };
+            });
+
+            // Per-entry undo button (front of each ledger row).
+            statsSlot.querySelectorAll('.patch-ledger-undo-btn').forEach((btn: any) => {
+                btn.onclick = (e: MouseEvent) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (btn.disabled) return;
+                    const p = btn.dataset.path;
+                    const directBlockId = btn.dataset.blockId;
+                    let target: { messageId: string; block: HTMLElement } | null = null;
+                    if (directBlockId) {
+                        const el = document.getElementById(directBlockId);
+                        if (el) target = { messageId, block: el };
+                    }
+                    if (!target && p) target = findAppliedPatchBlockForPath(p);
+                    if (!target) {
+                        btn.innerHTML = '<i class="codicon codicon-info" style="font-size:12px; color:var(--vscode-charts-orange);"></i>';
+                        btn.title = 'No applied block for this patch was found in the chat.';
+                        setTimeout(() => { btn.innerHTML = '<i class="codicon codicon-discard" style="font-size:12px; color:var(--vscode-charts-red);"></i>'; btn.title = 'Undo this applied patch'; }, 1400);
+                        return;
+                    }
+                    btn.disabled = true;
+                    btn.innerHTML = '<span class="spinner" style="width:10px; height:10px; border-width:1.5px;"></span>';
+                    try { triggerPatchUndo(target); } catch (err) { console.warn('[patch-ledger] undo failed:', err); }
+                    setTimeout(() => { btn.disabled = false; btn.innerHTML = '<i class="codicon codicon-discard" style="font-size:12px; color:var(--vscode-charts-red);"></i>'; }, 1400);
+                };
+            });
+
+            statsSlot.querySelector('.patch-undo-last-btn')?.addEventListener('click', (e: Event) => {
+                e.preventDefault();
+                e.stopPropagation();
+                const btn = e.currentTarget as HTMLButtonElement;
+                const target = findLastAppliedPatch();
+                if (!target) {
+                    btn.innerHTML = '<i class="codicon codicon-info"></i> Nothing to Undo';
+                    setTimeout(() => { btn.innerHTML = '<i class="codicon codicon-discard"></i> Undo Last Patch'; }, 1500);
+                    return;
+                }
+                btn.disabled = true;
+                btn.innerHTML = '<span class="spinner" style="width:10px; height:10px; border-width:1.5px; margin-right:4px;"></span> Undoing...';
+                try {
+                    triggerPatchUndo(target);
+                } catch (err) {
+                    console.warn('[patch-undo] failed:', err);
+                }
+                setTimeout(() => {
+                    btn.disabled = false;
+                    btn.innerHTML = '<i class="codicon codicon-discard"></i> Undo Last Patch';
+                }, 1400);
+            });
+
+            // Auto-focus the Stop Reason tab if the turn ended abnormally so the user notices why.
+            if (rawStopReason === 'max_rounds' || rawStopReason === 'empty_response' || rawStopReason === 'loop_protection') {
+                const stopBtnAuto = statsSlot.querySelector('.stats-tab-btn[data-tab="stop"]') as HTMLElement | null;
+                if (stopBtnAuto) stopBtnAuto.click();
+            }
 
             // Toggle the inline failure list inside the Tool Reliability card
             statsSlot.querySelector('.stats-list-failures-btn')?.addEventListener('click', (e: Event) => {
@@ -3910,7 +4267,9 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
                     mdSections.push(`- **Global Discussion Total**: ${globalTotal.toLocaleString()} tokens across ${discComp.globalTasksCount || 1} task(s) (${(discComp.globalInputTokens || 0).toLocaleString()} in / ${(discComp.globalOutputTokens || 0).toLocaleString()} out)\n- **Current Task Share of Discussion**: ${sharePct}% (Prior tasks: ${(discComp.priorTotalTokens || 0).toLocaleString()} tokens)\n- **Active Context Occupancy**: ${(discComp.activeContextTokens || 0).toLocaleString()} / ${(discComp.contextWindowSize || 128000).toLocaleString()} tokens`);
                 }
                 if (execSummary) {
-                    mdSections.push(`\n##Y"< Multi-Turn Execution Summary\n- **Patches Applied**: ${execSummary.totalApplied || 0}\n- **Scouting / Tool Actions**: ${execSummary.totalScouting || 0}\n- **Failed Patches**: ${execSummary.totalFailed || 0}${execSummary.stoppedByMaxRounds ? `\n- **Stop Reason**: Max Auto-Mode Rounds Reached (${execSummary.maxRoundsLimit}/${execSummary.maxRoundsLimit})` : ''}`);
+                    mdSections.push(`\n## 📋 Multi-Turn Execution Summary\n- **Patches Applied**: ${execSummary.totalApplied || 0}\n- **Scouting / Tool Actions**: ${execSummary.totalScouting || 0}\n- **Failed Patches**: ${execSummary.totalFailed || 0}\n- **Stop Reason**: ${stopMeta.label} (\`${rawStopReason}\`)${execSummary.stoppedByMaxRounds ? `\n- **Rounds Limit**: Reached ${execSummary.maxRoundsLimit}/${execSummary.maxRoundsLimit}` : ''}`);
+                } else {
+                    mdSections.push(`\n## 📋 Execution Summary\n- **Stop Reason**: ${stopMeta.label} (\`${rawStopReason}\`)`);
                 }
                 if (relTotal > 0) {
                     mdSections.push(`\n## 🛡️ Tool Reliability\n- **Total calls**: ${relTotal}\n- **Succeeded**: ${okTotal} (${Math.round((okTotal / relTotal) * 100)}%)\n- **Failed**: ${failTotal} (${failRatePct}%)\n- **Tool actions**: ${okActions} ok / ${failActions} failed\n- **Patches**: ${okPatchCount} ok / ${failPatchCount} failed`);
@@ -3956,6 +4315,7 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
                         return `<div class="round-card"><h3>Round ${r.round}</h3><ul>${lis.join('') || '<li>Completed</li>'}</ul></div>`;
                     }).join('')
                     : '';
+                const stopBadgeHtml = `<div class="box" style="border-left-color:${stopMeta.color === 'var(--vscode-charts-green)' ? '#2ecc71' : (stopMeta.color === 'var(--vscode-charts-red)' ? '#e74c3c' : (stopMeta.color === 'var(--vscode-charts-orange)' ? '#f39c12' : '#3498db'))};"><strong>🛑 Stop Reason:</strong> ${escapeHtml(stopMeta.label)} <code>(${escapeHtml(rawStopReason)})</code></div>`;
                 const htmlDoc = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Harness Performance & Execution Report</title><style>
 body{font-family:-apple-system,Segoe UI,sans-serif;padding:24px;line-height:1.5;color:#222;background:#fff;}
 .tabs{display:flex;gap:6px;margin:16px 0;border-bottom:1px solid #ddd;flex-wrap:wrap;}
@@ -3977,6 +4337,7 @@ code{background:#eee;padding:1px 4px;border-radius:3px;}
 <button class="no-print" onclick="window.print()" style="padding:6px 12px;cursor:pointer;">Print / Save as PDF</button>
 <h1>Harness Performance &amp; Execution Report</h1>
 ${exportObjectiveHtml}
+${stopBadgeHtml}
 <p><strong>Rounds:</strong> ${stats.rounds} | <strong>Task Tokens:</strong> ${(stats.totalTokens || 0).toLocaleString()} (${(stats.totalInputTokens || 0).toLocaleString()} in / ${(stats.totalOutputTokens || 0).toLocaleString()} out) | <strong>Duration:</strong> ${totalSec}s</p>
 <div class="tabs no-print">
   <button class="tab active" data-tab="charts">Charts &amp; Tokens</button>
@@ -10271,6 +10632,136 @@ function escapeHtml(str: string): string {
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#039;');
+}
+
+// ─── Applied Patch History Helpers ───────────────────────────────────────────
+// These power the "Applied Patches" tab in the harness stats panel:
+//  * jumpToPatchInChat(path) → scrolls to (and flashes) the patch block matching a file path.
+//  * findLastAppliedPatch()  → locates the most-recently-applied block in the DOM.
+//  * triggerPatchUndo(target) → reverts that block, preferring its built-in undo button.
+function _normalizeFilePathForMatch(s: string): string {
+    return (s || '').replace(/\\/g, '/').toLowerCase().trim();
+}
+
+function _pathMatches(a: string, b: string): boolean {
+    const na = _normalizeFilePathForMatch(a);
+    const nb = _normalizeFilePathForMatch(b);
+    if (!na || !nb) return false;
+    if (na === nb) return true;
+    return na.endsWith('/' + nb) || nb.endsWith('/' + na);
+}
+
+function _revealBlock(block: HTMLElement): void {
+    if (block.tagName && block.tagName.toLowerCase() === 'details') {
+        (block as HTMLDetailsElement).open = true;
+    }
+    block.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    block.classList.add('flash-highlight');
+    setTimeout(() => block.classList.remove('flash-highlight'), 1500);
+}
+
+export function jumpToPatchInChat(path: string): boolean {
+    if (!path) return false;
+    const wrappers = Array.from(document.querySelectorAll('.message-wrapper[data-message-id]')) as HTMLElement[];
+    let fallback: HTMLElement | null = null;
+    for (let i = wrappers.length - 1; i >= 0; i--) {
+        const wrapper = wrappers[i];
+        const blocks = Array.from(wrapper.querySelectorAll('details.code-collapsible, .file-mutation-card')) as HTMLElement[];
+        for (const block of blocks) {
+            const pathInput = block.querySelector('.path-editor-input') as HTMLInputElement | null;
+            const candidatePath = (pathInput ? pathInput.value.trim() : '') || block.dataset.path || '';
+            if (!_pathMatches(candidatePath, path)) continue;
+            const isApplied = !!block.querySelector('.apply-btn.applied') || block.classList.contains('applied');
+            if (isApplied) {
+                _revealBlock(block);
+                return true;
+            }
+            if (!fallback) fallback = block;
+        }
+    }
+    if (fallback) {
+        _revealBlock(fallback);
+        return true;
+    }
+    return false;
+}
+
+export function findLastAppliedPatch(): { messageId: string; block: HTMLElement } | null {
+    const wrappers = Array.from(document.querySelectorAll('.message-wrapper[data-message-id]')) as HTMLElement[];
+    for (let i = wrappers.length - 1; i >= 0; i--) {
+        const wrapper = wrappers[i];
+        const mid = wrapper.dataset.messageId || '';
+        const blocks = Array.from(wrapper.querySelectorAll('details.code-collapsible, .file-mutation-card')) as HTMLElement[];
+        for (let j = blocks.length - 1; j >= 0; j--) {
+            const block = blocks[j];
+            const hasUndoBtn = block.querySelector('.undo-block-btn, .undo-hunk-btn, .undo-mutation-btn') !== null;
+            const hasAppliedClass = block.querySelector('.apply-btn.applied') !== null;
+            const blockIdx = parseInt(block.dataset.blockIndex || '', 10);
+            const appliedStateForMsg = (state.appliedState as any)?.[mid] || {};
+            const appliedInState = !isNaN(blockIdx) && Array.isArray(appliedStateForMsg[blockIdx]) && appliedStateForMsg[blockIdx].length > 0;
+            if (hasUndoBtn || hasAppliedClass || appliedInState) {
+                return { messageId: mid, block };
+            }
+        }
+    }
+    return null;
+}
+
+/**
+ * Locates the most recent APPLIED patch block whose target path matches `path`.
+ * Used by the Patch Ledger's per-entry undo buttons to resolve a concrete DOM block to revert.
+ */
+export function findAppliedPatchBlockForPath(path: string): { messageId: string; block: HTMLElement } | null {
+    if (!path) return null;
+    const wrappers = Array.from(document.querySelectorAll('.message-wrapper[data-message-id]')) as HTMLElement[];
+    for (let i = wrappers.length - 1; i >= 0; i--) {
+        const wrapper = wrappers[i];
+        const mid = wrapper.dataset.messageId || '';
+        const blocks = Array.from(wrapper.querySelectorAll('details.code-collapsible, .file-mutation-card')) as HTMLElement[];
+        for (let j = blocks.length - 1; j >= 0; j--) {
+            const block = blocks[j];
+            const pathInput = block.querySelector('.path-editor-input') as HTMLInputElement | null;
+            const candidatePath = (pathInput ? pathInput.value.trim() : '') || block.dataset.path || '';
+            if (!_pathMatches(candidatePath, path)) continue;
+            const hasUndoBtn = block.querySelector('.undo-block-btn, .undo-hunk-btn, .undo-mutation-btn') !== null;
+            const hasAppliedClass = block.querySelector('.apply-btn.applied') !== null;
+            const blockIdx = parseInt(block.dataset.blockIndex || '', 10);
+            const appliedStateForMsg = (state.appliedState as any)?.[mid] || {};
+            const appliedInState = !isNaN(blockIdx) && Array.isArray(appliedStateForMsg[blockIdx]) && appliedStateForMsg[blockIdx].length > 0;
+            if (hasUndoBtn || hasAppliedClass || appliedInState) {
+                return { messageId: mid, block };
+            }
+        }
+    }
+    return null;
+}
+
+export function triggerPatchUndo(target: { messageId: string; block: HTMLElement }): boolean {
+    const block = target.block;
+    const undoBtns = Array.from(block.querySelectorAll('.undo-block-btn, .undo-hunk-btn, .undo-mutation-btn')) as HTMLElement[];
+    if (undoBtns.length > 0) {
+        undoBtns[undoBtns.length - 1].click();
+        return true;
+    }
+    const blockIdxAttr = block.dataset.blockIndex || '';
+    let blockIndex = parseInt(blockIdxAttr, 10);
+    if (isNaN(blockIndex)) blockIndex = 0;
+    const pathInput = block.querySelector('.path-editor-input') as HTMLInputElement | null;
+    const finalPath = (pathInput ? pathInput.value.trim() : '') || block.dataset.path || '';
+    const codeText = block.dataset.rawCode || block.querySelector('pre code')?.textContent || '';
+    const isAider = (codeText || '').includes('<<<<<<< SEARCH') || block.querySelector('.hunk-tabs-nav') !== null;
+    const isDiff = block.classList.contains('aider-diff-container');
+    const command = isAider ? 'replaceCode' : (isDiff ? 'applyPatchContent' : 'applyFileContent');
+    vscode.postMessage({
+        command,
+        filePath: finalPath,
+        content: codeText,
+        messageId: target.messageId,
+        blockIndex,
+        blockId: block.id,
+        options: { undo: true }
+    });
+    return true;
 }
 
 export function openMessageActionPanel(messageId: string, panelType: 'patches' | 'scouting' | 'exec' | 'alerts') {

@@ -156,7 +156,7 @@ export function registerUICommands(context: vscode.ExtensionContext, services: L
 
     safeRegister('lollms-vs-coder.showProcessesTab', () => {
         setTab('processes');
-        ProcessesDashboardPanel.createOrShow(services.extensionUri, services.processManager);
+        ProcessesDashboardPanel.createOrShow(services.extensionUri, services.processManager, services);
     });
 
     // Initialize default tab

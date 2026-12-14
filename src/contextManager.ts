@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
+import { getAuthorizedScoutRoots, resolveAuthorizedScoutPath, buildScoutTree, describeScoutRoots } from './utils/authorizedScoutRoots';
 import { Logger } from './logger';
 import { ContextStateProvider, ContextState } from './commands/contextStateProvider';
 import { LollmsAPI, ChatMessage } from './lollmsAPI';
@@ -1168,6 +1169,23 @@ private _cachedTreeString: string | null = null;
       };
 
       if (rawSubPath && rawSubPath !== '.') {
+          // Authorized external scout folders (read-only libraries) are rendered directly from disk.
+          const scoutRes = resolveAuthorizedScoutPath(rawSubPath);
+          if (scoutRes) {
+              try {
+                  const st = await vscode.workspace.fs.stat(scoutRes.uri);
+                  if (st.type !== vscode.FileType.Directory) {
+                      return { success: true, tree: `### 📄 External file (read-only): \`${rawSubPath}\`\nUse <show_file path="${scoutRes.absolutePath}" /> to read its content.` };
+                  }
+              } catch {
+                  return { success: false, tree: '', error: `❌ Scout directory not found: "${options?.path}".` };
+              }
+              const rendered = buildScoutTree(scoutRes.absolutePath);
+              return {
+                  success: true,
+                  tree: `### 📚 EXTERNAL SCOUT TREE (read-only): \`${scoutRes.absolutePath}\`\n\`\`\`text\n${rawSubPath}/:\n${rendered}\n\`\`\``
+              };
+          }
           const resolution = await this.resolveWorkspaceFromPath(rawSubPath);
           if (!resolution || !resolution.folder) {
               return { success: false, tree: '', error: `❌ Directory not found: "${options?.path}".` };
@@ -1216,6 +1234,10 @@ private _cachedTreeString: string | null = null;
           }
       }
       out += '```';
+      const scoutRoots = getAuthorizedScoutRoots();
+      if (scoutRoots.length > 0) {
+          out += `\n${describeScoutRoots(scoutRoots)}`;
+      }
       return { success: true, tree: out };
   }
 
@@ -5168,6 +5190,17 @@ Example:
     if (!queryPath || typeof queryPath !== 'string') return null;
     const cleanQuery = queryPath.trim().replace(/^['"`]|['"`]$/g, '').replace(/\\/g, '/');
     if (!cleanQuery) return null;
+
+    // Authorized external scout folders take precedence for direct absolute/alias resolution.
+    const scoutRes = resolveAuthorizedScoutPath(cleanQuery);
+    if (scoutRes) {
+      return {
+        path: scoutRes.absolutePath.replace(/\\/g, '/'),
+        uri: scoutRes.uri,
+        fileName: path.basename(scoutRes.absolutePath),
+        source: 'external_files'
+      };
+    }
 
     const authorized = await this.getAuthorizedExternalFiles();
     if (authorized.length === 0) return null;

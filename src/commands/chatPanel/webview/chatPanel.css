@@ -3389,6 +3389,69 @@ input:focus + .slider { outline: 1px solid var(--vscode-focusBorder); }
     text-align: center;
 }
 
+/* ── Custom SVG wizard dropdowns (model + persona) ─────────────────────── */
+.wz-select {
+    position: relative;
+}
+.wz-select-trigger {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    box-sizing: border-box;
+    background: var(--vscode-dropdown-background, var(--vscode-input-background));
+    color: var(--vscode-dropdown-foreground, var(--vscode-input-foreground));
+    border: 1px solid var(--vscode-dropdown-border, var(--vscode-input-border));
+    border-radius: 4px;
+    padding: 6px 8px;
+    font-size: 12px;
+    cursor: pointer;
+    text-align: left;
+    font-family: inherit;
+}
+.wz-select-trigger:hover {
+    border-color: var(--vscode-focusBorder);
+}
+.wz-select-trigger:focus-visible {
+    outline: 1px solid var(--vscode-focusBorder);
+    outline-offset: -1px;
+}
+.wz-select-leading {
+    flex-shrink: 0;
+    opacity: 0.85;
+}
+.wz-select-label {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.wz-select-caret {
+    flex-shrink: 0;
+    opacity: 0.75;
+}
+.wz-select-menu {
+    min-width: 260px;
+    max-height: 360px;
+}
+.wz-select-group-header {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px 3px 12px;
+    font-size: 9.5px;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    color: var(--vscode-charts-orange);
+    opacity: 0.9;
+    background: rgba(0, 0, 0, 0.15);
+    position: sticky;
+    top: 0;
+    z-index: 2;
+}
+
 .commit-textarea {
     width: 100%;
     min-height: 80px;

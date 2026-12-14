@@ -2,7 +2,7 @@
   "name": "lollms-vs-coder",
   "displayName": "%displayName%",
   "description": "%description%",
-  "version": "1.1.40",
+  "version": "1.1.45",
   "publisher": "parisneo",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -1125,6 +1125,14 @@
             "Relaxed (Git-Isolated): Enforce hard-blocks on catastrophic wipes & .git/secret protection while allowing normal workspace edits."
           ],
           "description": "Security protection level for Autonomous Agent Mode to prevent destructive hallucinations."
+        },
+        "lollmsVsCoder.agent.authorizedScoutFolders": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "markdownDescription": "Absolute paths to external folders (e.g. installed library sources, SDK headers, vendored dependencies) that the AI is allowed to **scout read-only**. Inside these folders the agent may list trees, grep, and read files to learn APIs, but it can never write, move, or delete anything there. Address them by absolute path or by a `<folderName>/sub/path` alias."
         },
         "lollmsVsCoder.agent.maxSteps": {
           "type": "number",

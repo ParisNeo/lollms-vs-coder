@@ -1500,9 +1500,13 @@ export function setGeneratingState(isGenerating: boolean, statusText?: string, s
         const statusEl = document.getElementById('generating-status-text');
         const raiseHandBtn = document.getElementById('raiseHandButton');
         const stopBtn = document.getElementById('stopButton');
+        const appendPipeBtn = document.getElementById('appendToPipelineButton');
 
         if (raiseHandBtn) {
             raiseHandBtn.style.setProperty('display', (isGenerating && showRaiseHand) ? 'inline-flex' : 'none', 'important');
+        }
+        if (appendPipeBtn) {
+            appendPipeBtn.style.setProperty('display', isGenerating ? 'inline-flex' : 'none', 'important');
         }
 
         if (stopBtn) {
@@ -2071,6 +2075,7 @@ export const HUD_OPT_ICON_PATHS: Record<string, string> = {
             allowCodeExecution:   '<polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>',
             __default:            '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
             autoExecuteTools:     '<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>',
+            nativeToolCallingExplicit: '<path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2-2 2.5-2.5z"/><path d="M18 3l3 3"/>',
             sparseMode:           '<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>',
             sparqlEnabled:        '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.6" y1="13.5" x2="15.4" y2="17.5"/><line x1="15.4" y1="6.5" x2="8.6" y2="10.5"/>',
             grepEnabled:          '<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>',
@@ -2436,6 +2441,7 @@ export class BadgesBinder {
             { label: 'Test Protocol', key: 'testMode', assistantOnly: false },
             { label: 'Docs Protocol', key: 'documentationMode', assistantOnly: false },
             { label: 'Git Integration', key: 'gitAutoWorkflow', assistantOnly: false },
+            { label: 'Native Tool Calling', key: 'nativeToolCallingExplicit', assistantOnly: false },
             { label: 'Multi-Agent (Herd)', key: 'herdMode', assistantOnly: true }
         ].filter(o => !isAgent || !o.assistantOnly);
 
@@ -2446,6 +2452,8 @@ export class BadgesBinder {
                             opt.key === 'grepEnabled' ? caps.grepEnabled !== false :
                             opt.key === 'peekEnabled' ? caps.peekEnabled === true :
                             opt.key === 'projectMemoryEnabled' ? caps.projectMemoryEnabled !== false :
+                            // Tri-state: shows the *effective* format until the user explicitly overrides it.
+                            opt.key === 'nativeToolCallingExplicit' ? (caps.nativeToolCallingExplicit === undefined ? caps.nativeToolCalling === true : caps.nativeToolCallingExplicit === true) :
                             !!(caps as any)[opt.key];
 
             return `
@@ -2535,7 +2543,7 @@ export class BadgesBinder {
                     command: 'updateDiscussionCapabilitiesPartial',
                     partial: partialUpdate
                 });
-                if (key === 'sparseMode' || key === 'allowCodeExecution' || key === 'verifierMode' || key === 'multiAgentMode') {
+                if (key === 'sparseMode' || key === 'allowCodeExecution' || key === 'verifierMode' || key === 'multiAgentMode' || key === 'nativeToolCallingExplicit') {
                     updateBadges();
                 }
             };
@@ -2918,7 +2926,7 @@ export function updateBadges() {
         ? (state as any).models
         : Array.from(dom.modelSelector ? dom.modelSelector.options : []).map((opt: any) => ({
             id: opt.value,
-            hasVision: opt.dataset?.hasVision === 'true' || opt.textContent?.includes('👁️')
+            hasVision: opt.dataset?.hasVision === 'true'
         })).filter(m => m.id);
 
     const modelSlot = document.createElement('div');
@@ -6355,63 +6363,287 @@ export function renderWizardFileList(searchQuery?: string) {
 }
 (window as any).renderWizardFileList = renderWizardFileList;
 
-export function populateWizardModelSelect(models?: any[], selectedModel?: string) {
-    const wizardModelSelect = document.getElementById('wizard-model') as HTMLSelectElement | null;
-    if (!wizardModelSelect) return;
 
-    const prevSelected = wizardModelSelect.value;
-    wizardModelSelect.innerHTML = '';
+
+interface WizardDropdownItem {
+    value: string;
+    label: string;
+    description?: string;
+    hasVision?: boolean;
+    isDefault?: boolean;
+    imgIcon?: string;
+    iconClass?: string;
+}
+interface WizardDropdownGroup {
+    label: string;
+    iconClass: string;
+    items: WizardDropdownItem[];
+}
+
+const _wizardDropdownBound = new WeakSet<HTMLElement>();
+
+function _toggleWizardDropdown(menuId: string) {
+    const menu = document.getElementById(menuId);
+    if (!menu) return;
+    const willOpen = !menu.classList.contains('visible');
+    document.querySelectorAll('.wz-select-menu.visible').forEach(m => m.classList.remove('visible'));
+    if (willOpen) menu.classList.add('visible');
+}
+
+/**
+ * Renders a custom SVG-based dropdown (trigger label + grouped menu) while keeping a
+ * hidden native <select> as the authoritative backing store. Native <select>/<option>
+ * cannot render SVG, so this layer provides codicon vector icons and category headers
+ * while all existing `.value` consumers (events.ts / dom.ts) keep working unchanged.
+ */
+function renderWizardDropdown(opts: {
+    triggerId: string;
+    menuId: string;
+    labelId: string;
+    hiddenSelectId: string;
+    groups: WizardDropdownGroup[];
+    selectedValue: string;
+    emptyLabel: string;
+}) {
+    const trigger = document.getElementById(opts.triggerId) as HTMLButtonElement | null;
+    const menu = document.getElementById(opts.menuId);
+    const labelEl = document.getElementById(opts.labelId);
+    const hidden = document.getElementById(opts.hiddenSelectId) as HTMLSelectElement | null;
+    if (!trigger || !menu || !labelEl || !hidden) return;
+
+    const allItems = opts.groups.flatMap(g => g.items);
+
+    // Resolve the effective selection: honour requested value, else fall back to first.
+    let effValue = opts.selectedValue;
+    if (!effValue || !allItems.some(it => it.value === effValue)) {
+        effValue = allItems.length > 0 ? allItems[0].value : '';
+    }
+    const selectedItem = allItems.find(it => it.value === effValue) || allItems[0] || null;
+
+    // 1. Rebuild hidden native <select> backing store (optgroups mirror the SVG menu).
+    hidden.innerHTML = '';
+    for (const g of opts.groups) {
+        const og = document.createElement('optgroup');
+        og.label = g.label;
+        for (const it of g.items) {
+            const o = document.createElement('option');
+            o.value = it.value;
+            o.textContent = it.label;
+            if (it.value === effValue) o.selected = true;
+            og.appendChild(o);
+        }
+        hidden.appendChild(og);
+    }
+    hidden.value = effValue;
+
+    // 2. Trigger label + tooltip.
+    labelEl.textContent = selectedItem ? selectedItem.label : opts.emptyLabel;
+    trigger.title = selectedItem
+        ? (selectedItem.description ? `${selectedItem.label} — ${selectedItem.description}` : selectedItem.label)
+        : opts.emptyLabel;
+
+    // 3. Grouped menu markup with codicon SVGs.
+    let html = '';
+    if (allItems.length === 0) {
+        html = `<div style="padding: 16px; opacity: 0.6; text-align: center; font-size: 11px;">${opts.emptyLabel}</div>`;
+    } else {
+        for (const g of opts.groups) {
+            html += `<div class="wz-select-group-header"><i class="codicon ${g.iconClass}"></i><span>${g.label}</span><span style="margin-left:auto; opacity:0.6;">${g.items.length}</span></div>`;
+            for (const it of g.items) {
+                const isSel = it.value === effValue;
+                const lead = (it.imgIcon && it.imgIcon.startsWith('data:image/'))
+                    ? `<img src="${it.imgIcon}" style="width:14px;height:14px;border-radius:2px;object-fit:contain;flex-shrink:0;" />`
+                    : `<i class="codicon ${it.iconClass || 'codicon-symbol-method'}" style="flex-shrink:0;color:${isSel ? 'var(--vscode-charts-green)' : 'var(--vscode-charts-orange)'};"></i>`;
+                const vision = it.hasVision ? `<i class="codicon codicon-eye" title="Vision capable" style="opacity:0.7;flex-shrink:0;"></i>` : '';
+                const def = it.isDefault ? `<i class="codicon codicon-star-full" title="Configured default model" style="color:var(--vscode-charts-yellow,#e2c08d);flex-shrink:0;"></i>` : '';
+                const check = isSel ? `<i class="codicon codicon-check" style="margin-left:auto;color:var(--vscode-charts-green);flex-shrink:0;"></i>` : '';
+                html += `<div class="custom-menu-item wz-select-item" data-value="${it.value.replace(/"/g, '&quot;')}" style="${isSel ? 'background: var(--vscode-list-activeSelectionBackground);' : ''}">
+                    ${lead}
+                    <div style="flex:1;min-width:0;">
+                        <div style="display:flex;align-items:center;gap:4px;overflow:hidden;">
+                            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;${isSel ? 'font-weight:bold;' : ''}">${it.label}</span>
+                            ${vision}${def}
+                        </div>
+                        ${it.description ? `<div style="font-size:10px;opacity:0.65;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.3;">${it.description}</div>` : ''}
+                    </div>
+                    ${check}
+                </div>`;
+            }
+        }
+    }
+    menu.innerHTML = html;
+
+    // 4. Wire trigger toggle (once per element) + global outside-click close.
+    if (!_wizardDropdownBound.has(trigger)) {
+        _wizardDropdownBound.add(trigger);
+        trigger.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            _toggleWizardDropdown(opts.menuId);
+        });
+    }
+    if (!(window as any)._wzDropdownOutsideBound) {
+        (window as any)._wzDropdownOutsideBound = true;
+        document.addEventListener('click', (e) => {
+            const t = e.target as HTMLElement | null;
+            if (t && t.closest('.wz-select')) return;
+            document.querySelectorAll('.wz-select-menu.visible').forEach(m => m.classList.remove('visible'));
+        });
+    }
+
+    // 5. Wire item clicks — update backing store, dispatch change, close menu.
+    menu.querySelectorAll('.wz-select-item').forEach(el => {
+        (el as HTMLElement).onclick = (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const val = (el as HTMLElement).dataset.value || '';
+            hidden.value = val;
+            hidden.dispatchEvent(new Event('change', { bubbles: true }));
+            menu.classList.remove('visible');
+            renderWizardDropdown({ ...opts, selectedValue: val });
+        };
+    });
+}
+
+export function populateWizardModelSelect(models?: any[], selectedModel?: string) {
+    const hidden = document.getElementById('wizard-model') as HTMLSelectElement | null;
+    if (!hidden) return;
 
     const modelList = (models && models.length > 0) ? models : ((state as any).models || []);
-    // Prefer any explicitly provided model, then the configured DEFAULT model profile,
-    // and only fall back to the currently-active model. This ensures a brand-new
-    // discussion selects the default profile instead of the first/active model.
-    const defaultModelName = (state as any).defaultModelName || '';
-    const targetModel = (prevSelected && modelList.some((m: any) => (m.id || m) === prevSelected))
-        ? prevSelected
-        : (selectedModel || defaultModelName || state.currentModelName || '');
+    const defaultModelName = String((state as any).defaultModelName || '').trim();
+    const activeModelName = String(state.currentModelName || '').trim();
 
-    if (modelList.length > 0) {
-        const serverGroups = new Map<string, any[]>();
-        modelList.forEach((m: any) => {
-            const sName = (typeof m === 'object' && m.server) ? m.server : 'Primary Server';
-            if (!serverGroups.has(sName)) serverGroups.set(sName, []);
-            serverGroups.get(sName)!.push(m);
-        });
+    // Normalize a model identifier to its server-agnostic raw name (lowercase).
+    // Multi-server IDs are "ServerName::rawName"; single-server IDs are "rawName".
+    const normalizeModelRaw = (val: string): string => {
+        const raw = String(val || '').replace(/\\/g, '/').trim();
+        const idx = raw.indexOf('::');
+        return (idx >= 0 ? raw.substring(idx + 2) : raw).toLowerCase();
+    };
+    const modelMatches = (m: any, targetRaw: string): boolean => {
+        if (!targetRaw) return false;
+        const id = typeof m === 'string' ? m : (m && m.id) || '';
+        if (!id) return false;
+        if (id === targetRaw) return true;
+        return normalizeModelRaw(id) === normalizeModelRaw(targetRaw);
+    };
 
-        const appendOption = (parent: HTMLElement, m: any) => {
-            const id = typeof m === 'string' ? m : m.id;
-            if (!id) return;
-            const opt = document.createElement('option');
-            opt.value = id;
-            const hasVision = typeof m === 'object' && m.hasVision ? '👁️ ' : '';
-            const rawName = id.includes('::') ? id.split('::')[1] : id;
-            opt.textContent = `${hasVision}${rawName}`;
-            if (id === targetModel || rawName === targetModel) {
-                opt.selected = true;
-            }
-            parent.appendChild(opt);
-        };
-
-        if (serverGroups.size > 1) {
-            serverGroups.forEach((modelsInServer, serverName) => {
-                const optGroup = document.createElement('optgroup');
-                optGroup.label = `🖥️ ${serverName} (${modelsInServer.length})`;
-                modelsInServer.forEach(m => appendOption(optGroup, m));
-                wizardModelSelect.appendChild(optGroup);
-            });
-        } else {
-            modelList.forEach((m: any) => appendOption(wizardModelSelect, m));
-        }
-    } else {
-        const opt = document.createElement('option');
-        opt.value = targetModel || 'default';
-        opt.textContent = targetModel || 'Default Model';
-        opt.selected = true;
-        wizardModelSelect.appendChild(opt);
+    // Priority chain (highest first) — the configured DEFAULT model ALWAYS wins so the
+    // wizard opens on what the user actually configured (lollmsVsCoder.modelName):
+    // 1. Configured default model.  2. Explicitly supplied model.
+    // 3. Active discussion model.   4. First item (last resort only).
+    let targetModel = '';
+    if (defaultModelName && modelList.some((m: any) => modelMatches(m, defaultModelName))) {
+        targetModel = defaultModelName;
+    } else if (selectedModel && modelList.some((m: any) => modelMatches(m, selectedModel))) {
+        targetModel = selectedModel;
+    } else if (activeModelName && modelList.some((m: any) => modelMatches(m, activeModelName))) {
+        targetModel = activeModelName;
     }
+
+    // Group by originating server binding and sort servers alphabetically; within each
+    // server, pin the default model first.
+    const serverGroups = new Map<string, any[]>();
+    modelList.forEach((m: any) => {
+        const sName = (typeof m === 'object' && m.server) ? m.server : 'Primary Server';
+        if (!serverGroups.has(sName)) serverGroups.set(sName, []);
+        serverGroups.get(sName)!.push(m);
+    });
+    const sortServerModels = (arr: any[]) => arr.slice().sort((a, b) => {
+        const aId = typeof a === 'string' ? a : a.id || '';
+        const bId = typeof b === 'string' ? b : b.id || '';
+        const aIsDefault = !!defaultModelName && normalizeModelRaw(aId) === normalizeModelRaw(defaultModelName);
+        const bIsDefault = !!defaultModelName && normalizeModelRaw(bId) === normalizeModelRaw(defaultModelName);
+        if (aIsDefault !== bIsDefault) return aIsDefault ? -1 : 1;
+        return aId.localeCompare(bId);
+    });
+
+    const groups: WizardDropdownGroup[] = Array.from(serverGroups.keys())
+        .sort((a, b) => a.localeCompare(b))
+        .map(serverName => ({
+            label: serverName,
+            iconClass: 'codicon-server',
+            items: sortServerModels(serverGroups.get(serverName)!).map((m: any) => {
+                const id = typeof m === 'string' ? m : m.id;
+                const rawName = id && id.includes('::') ? id.split('::')[1] : id;
+                return {
+                    value: id,
+                    label: rawName || id,
+                    hasVision: typeof m === 'object' && !!m.hasVision,
+                    isDefault: !!defaultModelName && normalizeModelRaw(id) === normalizeModelRaw(defaultModelName),
+                    iconClass: 'codicon-symbol-method'
+                } as WizardDropdownItem;
+            }).filter((it: WizardDropdownItem) => !!it.value)
+        }));
+
+    // Fallback when no models are known yet (e.g. offline fetch).
+    if (groups.length === 0) {
+        const fallbackValue = defaultModelName || activeModelName || selectedModel || 'default';
+        groups.push({
+            label: 'Models',
+            iconClass: 'codicon-server',
+            items: [{ value: fallbackValue, label: fallbackValue, iconClass: 'codicon-symbol-method' }]
+        });
+    }
+
+    renderWizardDropdown({
+        triggerId: 'wizard-model-trigger',
+        menuId: 'wizard-model-menu',
+        labelId: 'wizard-model-label',
+        hiddenSelectId: 'wizard-model',
+        groups,
+        selectedValue: targetModel,
+        emptyLabel: 'No models available'
+    });
 }
+
+
 (window as any).populateWizardModelSelect = populateWizardModelSelect;
+
+export function populateWizardPersonalitySelect() {
+    const hidden = document.getElementById('wizard-personality') as HTMLSelectElement | null;
+    if (!hidden) return;
+
+    const personalities = (state.personalities && state.personalities.length > 0)
+        ? state.personalities
+        : [{ id: 'default_coder', name: 'Lollms Coder (Default)', category: 'General', description: 'Default coding persona' }];
+    const currentId = state.currentPersonalityId || 'default_coder';
+
+    // Group personas by their category, mirroring the HUD persona menu.
+    const categories = new Map<string, any[]>();
+    personalities.forEach((p: any) => {
+        const cat = (p.category && String(p.category).trim()) || 'General';
+        if (!categories.has(cat)) categories.set(cat, []);
+        categories.get(cat)!.push(p);
+    });
+    const catNames = Array.from(categories.keys()).sort((a, b) => a.localeCompare(b));
+
+    const groups: WizardDropdownGroup[] = catNames.map(cat => ({
+        label: cat,
+        iconClass: 'codicon-organization',
+        items: categories.get(cat)!
+            .slice()
+            .sort((a, b) => (a.name || '').localeCompare(b.name || ''))
+            .map((p: any) => ({
+                value: p.id,
+                label: p.name || p.id,
+                description: p.description,
+                imgIcon: (p.icon && String(p.icon).startsWith('data:image/')) ? p.icon : undefined,
+                iconClass: 'codicon-account'
+            } as WizardDropdownItem))
+    }));
+
+    renderWizardDropdown({
+        triggerId: 'wizard-personality-trigger',
+        menuId: 'wizard-personality-menu',
+        labelId: 'wizard-personality-label',
+        hiddenSelectId: 'wizard-personality',
+        groups,
+        selectedValue: currentId,
+        emptyLabel: 'No personas available'
+    });
+}
+(window as any).populateWizardPersonalitySelect = populateWizardPersonalitySelect;
 
 export function openNewDiscussionWizard(
     selections: (string | { name: string; fileName: string; fileCount?: number })[] = [],
@@ -6549,14 +6781,8 @@ export function openNewDiscussionWizard(
         };
     }
 
-    // 1. Populate Personalities Select
-    if (dom.wizardPersonality && state.personalities && state.personalities.length > 0) {
-        dom.wizardPersonality.innerHTML = state.personalities.map(p => 
-            `<option value="${p.id}" ${p.id === state.currentPersonalityId ? 'selected' : ''}>${p.name}</option>`
-        ).join('');
-    } else if (dom.wizardPersonality) {
-        dom.wizardPersonality.innerHTML = `<option value="default_coder">Lollms Coder (Default)</option>`;
-    }
+    // 1. Populate Personalities Select (grouped, SVG icons)
+    populateWizardPersonalitySelect();
 
     // 1.5. Populate Response Profiles Select
     const currentProfileId = state.capabilities?.responseProfileId || 'balanced';

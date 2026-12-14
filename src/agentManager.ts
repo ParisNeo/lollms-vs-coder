@@ -19,7 +19,7 @@ import { runCommandInTerminal } from './extensionState';
 import { RLMDatabaseManager } from './rlmDatabaseManager';
 import { FailureMemory } from './agent/failureHandling'; 
 import { Logger } from './logger';
-import { AgentSecurityGuard, AgentSecurityLevel } from './security/agentSecurityGuard';
+import { AgentSecurityGuard, AgentSecurityLevel, ExecutionGuardOptions } from './security/agentSecurityGuard';
 import { ContextPoisoningGate } from './security/contextPoisoningGate';
 
 export interface IAgentUI {
@@ -62,6 +62,8 @@ export class AgentManager {
 
     private failureMemory: FailureMemory = new FailureMemory();
     public securityGuard: AgentSecurityGuard = new AgentSecurityGuard();
+    /** Tools the user explicitly approved "for the whole session" this run (skip future prompts). */
+    private sessionApprovedTools: Set<string> = new Set();
     private isDebugging: boolean = false;
     private activeExecutions: Set<string> = new Set();
     public projectMemoryManager?: any; 
@@ -2399,6 +2401,30 @@ Please provide a clear, concise final response to the user summarizing the outco
         return this.securityGuard.getLevel(this.currentDiscussion?.capabilities);
     }
 
+    /**
+     * Builds the guard options from the active discussion capabilities so that
+     * FULL-ACCESS (`agentAllowAll`), pre-authorized families, and the "refuse vs ask"
+     * policy are actually honored by {@link AgentSecurityGuard.analyzeShellCommand}.
+     */
+    public buildGuardOptions(): ExecutionGuardOptions {
+        const caps: any = this.currentDiscussion?.capabilities || {};
+        const authorizedFamilies = Array.isArray(caps.agentAuthorizedFamilies)
+            ? caps.agentAuthorizedFamilies
+            : [];
+        return {
+            workspaceRoots: (vscode.workspace.workspaceFolders || []).map(f => f.uri.fsPath),
+            level: this.getSecurityLevel(),
+            allowAll: caps.agentAllowAll === true,
+            authorizedFamilies,
+            unauthorizedAction: caps.agentUnauthorizedAction === 'refuse' ? 'refuse' : 'ask'
+        };
+    }
+
+    /** True when the user has granted FULL ACCESS (allow-all) for this discussion. */
+    public isFullAccessMode(): boolean {
+        return (this.currentDiscussion?.capabilities as any)?.agentAllowAll === true;
+    }
+
     public syncSecurityHudState(): void {
         try {
             this.ui.syncAgentSecurityState?.(
@@ -2471,7 +2497,12 @@ Please provide a clear, concise final response to the user summarizing the outco
         target: string,
         signal: AbortSignal,
         options?: { allowCheckpoint?: boolean }
-    ): Promise<'allow' | 'checkpoint_and_allow' | 'block'> {
+    ): Promise<'allow' | 'checkpoint_and_allow' | 'session_allow' | 'block'> {
+        // Already granted for the whole session? Skip the dialog entirely.
+        if (this.sessionApprovedTools.has(toolName)) {
+            return 'allow';
+        }
+
         const safeTitle = title.replace(/"/g, '&quot;');
         const safeDetails = details.replace(/</g, '&lt;').replace(/>/g, '&gt;');
         const formId = `sec_gate_${Date.now()}`;
@@ -2484,6 +2515,7 @@ Please provide a clear, concise final response to the user summarizing the outco
 <input type="radio" name="decision" label="🛑 Block Action (Force safer approach)" value="block" checked="true" />
 ${checkpointOpt}
 <input type="radio" name="decision" label="✅ Allow Once" value="allow" />
+<input type="radio" name="decision" label="♻️ Allow for the Whole Session (stop asking)" value="session_allow" />
 <submit label="Confirm Security Decision" />
 </lollms_form>`;
 
@@ -2495,6 +2527,11 @@ ${checkpointOpt}
             this.securityGuard.recordAudit({ verdict: 'confirmed', tool: toolName, target, reason: `${title} (with Git checkpoint)` });
             return 'checkpoint_and_allow';
         }
+        if (choice === 'session_allow') {
+            this.sessionApprovedTools.add(toolName);
+            this.securityGuard.recordAudit({ verdict: 'confirmed', tool: toolName, target, reason: `${title} (approved for the whole session)` });
+            return 'session_allow';
+        }
         if (choice === 'allow') {
             this.securityGuard.recordAudit({ verdict: 'confirmed', tool: toolName, target, reason: `${title} (approved once)` });
             return 'allow';
@@ -2505,15 +2542,29 @@ ${checkpointOpt}
 
     private async performSecurityAudit(command: string, signal: AbortSignal): Promise<{ safe: boolean, reason: string }> {
         const level = this.getSecurityLevel();
-        const workspaceRoots = (vscode.workspace.workspaceFolders || []).map(f => f.uri.fsPath);
-        const staticRes = AgentSecurityGuard.analyzeShellCommand(command, level, workspaceRoots);
-        if (staticRes.decision === 'block') {
-            this.securityGuard.recordAudit({ verdict: 'blocked', tool: 'execute_command', target: command, reason: staticRes.reason });
-            return { safe: false, reason: staticRes.reason };
+        const guardOptions = this.buildGuardOptions();
+        const workspaceRoots = guardOptions.workspaceRoots || [];
+
+        // FULL ACCESS: the user has explicitly accepted any execution/update for this
+        // discussion — honor it (guard allowAll bypasses family/risky/workspace/network
+        // confirmations) and skip the LLM auditor, which would otherwise spuriously FAIL.
+        if (guardOptions.allowAll) {
+            this.securityGuard.recordAudit({ verdict: 'allowed', tool: 'execute_command', target: command, reason: 'Full-access mode (allow-all).' });
+            return { safe: true, reason: 'Full-access mode: command allowed.' };
         }
-        if (staticRes.decision === 'confirm') {
+
+        // A "whole session" approval for this tool short-circuits all further prompts.
+        if (this.sessionApprovedTools.has('execute_command')) {
+            this.securityGuard.recordAudit({ verdict: 'allowed', tool: 'execute_command', target: command, reason: 'Approved for the whole session.' });
+            return { safe: true, reason: 'Approved for the whole session.' };
+        }
+
+        const staticRes = AgentSecurityGuard.analyzeShellCommand(command, level, workspaceRoots, guardOptions);
+        if (staticRes.decision === 'block' || staticRes.decision === 'confirm') {
+            // Never silently refuse: surface the decision to the user, who can allow once,
+            // allow for the whole session, create a checkpoint, or block.
             const approval = await this.requestSecurityApproval(
-                'Confirm Shell Command',
+                staticRes.decision === 'block' ? 'Confirm Blocked Shell Command' : 'Confirm Shell Command',
                 `Command: \`${command}\`\nReason: ${staticRes.reason}`,
                 'execute_command',
                 command,
@@ -2521,7 +2572,8 @@ ${checkpointOpt}
                 { allowCheckpoint: true }
             );
             if (approval === 'block') {
-                return { safe: false, reason: `User blocked risky command: ${staticRes.reason}` };
+                this.securityGuard.recordAudit({ verdict: 'blocked', tool: 'execute_command', target: command, reason: staticRes.reason });
+                return { safe: false, reason: `User blocked command: ${staticRes.reason}` };
             }
             return { safe: true, reason: 'Confirmed by user.' };
         }
@@ -2577,6 +2629,13 @@ ${checkpointOpt}
     }
 
     private async checkGlobalPermission(tool: ToolDefinition, params?: any): Promise<{ allowed: boolean, message?: string }> {
+        // FULL ACCESS: the user pre-authorized every execution for this discussion.
+        // Bypass the entire sandbox for shell/code-execution tools (execute_command,
+        // execute_python_script, run_file) — no settings gate, no boundary/path checks,
+        // no confirmation prompt.
+        if (this.isFullAccessMode() && tool.permissionGroup === 'shell_execution') {
+            return { allowed: true };
+        }
         const pathCandidates: string[] = [];
         if (params) {
             ['path', 'file_path', 'source', 'destination', 'script_path', 'file'].forEach(k => {
@@ -3037,20 +3096,29 @@ ${checkpointOpt}
             }
         }
 
+        // When the caller explicitly requests the CMD dialect, keep cmd-native chaining
+        // (`call`, `&&`); otherwise (default) use PowerShell chaining (`&`, `;`) so the
+        // user's PowerShell command is NOT re-parsed by cmd.exe — that re-parsing was
+        // the source of quoting corruption.
+        const useCmdDialect = isWin && options?.shell === 'cmd';
+
         if (activationScript) {
-            if (isWin) {
-                finalCommand = `cmd /c "${activationScript} && ${command}"`;
+            if (useCmdDialect) {
+                finalCommand = `call "${activationScript}" && ${command}`;
+            } else if (isWin) {
+                finalCommand = `& "${activationScript}"; ${command}`;
             } else {
                 finalCommand = `source ${activationScript} && ${command}`;
             }
         }
 
         if (envPath && (command.startsWith('python') || command.startsWith('pip'))) {
-            if (isWin) {
-                const fullEnvPath = path.isAbsolute(envPath) ? envPath : path.join(targetRoot, envPath);
+            const fullEnvPath = path.isAbsolute(envPath) ? envPath : path.join(targetRoot, envPath);
+            if (useCmdDialect) {
+                finalCommand = `call "${path.join(fullEnvPath, 'Scripts', 'activate.bat')}" && ${finalCommand}`;
+            } else if (isWin) {
                 finalCommand = `& "${path.join(fullEnvPath, 'Scripts', 'Activate.ps1')}"; ${finalCommand}`;
             } else {
-                const fullEnvPath = path.isAbsolute(envPath) ? envPath : path.join(targetRoot, envPath);
                 finalCommand = `. "${path.join(fullEnvPath, 'bin', 'activate')}" && ${finalCommand}`;
             }
         }

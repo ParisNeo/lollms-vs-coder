@@ -26,6 +26,7 @@ import {
     detectUserInteractionDemand,
     stripToolCallWrapperArtifacts
 } from '../../utils';
+import { coerceSpecialTagCall, getActiveSpecialTags, toNativeFunctionSchema } from '../../tools/specialTagManifest';
 
 type DiscussionCapabilities = BaseDiscussionCapabilities & {
     folderSettings?: Record<string, { tree?: boolean; content?: boolean }>;
@@ -106,6 +107,8 @@ export class ChatPanel {
   private _skillsManager: SkillsManager;
   private _personalityManager?: PersonalityManager;
   private _isDisposed = false;
+  private _currentPipelineTaskId?: string;
+  private _lastTurnCanAdvancePipeline: boolean = false;
 
   public get isWebviewReady(): boolean { return this._isWebviewReady; }
   public get isDisposed(): boolean { return this._isDisposed; }
@@ -195,6 +198,48 @@ export class ChatPanel {
     return newPanel;
   }
 
+  /**
+   * Creates a real (persisted) discussion configured with the given personality,
+   * model and optional context, and returns a live background ChatPanel bound to it.
+   * The discussion appears in the normal Discussions tree and can be opened like any
+   * other; the panel is NOT revealed so the agent runs silently in the background.
+   */
+  public static async createBackgroundAgent(
+    services: LollmsServices,
+    opts: {
+      title?: string;
+      personalityId?: string;
+      model?: string;
+      importedSkills?: string[];
+      selectedFolders?: string[];
+    }
+  ): Promise<{ discussion: Discussion; panel: ChatPanel }> {
+    const discussion = services.discussionManager.createNewDiscussion(null);
+    discussion.title = opts.title || 'Background Agent';
+    if (opts.personalityId) discussion.personalityId = opts.personalityId;
+    if (opts.model) {
+      discussion.model = opts.model;
+      await services.discussionManager.context.globalState.update('lollms_last_used_model', opts.model);
+    }
+    if (Array.isArray(opts.importedSkills)) discussion.importedSkills = Array.from(new Set(opts.importedSkills));
+    if (discussion.capabilities) {
+      if (Array.isArray(opts.selectedFolders)) discussion.capabilities.selectedFolders = opts.selectedFolders;
+      // Allow the background agent to actually execute tools/commands autonomously.
+      discussion.capabilities.agentMode = true;
+    }
+
+    // Persist immediately so it shows up in the Discussions tree.
+    await services.discussionManager.saveDiscussion(discussion);
+
+    const panel = ChatPanel.createOrShow(services, discussion.id);
+    panel.setProcessManager(services.processManager);
+    panel.setContextManager(services.contextManager);
+    panel.setPersonalityManager(services.personalityManager);
+    await panel.loadDiscussion();
+    services.pipelineManager.setTitle(discussion.id, discussion.title);
+    return { discussion, panel };
+  }
+
   private _codeGraphManager!: any;
 
   private constructor(panel: vscode.WebviewPanel, services: LollmsServices, discussionId: string) {
@@ -250,6 +295,22 @@ export class ChatPanel {
       this._executionLogs.push(logEntry);
       if (this._executionLogs.length > 2000) this._executionLogs.shift();
   }
+
+  /**
+   * Resolves whether the model should be driven via native (OpenAI-style) function
+   * calling instead of the Lollms XML tag protocol for this round.
+   *
+   * - `nativeToolCallingExplicit === false` forces the Lollms XML format (user chose it in the HUD).
+   * - Otherwise (unset = auto, or true) native tool calling is used whenever the agentic
+   *   execution loop is actually live (auto/agent mode, an agent manager is present, and the
+   *   turn has not been forced into a final no-tools answer).
+   */
+  private resolveNativeToolCalling(isAutoModeActive: boolean, forceFinalAnswerNoTools: boolean): boolean {
+      const explicit = (this._discussionCapabilities as any).nativeToolCallingExplicit;
+      if (explicit === false) return false;
+      return !!(isAutoModeActive && !forceFinalAnswerNoTools && this.agentManager);
+  }
+
   private async _updateHtmlForWebview() { this._panel.webview.html = await this._getHtmlForWebview(this._panel.webview); }
   public setContextManager(contextManager: ContextManager) { this._contextManager = contextManager; }
   
@@ -294,14 +355,15 @@ export class ChatPanel {
             autoFix?: boolean;
             skipGuardianRepairLoop?: boolean;
         }
-    ): Promise<{ modifiedFiles: string[]; appliedCount: number; failedPatches: Array<{ filePath: string; error: string }> }> {
+    ): Promise<{ modifiedFiles: string[]; appliedCount: number; failedPatches: Array<{ filePath: string; error: string }>; deletedFiles: string[] }> {
         const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
         if (!workspaceFolder) {
-            return { modifiedFiles: [], appliedCount: 0, failedPatches: [] };
+            return { modifiedFiles: [], appliedCount: 0, failedPatches: [], deletedFiles: [] };
         }
 
         const modifiedFiles = new Set<string>();
         const failedPatches: Array<{ filePath: string; error: string }> = [];
+        const deletedFiles: string[] = [];
         let appliedCount = 0;
         let xmlLocalIdx = options?.xmlBlockIndexOffset ?? 0;
         let fencedLocalIdx = options?.fencedBlockIndexOffset ?? 0;
@@ -509,7 +571,11 @@ export class ChatPanel {
                         }
                     }
                     if (allowDelete) {
-                        await vscode.commands.executeCommand('lollms-vs-coder.deleteFile', safeDeletePaths, { silent: true, skipConfirm: true });
+                        const delRes: any = await vscode.commands.executeCommand('lollms-vs-coder.deleteFile', safeDeletePaths, { silent: true, skipConfirm: true });
+                        const succeeded: string[] = Array.isArray(delRes?.deletedPaths) ? delRes.deletedPaths : safeDeletePaths;
+                        for (const p of succeeded) {
+                            if (!deletedFiles.includes(p)) deletedFiles.push(p);
+                        }
                     }
                 }
             }
@@ -973,7 +1039,7 @@ export class ChatPanel {
             }
         }
 
-        // 🛡️ GUARDIAN PROTOCOL: Automated Repair Loop
+        // ??? GUARDIAN PROTOCOL: Automated Repair Loop
         if (enableAutoFix && modifiedFiles.size > 0 && !options?.skipGuardianRepairLoop) {
             const urisToFix: vscode.Uri[] = [];
             for (const fp of modifiedFiles) {
@@ -988,7 +1054,8 @@ export class ChatPanel {
         return {
             modifiedFiles: Array.from(modifiedFiles),
             appliedCount,
-            failedPatches
+            failedPatches,
+            deletedFiles
         };
     }
 
@@ -1003,7 +1070,7 @@ export class ChatPanel {
 
         this.log(`Guardian: Starting structural audit for ${filePaths.length} files.`);
 
-        const auditPrompt = `### 🛡️ GUARDIAN AUDIT MISSION
+        const auditPrompt = `### ??? GUARDIAN AUDIT MISSION
 I have just applied changes to the following files: [${filePaths.join(', ')}].
 
 **TASK:**
@@ -1037,7 +1104,7 @@ Perform a cold, critical audit of the current state of these files on disk. Look
             if (cleanResponse.includes("VERIFICATION PASSED") && cleanResponse.length < 50) {
                 this.addMessageToDiscussion({
                     role: 'system',
-                    content: `**🛡️ Guardian Audit**: All ${filePaths.length} files verified structurally sound.`,
+                    content: `**??? Guardian Audit**: All ${filePaths.length} files verified structurally sound.`,
                     skipInPrompt: true
                 });
                 return;
@@ -1051,9 +1118,9 @@ Perform a cold, critical audit of the current state of these files on disk. Look
                 await this.addMessageToDiscussion({
                     id: verifierMsgId,
                     role: 'assistant',
-                    content: `**🛡️ Guardian Audit: Structural Issues Detected**\n\nI've identified indentation or dependency issues in the applied files. Here are the surgical repairs:\n\n${cleanResponse}`,
+                    content: `**??? Guardian Audit: Structural Issues Detected**\n\nI've identified indentation or dependency issues in the applied files. Here are the surgical repairs:\n\n${cleanResponse}`,
                     model: model,
-                    personalityName: '🛡️ Guardian'
+                    personalityName: '??? Guardian'
                 });
             }
 
@@ -1115,7 +1182,7 @@ Perform a cold, critical audit of the current state of these files on disk. Look
           await this.addMessageToDiscussion({
               id: correctionMsgId,
               role: 'system',
-              content: `🛡️ **Sovereign Shield: Patch Application Failed (Attempt ${currentAttempt}/${maxAttempts})**
+              content: `??? **Sovereign Shield: Patch Application Failed (Attempt ${currentAttempt}/${maxAttempts})**
   File: \`${filePath}\`
   Error: \`${errorMsg}\`
   *Summoning the Synaptic Architect to automatically repair the patch based on actual disk content...*`,
@@ -1123,7 +1190,7 @@ Perform a cold, critical audit of the current state of these files on disk. Look
           });
 
           const systemPrompt = "You are a surgical code repair expert. You analyze original files and failing Aider patches, then output a corrected version.";
-          const userPrompt = `### 🛑 SEARCH/REPLACE FAILURE REPORT (ATTEMPT ${currentAttempt} of ${maxAttempts})
+          const userPrompt = `### ?? SEARCH/REPLACE FAILURE REPORT (ATTEMPT ${currentAttempt} of ${maxAttempts})
 The following patch failed to apply to \`${filePath}\`.
 
 **CRITICAL ERROR:** 
@@ -1169,7 +1236,7 @@ ${originalFileContent}
                       const targetPath = attrs.symbol ? `${filePath}:${attrs.symbol}` : filePath;
                       const applySymRes: any = await vscode.commands.executeCommand('lollms-vs-coder.applyFileContent', targetPath, firstXml.rawContent, { silent: true, autoSave: true });
                       if (applySymRes?.success) {
-                          await this.updateMessageContent(correctionMsgId, `🛡️ **Sovereign Shield**: Corrected ${attrs.action} successfully applied to \`${targetPath}\`.`);
+                          await this.updateMessageContent(correctionMsgId, `??? **Sovereign Shield**: Corrected ${attrs.action} successfully applied to \`${targetPath}\`.`);
                           this._failedPatchesRegistry.delete(filePath);
                           return true;
                       }
@@ -1196,13 +1263,13 @@ ${originalFileContent}
               if (fixedBlock && fixedBlock.includes("<<<<<<< SEARCH")) {
                   const normalizedFixedBlock = fixedBlock.replace(/\s+/g, ' ').trim();
 
-                  // 🛑 REPETITION CIRCUIT BREAKER
+                  // ?? REPETITION CIRCUIT BREAKER
                   if (this._failedPatchesRegistry.get(filePath)!.has(normalizedFixedBlock)) {
                       this.log(`Repetitive approach detected for ${filePath}. Blocking execution loop to protect token budget.`, 'WARN');
                       await this.addMessageToDiscussion({
                           id: 'repetition_blocked_' + Date.now(),
                           role: 'system',
-                          content: `🛡️ **Sovereign Shield: Repetitive thought pattern blocked.** 
+                          content: `??? **Sovereign Shield: Repetitive thought pattern blocked.** 
   The AI generated a patch that is identical to a previously failing approach. 
   *Self-correction halted to prevent infinite loops. Please edit manually using the Raw Block tool.*`,
                           skipInPrompt: true
@@ -1214,7 +1281,7 @@ ${originalFileContent}
                   await this.addMessageToDiscussion({
                       id: successMsgId,
                       role: 'system',
-                      content: `🛡️ **Sovereign Shield**: Corrected patch generated. Applying to disk...`,
+                      content: `??? **Sovereign Shield**: Corrected patch generated. Applying to disk...`,
                       skipInPrompt: true
                   });
 
@@ -1222,12 +1289,12 @@ ${originalFileContent}
                   const applyResult: any = await vscode.commands.executeCommand('lollms-vs-coder.replaceCode', filePath, fixedBlock, this, successMsgId, { silent: true, autoSave: true });
 
                   if (applyResult && applyResult.success) {
-                      await this.updateMessageContent(successMsgId, `🛡️ **Sovereign Shield**: Corrected patch successfully applied to \`${filePath}\`.`);
+                      await this.updateMessageContent(successMsgId, `??? **Sovereign Shield**: Corrected patch successfully applied to \`${filePath}\`.`);
                       this._failedPatchesRegistry.delete(filePath);
                       return true;
                   } else {
                       const nextError = applyResult?.error || "Search block mismatch.";
-                      await this.updateMessageContent(successMsgId, `🛡️ **Sovereign Shield**: Corrected patch also failed to apply. Retrying...`);
+                      await this.updateMessageContent(successMsgId, `??? **Sovereign Shield**: Corrected patch also failed to apply. Retrying...`);
                       return await this.triggerSurgicalSelfCorrection(filePath, fixedBlock, nextError, signal, currentAttempt + 1);
                   }
               } else if (cleanResponse.includes('```')) {
@@ -1235,12 +1302,12 @@ ${originalFileContent}
                   const block = match ? match[1].trim() : cleanResponse.trim();
                   const applyResult: any = await vscode.commands.executeCommand('lollms-vs-coder.replaceCode', filePath, block, this, correctionMsgId, { silent: true, autoSave: true });
                   if (applyResult?.success) {
-                      await this.updateMessageContent(correctionMsgId, `🛡️ **Sovereign Shield**: Corrected patch successfully applied to \`${filePath}\`.`);
+                      await this.updateMessageContent(correctionMsgId, `??? **Sovereign Shield**: Corrected patch successfully applied to \`${filePath}\`.`);
                       this._failedPatchesRegistry.delete(filePath);
                       return true;
                   }
               } else {
-                  await this.updateMessageContent(correctionMsgId, `🛡️ **Sovereign Shield**: AI repair produced an invalid format. Please resolve the conflict manually.`);
+                  await this.updateMessageContent(correctionMsgId, `??? **Sovereign Shield**: AI repair produced an invalid format. Please resolve the conflict manually.`);
               }
               return false;
           } catch (e: any) {
@@ -1314,7 +1381,7 @@ ${originalFileContent}
           await this.addMessageToDiscussion({
               id: 'batch_repair_halted_' + Date.now(),
               role: 'system',
-              content: `🛡️ **Batch Apply Repair Halted**
+              content: `??? **Batch Apply Repair Halted**
 ${failedItems.length} update(s) could not be applied after ${MAX_BATCH_REPAIR_ATTEMPTS} attempts:
 ${failedItems.map(f => `- \`${f.filePath}\`: *${f.error}*`).join('\n')}
 
@@ -1331,7 +1398,7 @@ ${failedItems.map(f => `- \`${f.filePath}\`: *${f.error}*`).join('\n')}
       await this.addMessageToDiscussion({
           id: noticeMsgId,
           role: 'system',
-          content: `🛡️ **Batch Apply Partial Failure (${failedItems.length} failed update${failedItems.length > 1 ? 's' : ''})**
+          content: `??? **Batch Apply Partial Failure (${failedItems.length} failed update${failedItems.length > 1 ? 's' : ''})**
 The following update(s) failed to match on disk during Apply All:
 ${failedItems.map(f => `- \`${f.filePath}\`: *${f.error}*`).join('\n')}
 
@@ -1341,7 +1408,7 @@ ${failedItems.map(f => `- \`${f.filePath}\`: *${f.error}*`).join('\n')}
 
       // Itemize each failed update with its exact error, failing patch, and the actual content currently on disk
       const itemizedReports = failedItems.map((item, idx) => {
-          const crossNotice = item.crossFileNotice ? `\n> ⚠️ **${item.crossFileNotice}**\n` : '';
+          const crossNotice = item.crossFileNotice ? `\n> ?? **${item.crossFileNotice}**\n` : '';
           const diskExcerpt = item.diskContent.length > 6000
               ? item.diskContent.substring(0, 6000) + `\n... [truncated at 6000 chars. Total length: ${item.diskContent.length} chars]`
               : item.diskContent;
@@ -1360,13 +1427,13 @@ ${diskExcerpt || '(File is currently empty)'}
 \`\`\``;
       }).join('\n\n---\n\n');
 
-      const repairPrompt = `### 🛑 BATCH APPLICATION FAILURE REPORT (${failedItems.length} update${failedItems.length > 1 ? 's' : ''} failed)
+      const repairPrompt = `### ?? BATCH APPLICATION FAILURE REPORT (${failedItems.length} update${failedItems.length > 1 ? 's' : ''} failed)
 The following code updates failed to apply to disk during the "Apply All" execution.
 
 ${itemizedReports}
 
 ---
-### 🛠️ MANDATORY REPAIR INSTRUCTIONS:
+### ??? MANDATORY REPAIR INSTRUCTIONS:
 1. **MATCH ACTUAL DISK STATE EXACTLY**:
    - For each failed update, inspect the actual ground-truth file content on disk provided above.
    - Your \`<<<<<<< SEARCH\` block MUST be a literal, character-for-character match of the lines currently on disk, including exact indentation (spaces vs tabs) and trailing whitespace.
@@ -1463,7 +1530,7 @@ const normF = f.replace(/\\/g, '/').toLowerCase();
               await this.addMessageToDiscussion({
                   id: 'verifier_fast_' + Date.now(),
                   role: 'system',
-                  content: `🛡️ **Context Verifier (Fast Mode)**\nThe Coder attempted to modify files that were not loaded in active context [C]:\n${unpossessedFiles.map(f => `- \`${f}\``).join('\n')}\n\n*Files fit within context size (~${unpossessedTokens.toLocaleString()} tokens). Files have been automatically loaded [C]. Recalling Coder with blame...*`,
+                  content: `??? **Context Verifier (Fast Mode)**\nThe Coder attempted to modify files that were not loaded in active context [C]:\n${unpossessedFiles.map(f => `- \`${f}\``).join('\n')}\n\n*Files fit within context size (~${unpossessedTokens.toLocaleString()} tokens). Files have been automatically loaded [C]. Recalling Coder with blame...*`,
                   skipInPrompt: true
               });
 
@@ -1471,7 +1538,7 @@ const normF = f.replace(/\\/g, '/').toLowerCase();
                   await this.sendMessage({
                       id: 'user_blame_coder_' + Date.now(),
                       role: 'user',
-                      content: `⚠️ **CONTEXT VERIFIER BLAME**: You attempted to modify the following existing files that were NOT in your active context [C]:
+                      content: `?? **CONTEXT VERIFIER BLAME**: You attempted to modify the following existing files that were NOT in your active context [C]:
 ${unpossessedFiles.map(f => `- \`${f}\``).join('\n')}
 
 **PROTOCOL VIOLATION**: Modifying existing files not visible under 'LOADED FILE CONTENTS' [C] is strictly forbidden.
@@ -1486,7 +1553,7 @@ Now that you possess these files, please deliver the verified code modifications
               await this.addMessageToDiscussion({
                   id: 'verifier_exceed_' + Date.now(),
                   role: 'system',
-                  content: `🛡️ **Context Verifier (Fast Mode)**\nAdding unpossessed files [${unpossessedList}] (~${unpossessedTokens.toLocaleString()} tokens) would exceed context capacity (~${capacity.toLocaleString()} tokens).\n\n*In Fast Mode, you can only use <unmute_files> or <add_files_to_context> for essential files, or solve the task with active files.*`,
+                  content: `??? **Context Verifier (Fast Mode)**\nAdding unpossessed files [${unpossessedList}] (~${unpossessedTokens.toLocaleString()} tokens) would exceed context capacity (~${capacity.toLocaleString()} tokens).\n\n*In Fast Mode, you can only use <unmute_files> or <add_files_to_context> for essential files, or solve the task with active files.*`,
                   skipInPrompt: true
               });
 
@@ -1494,7 +1561,7 @@ Now that you possess these files, please deliver the verified code modifications
                   await this.sendMessage({
                       id: 'user_capacity_notice_' + Date.now(),
                       role: 'user',
-                      content: `⚠️ **CONTEXT CAPACITY NOTICE**: The files you attempted to modify [${unpossessedList}] cannot all be loaded because doing so would exceed context capacity (~${capacity.toLocaleString()} tokens).
+                      content: `?? **CONTEXT CAPACITY NOTICE**: The files you attempted to modify [${unpossessedList}] cannot all be loaded because doing so would exceed context capacity (~${capacity.toLocaleString()} tokens).
 You may ONLY modify files currently visible under 'LOADED FILE CONTENTS' [C].
 If you need to modify files, privilege using <unmute_files> to recover full content (unmute directly upgrades structure-only [D] or muted [M] files to full code [C]). Only use <load_structure> when context is genuinely bloated or files are strictly reference-only.`
                   });
@@ -1660,7 +1727,7 @@ If you need to modify files, privilege using <unmute_files> to recover full cont
   await this.addMessageToDiscussion({
       id: verifierMsgId,
       role: 'system',
-      content: `**🛡️ Verifier**\n*Performing logical audit...*`,
+      content: `**??? Verifier**\n*Performing logical audit...*`,
       skipInPrompt: true 
   });
 
@@ -1677,14 +1744,14 @@ If you need to modify files, privilege using <unmute_files> to recover full cont
       const cleanAudit = stripThinkingTags(response).trim();
 
       const status = cleanOrig === cleanAudit 
-          ? `**🛡️ Verifier**\n*Audit complete. Logic verified successfully (VERIFICATION PASSED).*`
-          : `**🛡️ Verifier**\n*Audit complete. Identified and corrected logical flaws in the draft (REPAIR APPLIED).*`;
+          ? `**??? Verifier**\n*Audit complete. Logic verified successfully (VERIFICATION PASSED).*`
+          : `**??? Verifier**\n*Audit complete. Identified and corrected logical flaws in the draft (REPAIR APPLIED).*`;
 
       await this.updateMessageContent(verifierMsgId, status);
       return stripThinkingTags(response);
       } catch (e: any) {
       this.log(`Verifier Agent failed: ${e.message}`, 'WARN');
-      await this.updateMessageContent(verifierMsgId, `**🛡️ Verifier**\n*Audit failed: ${e.message}. Falling back to original draft.*`);
+      await this.updateMessageContent(verifierMsgId, `**??? Verifier**\n*Audit failed: ${e.message}. Falling back to original draft.*`);
       return content; // Fallback to original content if audit fails
       }
   }
@@ -1775,36 +1842,137 @@ If you need to modify files, privilege using <unmute_files> to recover full cont
   }
 
   /** Run a single sub-agent. Scouts are read-only; only writers apply file mutations. Streams per-agent rounds. */
+
+  /** Run a single sub-agent. Scouts are read-only; only writers apply file mutations. Streams per-agent rounds and gives the agent a live read-only scouting tool loop. */
   private async runSubAgent(opts: { label: string; systemPrompt: string; subtask: string; role: 'scout' | 'writer'; maxRounds: number; targetModel: string; controller: any; processId: string; agentId: string; contextTree: string; selectedContent: string }): Promise<{ report: string }> {
       const { label, systemPrompt, subtask, role, maxRounds, targetModel, controller, processId, agentId, contextTree, selectedContent } = opts;
-      const roleBadge = role === 'writer' ? '✍️ Writer' : '🔍 Scout';
+      const roleBadge = role === 'writer' ? '?? Writer' : '?? Scout';
       const roundMsgId = `subagent_${agentId}`;
+      const escAttr = (v: string) => String(v || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
       const post = (cmd: string, payload: any) => { try { this._panel?.webview?.postMessage({ command: cmd, agentId, label, role, ...payload }); } catch {} };
+
+      // Read-only scouting tool surface advertised to sub-agents (native function calling).
+      const buildNativeTools = (): any[] => {
+          if (!this._discussionCapabilities.nativeToolCalling || !this.agentManager) return [];
+          const allowed = new Set<string>([
+              'get_tree', 'show_file', 'grep_search', 'find_files_by_name',
+              'list_files', 'read_external_file', 'query_architecture', 'read_code_graph'
+          ]);
+          if (this._discussionCapabilities.grepEnabled === false) allowed.delete('grep_search');
+          if (this._discussionCapabilities.sparqlEnabled === false) {
+              allowed.delete('query_architecture');
+              allowed.delete('read_code_graph');
+          }
+          return (this.agentManager.getTools() as any[])
+              .filter(t => t?.name && allowed.has(t.name))
+              .map(t => {
+                  const props: Record<string, any> = {};
+                  const required: string[] = [];
+                  for (const p of (t.parameters || [])) {
+                      props[p.name] = {
+                          type: p.type === 'array' ? 'array' : (p.type === 'number' ? 'number' : (p.type === 'boolean' ? 'boolean' : 'string')),
+                          description: p.description || ''
+                      };
+                      if (p.type === 'array') props[p.name].items = { type: 'string' };
+                      if (p.required) required.push(p.name);
+                  }
+                  return {
+                      type: 'function' as const,
+                      function: { name: t.name, description: t.description || '', parameters: { type: 'object', properties: props, required } }
+                  };
+              });
+      };
+
+      const executeTool = async (name: string, args: any): Promise<{ success: boolean; output: string }> => {
+          const toolDef = this.agentManager?.getTools().find((t: any) => t.name === name);
+          if (!toolDef) return { success: false, output: `Tool '${name}' is not available to sub-agents.` };
+          const env = {
+              agentManager: this.agentManager,
+              workspaceRoot: vscode.workspace.workspaceFolders?.[0],
+              contextManager: this._contextManager,
+              lollmsApi: this._lollmsAPI,
+              skillsManager: this._skillsManager,
+              codeGraphManager: this._codeGraphManager,
+              personalityManager: this._personalityManager,
+              currentPlan: (this.agentManager as any)?.currentPlan || null,
+              sparseMode: this._discussionCapabilities?.sparseMode === true
+          };
+          try {
+              return await toolDef.execute(args || {}, env as any, controller.signal);
+          } catch (e: any) {
+              return { success: false, output: `Runtime error executing ${name}: ${e?.message || e}` };
+          }
+      };
+
       post('subAgentStart', { roleBadge, subtask });
+      try {
+          this._services?.pipelineManager?.reportSubAgentStart(this.discussionId, {
+              id: agentId, label, role, round: 0, maxRounds, status: 'running'
+          });
+      } catch {}
+
       const readOnlyNote = role === 'scout'
           ? '\n- You are a READ-ONLY SCOUT: investigate and report findings. Do NOT emit any file mutation tags.'
           : '\n- You are a WRITER: implement changes using file mutation tags.';
-      const subSysFull = `${systemPrompt}\n\n### 🎭 SUB-AGENT PROTOCOL\nYou are a specialized sub-agent (**${label}**, role: ${role}) spawned by the Main Agent to complete a focused subtask in up to ${maxRounds} rounds.${readOnlyNote}\n- When finished, you MUST output your final report inside:\n<subagent_report>\nSummary of what was done, files modified, and verification results.\n</subagent_report>`;
+      const toolsNote = '\n- Read-only scouting tools are available to you natively (get_tree, show_file, grep_search, find_files_by_name, list_files, read_external_file). Call them to inspect the workspace BEFORE concluding � never guess file contents.';
+      const subSysFull = `${systemPrompt}\n\n### ?? SUB-AGENT PROTOCOL\nYou are a specialized sub-agent (**${label}**, role: ${role}) spawned by the Main Agent to complete a focused subtask in up to ${maxRounds} rounds.${readOnlyNote}${toolsNote}\n- When finished, you MUST output your final report inside:\n<subagent_report>\nSummary of what was done, files modified, and verification results.\n</subagent_report>`;
       const subHistory: ChatMessage[] = [
           { role: 'system', content: subSysFull },
-          { role: 'user', content: `### 🎯 SUBTASK\n${subtask}\n\n### 📂 CONTEXT\n${contextTree}\n\n${selectedContent || ''}` }
+          { role: 'user', content: `### ?? SUBTASK\n${subtask}\n\n### ?? CONTEXT\n${contextTree}\n\n${selectedContent || ''}` }
       ];
-      await this.updateMessageContent(roundMsgId, `&lt;agent_round type="tool" title="${roleBadge}: ${label}" status="running">\nSub-agent working...\n&lt;/agent_round>`, false);
+
+      // Emit raw (never HTML-escaped) round tags; round 1 REPLACES the placeholder so no stale spinner lingers.
+      const appendRound = async (roundTag: string, sr: number) => {
+          await this.updateMessageContent(roundMsgId, sr === 1 ? roundTag : `APPEND_TAG:${roundTag}`, false);
+      };
+      await this.updateMessageContent(roundMsgId, `<agent_round type="tool" title="${escAttr(`${roleBadge}: ${label}`)}" status="running">\nSub-agent initializing�\n</agent_round>`, false);
+
+      const nativeTools = buildNativeTools();
       let finalReport = '';
+
       for (let sr = 1; sr <= maxRounds; sr++) {
           if (controller?.signal?.aborted) break;
           this.processManager.updateDescription(processId, `${roleBadge} (${label}) Round ${sr}/${maxRounds}...`);
           this.updateGeneratingState();
           post('subAgentRound', { round: sr, maxRounds, status: 'running' });
-          const subResp = await this._lollmsAPI.sendChat(subHistory, null, controller.signal, targetModel, { thinking: false });
+          try { this._services?.pipelineManager?.reportSubAgentRound(this.discussionId, agentId, sr); } catch {}
+
+          const toolCalls: Array<{ id: string; name: string; arguments: Record<string, any> }> = [];
+          const subResp = await this._lollmsAPI.sendChat(subHistory, null, controller.signal, targetModel, {
+              thinking: false,
+              tools: nativeTools.length > 0 ? nativeTools : undefined,
+              onToolCalls: (tcs) => { if (Array.isArray(tcs)) toolCalls.push(...tcs); }
+          });
+          if (controller?.signal?.aborted) break;
+
           const cleanSub = stripThinkingTags(subResp).trim();
+          const reportMatch = cleanSub.match(/<subagent_report\b[^>]*>([\s\S]*?)<\/subagent_report>/i);
+
+          // Tool round: execute the requested scouting tools, feed results back, and continue.
+          if (toolCalls.length > 0 && !reportMatch) {
+              const results: string[] = [];
+              for (const tc of toolCalls) {
+                  if (controller?.signal?.aborted) break;
+                  this.processManager.updateDescription(processId, `${roleBadge} (${label}) � ${tc.name}�`);
+                  const r = await executeTool(tc.name, tc.arguments);
+                  results.push(`#### ${r.success ? '?' : '?'} ${tc.name}\n${r.output}`);
+                  post('subAgentChunk', { round: sr, text: `? ${tc.name} ${r.success ? '?' : '?'}` });
+              }
+              subHistory.push({ role: 'assistant', content: cleanSub || `(invoked tools: ${toolCalls.map(t => t.name).join(', ')})` });
+              subHistory.push({ role: 'user', content: `### ?? TOOL RESULTS\n${results.join('\n\n---\n\n')}\n\nContinue your subtask using these results, or emit <subagent_report>...</subagent_report> when done.` });
+              const roundBody = `${cleanSub ? `${cleanSub}\n\n` : ''}${results.join('\n\n')}`;
+              await appendRound(`<agent_round type="tool" title="${escAttr(`${roleBadge} (${label}) � Round ${sr}`)}" status="done">\n${roundBody}\n</agent_round>`, sr);
+              continue;
+          }
+
           subHistory.push({ role: 'assistant', content: cleanSub });
           post('subAgentChunk', { round: sr, text: cleanSub.slice(0, 2000) });
-          await this.updateMessageContent(roundMsgId, `APPEND_TAG:<agent_round type="tool" title="${roleBadge} (${label}) — Round ${sr}" status="done">\n${cleanSub}\n</agent_round>`, false);
+          await appendRound(`<agent_round type="tool" title="${escAttr(`${roleBadge} (${label}) � Round ${sr}`)}" status="done">\n${cleanSub}\n</agent_round>`, sr);
+
           if (role === 'writer' && this._discussionCapabilities.autoApply && (cleanSub.includes('<file') || cleanSub.includes('<<<<<<< SEARCH'))) {
               await this.executeAutomationPipeline(cleanSub, this._activeAgentAnswerId || roundMsgId, controller.signal, processId, { skipContextTools: true, skipGuardianRepairLoop: true });
           }
-          const reportMatch = cleanSub.match(/<subagent_report\b[^>]*>([\s\S]*?)<\/subagent_report>/i);
+
           if (reportMatch) {
               finalReport = reportMatch[1].trim();
               break;
@@ -1815,9 +1983,12 @@ If you need to modify files, privilege using <unmute_files> to recover full cont
               subHistory.push({ role: 'user', content: `Continue or emit <subagent_report>...</subagent_report> to report back to the Main Agent.` });
           }
       }
+
       post('subAgentDone', { report: finalReport || '(No report returned)' });
+      try { this._services?.pipelineManager?.reportSubAgentDone(this.discussionId, agentId, 'done'); } catch {}
       return { report: finalReport };
   }
+
 
   public async updateMessageContent(messageId: string, newContent: string, persist: boolean = true) {
       if (!this._currentDiscussion) return;
@@ -1828,7 +1999,7 @@ If you need to modify files, privilege using <unmute_files> to recover full cont
       const msg = this._currentDiscussion.messages.find(m => m.id === targetId);
       if (msg) {
           if (isAgentStep) {
-              const status = newContent.includes('❌') || newContent.includes('Failure') ? 'failed' : 'done';
+              const status = newContent.includes('?') || newContent.includes('Failure') ? 'failed' : 'done';
               const type = newContent.includes('Test Worker') ? 'exec' : (newContent.includes('Audit Worker') ? 'verify' : 'tool');
               const titleMatch = newContent.match(/Step \d+:\s*(?:\[[^\]]*\]\s*)?`?([^`\n(]+)`?/);
               const title = titleMatch ? titleMatch[1].trim() : `Step ${messageId.replace(/agent_(task|step)_/, '')}`;
@@ -1861,14 +2032,14 @@ If you need to modify files, privilege using <unmute_files> to recover full cont
           }
       } else if (messageId) {
           // Materialize the agent round as a new message so it renders in the same chat panel
-          const isRoundId = messageId.startsWith('agent_') || messageId.startsWith('verifier_') || messageId.startsWith('debug_') || messageId.startsWith('lib_');
+          const isRoundId = messageId.startsWith('agent_') || messageId.startsWith('subagent_') || messageId.startsWith('verifier_') || messageId.startsWith('debug_') || messageId.startsWith('lib_');
           if (isRoundId) {
               const roundMessage: ChatMessage = {
                   id: messageId,
                   role: 'assistant',
                   content: newContent,
                   model: this._currentDiscussion.model || this._lollmsAPI.getModelName(),
-                  personalityName: '🤖 Agent Round',
+                  personalityName: '?? Agent Round',
                   timestamp: Date.now()
               };
               this._currentDiscussion.messages.push(roundMessage);
@@ -1878,7 +2049,10 @@ If you need to modify files, privilege using <unmute_files> to recover full cont
           }
       }
       if (this._panel.webview && !this._isDisposed) {
-          this._panel.webview.postMessage({ command: 'updateMessage', messageId: targetId, newContent: msg ? msg.content : newContent, isFinal: persist });
+          const postedContent = msg
+              ? msg.content
+              : (typeof newContent === 'string' && newContent.startsWith('APPEND_TAG:') ? newContent.substring(11) : newContent);
+          this._panel.webview.postMessage({ command: 'updateMessage', messageId: targetId, newContent: postedContent, isFinal: persist });
       }
   }
 
@@ -2681,6 +2855,9 @@ private getPreviousTurnFiles(): Set<string> {
             command: 'updateModels',
             models: modelsWithVision,
             currentModel: activeModel,
+            // The globally configured default model (lollmsVsCoder.modelName) so the wizard
+            // can preselect it instead of blindly defaulting to the first item in the list.
+            defaultModel: this._lollmsAPI.getModelName(),
             preserveOnEmpty
         });
 
@@ -2691,6 +2868,7 @@ private getPreviousTurnFiles(): Set<string> {
                         command: 'updateModels',
                         models: modelsWithVision,
                         currentModel: panel._currentDiscussion?.model || this._lollmsAPI.getModelName(),
+                        defaultModel: this._lollmsAPI.getModelName(),
                         preserveOnEmpty: true
                     });
                 }
@@ -3049,6 +3227,13 @@ public async commitDiscussionFilesToGlobal(): Promise<void> {
                         ? self.getCurrentPersonaSystemPrompt().trim()
                         : stripLibrarianReferences(self.getCurrentPersonaSystemPrompt().trim());
 
+                    (self._discussionCapabilities as any).nativeToolCalling = (self._discussionCapabilities as any).nativeToolCallingExplicit === false ? false : !!(
+                        self._discussionCapabilities.agentMode === true ||
+                        (self._discussionCapabilities as any).autoExecuteTools === true ||
+                        (self._discussionCapabilities as any).autoExecuteScouting === true ||
+                        (self._discussionCapabilities as any).autoMode === true ||
+                        (self._discussionCapabilities as any).multiAgentMode === true
+                    );
                     systemText = await getProcessedSystemPrompt(
                         'chat', 
                         self._discussionCapabilities, 
@@ -3170,7 +3355,7 @@ public async commitDiscussionFilesToGlobal(): Promise<void> {
                             }
                         });
                     }
-                    // 🛡️ INDEPENDENT TOKENIZATION (Heuristic-First with Opt-In Precise Server-Side Calls)
+                    // ??? INDEPENDENT TOKENIZATION (Heuristic-First with Opt-In Precise Server-Side Calls)
                     const getFastHash = (str: string): string => {
                         let hash = 0;
                         for (let i = 0; i < str.length; i++) {
@@ -3726,7 +3911,7 @@ public async commitDiscussionFilesToGlobal(): Promise<void> {
           await this.addMessageToDiscussion({
               id: contextAgentMsgId,
               role: 'system',
-              content: `**🧠 Librarian**\n*Scouting for: "${objective}"*\n\n`,
+              content: `**?? Librarian**\n*Scouting for: "${objective}"*\n\n`,
               skipInPrompt: true 
           });
 
@@ -3750,7 +3935,7 @@ public async commitDiscussionFilesToGlobal(): Promise<void> {
             );
 
             if (result.analysis) {
-                const header = `### 🧠 MANUAL CONTEXT ANALYSIS\n`;
+                const header = `### ?? MANUAL CONTEXT ANALYSIS\n`;
                 this._currentDiscussion.discussion_data_zone = (this._currentDiscussion.discussion_data_zone || "") + `\n${header}${result.analysis}\n`;
                 
                 // Persistence check
@@ -3767,7 +3952,7 @@ public async commitDiscussionFilesToGlobal(): Promise<void> {
       } catch (e: any) {
           if (e.name !== 'AbortError' && e.message !== 'AbortError') {
             this.log(`Manual Auto-Context failed: ${e.message}`, 'ERROR');
-            this.addMessageToDiscussion({ role: 'system', content: `❌ Auto-Context Failed: ${e.message}` });
+            this.addMessageToDiscussion({ role: 'system', content: `? Auto-Context Failed: ${e.message}` });
           }
       } finally {
           this.processManager.unregister(processId);
@@ -4075,7 +4260,7 @@ Please provide the **FULL CONTENT** of the file instead using the format:
           return;
       }
 
-      let historyText = `## 🕒 CHAT HISTORY\n\n`;
+      let historyText = `## ?? CHAT HISTORY\n\n`;
       msgs.forEach(m => {
           let raw = Array.isArray(m.content) ? m.content.map((c: any) => c.type === 'text' ? c.text : '[Image]').join('\n') : (m.content || '');
           const cleaned = stripThinkingTags(raw)
@@ -4095,7 +4280,7 @@ Please provide the **FULL CONTENT** of the file instead using the format:
       }
 
       await vscode.env.clipboard.writeText(historyText.trim() + '\n');
-      vscode.window.showInformationMessage("✅ Chat history copied to clipboard.");
+      vscode.window.showInformationMessage("? Chat history copied to clipboard.");
   }
 
   private async copyFullPromptToClipboard(draftMessage: string) {
@@ -4164,11 +4349,11 @@ Please provide the **FULL CONTENT** of the file instead using the format:
                       for (const f of allF) {
                           const iso = await this._contextManager.generateIsolatedProjectTree(f, undefined, exportCapabilities);
                           if (iso && iso.trim().length > 10) {
-                              treeContent += `### 🌳 ${f.name.toUpperCase()} — FILE STRUCTURE\n${iso}\n`;
+                              treeContent += `### ?? ${f.name.toUpperCase()} � FILE STRUCTURE\n${iso}\n`;
                           }
                       }
                   }
-                  treeContent = treeContent.replace(/^## 🌳 PROJECT STRUCTURE\s*/i, '').trim();
+                  treeContent = treeContent.replace(/^## ?? PROJECT STRUCTURE\s*/i, '').trim();
               }
 
               const context = {
@@ -4199,23 +4384,23 @@ Please provide the **FULL CONTENT** of the file instead using the format:
               const projectName = contextData?.projectName || "Unknown Project";
               const treeSection = isSparseExport
                   ? ''
-                  : `\n## 🌳 PROJECT STRUCTURE\n${context.tree || 'No tree provided.'}\n`;
+                  : `\n## ?? PROJECT STRUCTURE\n${context.tree || 'No tree provided.'}\n`;
               const filesSection = isSparseExport
                   ? ''
                   : (context.files && context.files.trim().length > 0
-                      ? `\n## 📄 LOADED FILE CONTENTS\n\n${context.files}`
-                      : `\n## 📄 LOADED FILE CONTENTS\nNo files currently loaded in context.`);
+                      ? `\n## ?? LOADED FILE CONTENTS\n\n${context.files}`
+                      : `\n## ?? LOADED FILE CONTENTS\nNo files currently loaded in context.`);
 
               let fullText = `
-# 🧊 PROJECT SNAPSHOT: ${projectName.toUpperCase()} FOR EXTERNAL LLM
+# ?? PROJECT SNAPSHOT: ${projectName.toUpperCase()} FOR EXTERNAL LLM
 
-## 📜 SYSTEM INSTRUCTIONS & PERSONA
+## ?? SYSTEM INSTRUCTIONS & PERSONA
 ${systemPrompt}
 ${treeSection}${filesSection}
 
 ---
 
-## 🕒 CHAT HISTORY
+## ?? CHAT HISTORY
 `.trim() + "\n\n";
 
               if (this._currentDiscussion) {
@@ -4243,7 +4428,7 @@ ${treeSection}${filesSection}
 
               progress.report({ message: "Writing to clipboard..." });
               await vscode.env.clipboard.writeText(fullText);
-              vscode.window.showInformationMessage("✅ Full context and prompt copied to clipboard.");
+              vscode.window.showInformationMessage("? Full context and prompt copied to clipboard.");
           } catch (e: any) {
               vscode.window.showErrorMessage(`Failed to copy: ${e.message}`);
           } finally {
@@ -4749,6 +4934,7 @@ ${treeSection}${filesSection}
 
 
   public async sendMessage(message: ChatMessage, autoContext: boolean = false) {
+      try { this._services?.pipelineManager?.clearAttention(this.discussionId); } catch {}
     if (this._isDisposed || !this._currentDiscussion || !this.processManager) return;
 
     if (this._inputResolver) {
@@ -4772,7 +4958,7 @@ ${treeSection}${filesSection}
                 }
                 activeMsg.content = activeMsg.content.replace(
                     /<(?:lollms_form|form)\b[\s\S]*?<\/(?:lollms_form|form)>/gi,
-                    `\n> ✅ **Decision Confirmed:** ${summaryText}\n`
+                    `\n> ? **Decision Confirmed:** ${summaryText}\n`
                 );
                 if (!this._currentDiscussion.id.startsWith('temp-')) {
                     await this._discussionManager.saveDiscussion(this._currentDiscussion);
@@ -4849,7 +5035,7 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
                 }
                 activeMsg.content = activeMsg.content.replace(
                     /<(?:lollms_form|form)\b[\s\S]*?<\/(?:lollms_form|form)>/gi,
-                    `\n> ✅ **Decision Confirmed:** ${summaryText}\n`
+                    `\n> ? **Decision Confirmed:** ${summaryText}\n`
                 );
                 if (!this._currentDiscussion.id.startsWith('temp-')) {
                     await this._discussionManager.saveDiscussion(this._currentDiscussion);
@@ -4996,12 +5182,12 @@ if (isNewUserPrompt && !(message as any).isMultiPartContinuation) {
                 await this._gitIntegration.createAndCheckoutBranch(workspaceFolder, debugBranch);
                 await this.addMessageToDiscussion({ 
                     role: 'system', 
-                    content: `🛡️ **Debugger Sandbox**: Switched to branch \`${debugBranch}\`. I can now safely run instrumentation.` 
+                    content: `??? **Debugger Sandbox**: Switched to branch \`${debugBranch}\`. I can now safely run instrumentation.` 
                 });
             } else {
                 await this.addMessageToDiscussion({ 
                     role: 'system', 
-                    content: `⚠️ **Debugger Warning**: Workspace has uncommitted changes. Proceeding without creating a sandbox branch.` 
+                    content: `?? **Debugger Warning**: Workspace has uncommitted changes. Proceeding without creating a sandbox branch.` 
                 });
             }
         }
@@ -5027,7 +5213,7 @@ if (isNewUserPrompt && !(message as any).isMultiPartContinuation) {
             await this.addMessageToDiscussion({ 
                 id: herdMessageId, 
                 role: 'system', 
-                content: `### 🐂 Herd Discussion\n\n*Planning team...*`, 
+                content: `### ?? Herd Discussion\n\n*Planning team...*`, 
                 skipInPrompt: true 
             });
 
@@ -5044,7 +5230,7 @@ if (isNewUserPrompt && !(message as any).isMultiPartContinuation) {
 
             if (!plan) {
                 await this.updateMessageContent(herdMessageId, 
-                    `### 🐂 Herd Discussion\n\n❌ No model pool configured. Add models to \`lollmsVsCoder.herdDynamicModelPool\` in settings.`
+                    `### ?? Herd Discussion\n\n? No model pool configured. Add models to \`lollmsVsCoder.herdDynamicModelPool\` in settings.`
                 );
                 this.processManager.unregister(processId);
                 this.updateGeneratingState();
@@ -5185,7 +5371,7 @@ if (isNewUserPrompt && !(message as any).isMultiPartContinuation) {
         const isFormSubmission = typeof rawUserPromptText === 'string' && rawUserPromptText.startsWith('FORM_SUBMISSION:');
         const isPlanConfirmation = useLibrarianPre && isConfirmationText && lastAssistantHadPlan;
 
-        // ── UNIFIED SINGLE ASSISTANT MESSAGE INITIALIZATION ──
+        // -- UNIFIED SINGLE ASSISTANT MESSAGE INITIALIZATION --
         // Everything for this turn (Librarian directive + Coder implementation) lives in this ONE message!
         assistantMessageId = 'assistant_' + Date.now().toString() + Math.random().toString(36).substring(2);
         currentFullResponseBuffer = "";
@@ -5207,7 +5393,7 @@ if (isNewUserPrompt && !(message as any).isMultiPartContinuation) {
 
         await this.addMessageToDiscussion(initialAssistantMessage, true);
 
-        // ── STEP 1: LIBRARIAN MASTER ARCHITECTURAL DIRECTIVE (CONTROLLED BY AUTOMATION TOGGLE) ──
+        // -- STEP 1: LIBRARIAN MASTER ARCHITECTURAL DIRECTIVE (CONTROLLED BY AUTOMATION TOGGLE) --
         const isSparseMode = this._discussionCapabilities.sparseMode === true;
         const useLibrarian = !isSparseMode && this._discussionCapabilities.useLibrarian === true && this._discussionCapabilities.contextGovernorEnabled !== false;
         const isFastMode = !useLibrarian;
@@ -5297,6 +5483,14 @@ if (isNewUserPrompt && !(message as any).isMultiPartContinuation) {
         let consecutiveCompressionLoopCount = 0;
         let consecutiveEmptyTurns = 0;
         let forceFinalAnswerNoTools = false;
+        // Repetition policy: two successive tool calls with DIFFERENT parameters are NEVER a loop.
+        // Only an EXACT (tag+params) repeat with NO intermediary side-effect counts. Even then we
+        // "shake" the model (temperature bump + rotating nudge) and retry up to 3 times before we
+        // ever force a final answer � stopping early costs a full human intervention.
+        let isDuplicateRepetition = false;
+        let consecutiveIdenticalRepetitions = 0;
+        let repetitionTemperatureBoost = 0;
+        let forceStopForRepetition = false;
         let patchesAppliedInLoop = false;
         let formDetectedInTurn = false;
         let userInteractionDemandedInTurn = false;
@@ -5318,6 +5512,9 @@ if (isNewUserPrompt && !(message as any).isMultiPartContinuation) {
         const roundMetrics: Array<{ round: number; durationMs: number; generationMs: number; executionMs: number; inputTokens: number; outputTokens: number; scoutingCount: number; patchesCount: number }> = [];
         let harnessStatsEmitted = false;
         let stoppedByMaxRounds = false;
+        // Definitive stop reason for THIS TURN, set by whichever terminal branch ended the auto-mode loop.
+        // Distinct from the per-round "continuation" markers above; included in the harness_stats payload.
+        let turnStopReason: string = 'unknown';
 
 
 
@@ -5468,9 +5665,9 @@ if (isNewUserPrompt && !(message as any).isMultiPartContinuation) {
                 const missionBriefingText = this._contextManager.renderBriefing(this._currentDiscussion);
                 const memoryBlockInState = projectMemory ? `\n${projectMemory}\n` : "";
                 const sparseHeader = [
-                    missionBriefingText ? `#### 🎯 MISSION BRIEFING & PROJECT-WIDE MEMORY\n${missionBriefingText}` : "",
+                    missionBriefingText ? `#### ?? MISSION BRIEFING & PROJECT-WIDE MEMORY\n${missionBriefingText}` : "",
                     memoryBlockInState.trim(),
-                    knowledgeText ? `#### 🏛️ CODE KNOWLEDGE (KNOWLEDGE.md)\n${knowledgeText}` : ""
+                    knowledgeText ? `#### ??? CODE KNOWLEDGE (KNOWLEDGE.md)\n${knowledgeText}` : ""
                 ].filter(Boolean).join('\n\n');
 
                 let sparsePromptStr = '';
@@ -5486,7 +5683,7 @@ if (isNewUserPrompt && !(message as any).isMultiPartContinuation) {
                         try {
                             const parsedForm = JSON.parse(promptStr.substring(16).trim());
                             const entries = Object.entries(parsedForm).map(([k, v]) => `- **${k}**: ${v}`).join('\n');
-                            sparsePromptStr = `### ✅ USER FORM SUBMISSION\nThe user submitted the requested form with these answers:\n${entries}\n\nProceed immediately using these answers.`;
+                            sparsePromptStr = `### ? USER FORM SUBMISSION\nThe user submitted the requested form with these answers:\n${entries}\n\nProceed immediately using these answers.`;
                         } catch {}
                     }
                 }
@@ -5501,8 +5698,8 @@ if (isNewUserPrompt && !(message as any).isMultiPartContinuation) {
                 }
 
                 const sparseBaseHeader = [
-                    missionBriefingText ? `#### 🎯 MISSION BRIEFING & PROJECT-WIDE MEMORY\n${missionBriefingText}` : "",
-                    knowledgeText ? `#### 🏛️ CODE KNOWLEDGE (KNOWLEDGE.md)\n${knowledgeText}` : ""
+                    missionBriefingText ? `#### ?? MISSION BRIEFING & PROJECT-WIDE MEMORY\n${missionBriefingText}` : "",
+                    knowledgeText ? `#### ??? CODE KNOWLEDGE (KNOWLEDGE.md)\n${knowledgeText}` : ""
                 ].filter(Boolean).join('\n\n');
 
                 let combinedSparseText = (history.length === 0 && sparseBaseHeader)
@@ -5532,20 +5729,20 @@ if (isNewUserPrompt && !(message as any).isMultiPartContinuation) {
             const knowledgeText = isLibrarianInactive ? "" : (activeContextData.governorReport || "");
             const missionBriefingText = this._contextManager.renderBriefing(this._currentDiscussion);
             const leanNotice = isLeanStage1 ? `
-> ⚡ **STAGE 1 STRIPPED SIGNATURES NOTICE**:
+> ? **STAGE 1 STRIPPED SIGNATURES NOTICE**:
 > Files tagged \`[C]\` below are currently presented with **stripped signatures, interfaces, and contracts** for your Stage 1 assessment.
 > In Stage 3, the **100% complete, full raw source code** of all declared target edit files will be automatically loaded into your prompt.
 > Do NOT hallucinate that you need to reopen, reload, or ask to unmute files tagged \`[C]\`!
 ` : "";
             const memoryBlockInState = projectMemory ? `\n${projectMemory}\n` : "";
             const compressionNotice = activeContextData.compressionReport
-                ? `\n### 🗜️ CONTEXT COMPRESSION NOTICE\n${activeContextData.compressionReport}\n`
+                ? `\n### ??? CONTEXT COMPRESSION NOTICE\n${activeContextData.compressionReport}\n`
                 : "";
 
             const estTotalTok = (this._currentDiscussion?.lastTokenMetrics?.total) || Math.ceil((activeContextData.selectedFilesContent || '').length / 3.5);
             const maxCtxTok = (this._currentDiscussion?.lastTokenMetrics?.contextSize) || getContextLimitForModel(targetModel) || 128000;
             const ctxPct = Math.min(100, Math.round((estTotalTok / maxCtxTok) * 100));
-            const usageHeader = `context_usage: round=${currentTurnIndex} · used=${(estTotalTok / 1000).toFixed(1)}k/${Math.round(maxCtxTok / 1000)}k · %=${ctxPct}`;
+            const usageHeader = `context_usage: round=${currentTurnIndex} � used=${(estTotalTok / 1000).toFixed(1)}k/${Math.round(maxCtxTok / 1000)}k � %=${ctxPct}`;
 
             let scratchpadSection = "";
             try {
@@ -5559,7 +5756,7 @@ if (isNewUserPrompt && !(message as any).isMultiPartContinuation) {
                         if (spText) {
                             const spLines = spText.split('\n');
                             const tail = spLines.slice(-30).join('\n');
-                            scratchpadSection = `\n#### 📝 RESUMED STATE & DURABLE SCRATCHPAD (.lollms/scratchpad.md)\n${tail}\n`;
+                            scratchpadSection = `\n#### ?? RESUMED STATE & DURABLE SCRATCHPAD (.lollms/scratchpad.md)\n${tail}\n`;
                         }
                     }
                 }
@@ -5567,24 +5764,24 @@ if (isNewUserPrompt && !(message as any).isMultiPartContinuation) {
 
             const stateText = `
 ${usageHeader}
-### 📂 ATTACHED PROJECT CONTEXT (CURRENT GROUND TRUTH)
+### ?? ATTACHED PROJECT CONTEXT (CURRENT GROUND TRUTH)
 ${compressionNotice}${scratchpadSection}
 I am providing you with the real-time, ground-truth state of my project files on disk and in my editor.
 NOTE: This loaded content is your SOLE source of truth. Do NOT assume that patches or changes you suggested in previous turns are applied unless they appear in the file content below.
 
-#### 📜 FILE MODIFICATION & STRUCTURE RULES:
+#### ?? FILE MODIFICATION & STRUCTURE RULES:
 1. **FULL CONTENT OR LOADED SYMBOLS ALLOWED FOR EDITS**: You can modify any file loaded in full under LOADED FILE CONTENTS [C], **OR** directly update any symbol whose implementation is already loaded in mode="symbols" using <file path="..." action="update_symbol" symbol="SymbolName"> or <file path="..." action="patch"> (you do NOT need the full file to update already-loaded symbols).
 2. **PRIVILEGE UNMUTE (FULL CODE) OVER STRUCTURE WHEN BUDGET ALLOWS**: Generating structure from code takes extra time. When you are not constrained by token budget, **privilege using <unmute_files> on its own lines to get full code directly**.
 3. **UPGRADE STRUCTURE TO FULL CODE VIA UNMUTE**: Emitting <unmute_files> automatically transitions files from **structure-only [D]** directly to **full code [C]**, as well as unmuting [M] files to full code [C].
 4. **USE STRUCTURE / SYMBOLS WHEN RESOURCE-CONSTRAINED**: When context budget is tight, use <manage_symbols path="..." activate="Sym1, Sym2" /> or <load_structure path="..." /> to keep only the few needed symbols in full while compacting the rest. Never attempt to patch a file in bare structure-only mode without its target symbol loaded.
 ${leanNotice}
-${missionBriefingText ? `#### 🎯 MISSION BRIEFING & PROJECT-WIDE MEMORY\n${missionBriefingText}\n` : ""}
+${missionBriefingText ? `#### ?? MISSION BRIEFING & PROJECT-WIDE MEMORY\n${missionBriefingText}\n` : ""}
 ${memoryBlockInState}
-${knowledgeText ? `#### 🏛️ CODE KNOWLEDGE (KNOWLEDGE.md)\n${knowledgeText}\n` : ""}
-#### 🌳 PROJECT STRUCTURE
+${knowledgeText ? `#### ??? CODE KNOWLEDGE (KNOWLEDGE.md)\n${knowledgeText}\n` : ""}
+#### ?? PROJECT STRUCTURE
 ${activeContextData.projectTree || "```text\n./: [Workspace root]\n```"}
 
-${activeContextData.selectedFilesContent ? `#### 📄 LOADED FILE CONTENTS\n${activeContextData.selectedFilesContent}` : "*(No files currently selected)*"}
+${activeContextData.selectedFilesContent ? `#### ?? LOADED FILE CONTENTS\n${activeContextData.selectedFilesContent}` : "*(No files currently selected)*"}
 --------------------------------------------------`.trim();
 
             let userContentPayload: any = stateText;
@@ -5602,12 +5799,12 @@ ${activeContextData.selectedFilesContent ? `#### 📄 LOADED FILE CONTENTS\n${ac
                     try {
                         const parsedForm = JSON.parse(promptStr.substring(16).trim());
                         const entries = Object.entries(parsedForm).map(([k, v]) => `- **${k}**: ${v}`).join('\n');
-                        effectivePromptStr = `### ✅ USER FORM SUBMISSION\nThe user submitted the requested form with these answers:\n${entries}\n\nProceed immediately using these answers.`;
+                        effectivePromptStr = `### ? USER FORM SUBMISSION\nThe user submitted the requested form with these answers:\n${entries}\n\nProceed immediately using these answers.`;
                     } catch {}
                 }
                 
                 const confirmationNudge = isPlanConfirmation ? `
-\n\n### 🚀 PLAN CONFIRMED: MANDATORY STAGE 3 CODE IMPLEMENTATION
+\n\n### ?? PLAN CONFIRMED: MANDATORY STAGE 3 CODE IMPLEMENTATION
 The user has CONFIRMED and VALIDATED your plan.
 - **STAGE 3 IS ACTIVE NOW**: You MUST immediately implement the verified code.
 - **DO NOT REPEAT STAGE 2**: Do NOT restate the plan, do NOT ask for confirmation again.
@@ -5710,6 +5907,7 @@ The user has CONFIRMED and VALIDATED your plan.
                     };
                 }
             }
+            this._discussionCapabilities.nativeToolCalling = this.resolveNativeToolCalling(isAutoModeActive, forceFinalAnswerNoTools);
             cachedSparseSystemPrompt = await getProcessedSystemPrompt(
                 'chat',
                 this._discussionCapabilities,
@@ -5734,7 +5932,8 @@ The user has CONFIRMED and VALIDATED your plan.
             if (controller?.signal.aborted || currentTurnIndex >= maxTurnsLimit) {
                 if (currentTurnIndex >= maxTurnsLimit && !controller?.signal.aborted) {
                     stoppedByMaxRounds = true;
-                    const limitNotice = `🛑 **Stopped: Max Auto-Mode Rounds Reached** (${maxTurnsLimit}/${maxTurnsLimit} rounds). Any pending patches from the last round have been processed.\n\n➡️ **Do you want me to continue?** Reply "continue" (or hit Continue) and I will extend the round budget and keep working. (Tip: while auto-executing, the model can self-extend by emitting \`[[request_more_rounds]]\` before the budget runs out.)`;
+                    turnStopReason = 'max_rounds';
+                    const limitNotice = `?? **Stopped: Max Auto-Mode Rounds Reached** (${maxTurnsLimit}/${maxTurnsLimit} rounds). Any pending patches from the last round have been processed.\n\n?? **Do you want me to continue?** Reply "continue" (or hit Continue) and I will extend the round budget and keep working. (Tip: while auto-executing, the model can self-extend by emitting \`[[request_more_rounds]]\` before the budget runs out.)`;
                     const limitCollapsible = `\n\n<details class="processing-block"><summary style="color:var(--vscode-charts-orange);"><i class="codicon codicon-warning"></i> Stopped: Max Auto-Mode Rounds Reached (${maxTurnsLimit}/${maxTurnsLimit} rounds)</summary><div class="processing-body">\n\n${limitNotice}\n\n</div></details>
 
 \n\n`;
@@ -5811,10 +6010,14 @@ The user has CONFIRMED and VALIDATED your plan.
             this.updateGeneratingState();
 
             const scratchpadBlock = completedDynamicActions.length > 0 
-                ? `\n### 🧠 MEMORY SCRATCHPAD (YOUR COMPLETED RESEARCH STEPS)\n` + 
+                ? `\n### ?? MEMORY SCRATCHPAD (YOUR COMPLETED RESEARCH STEPS)\n` + 
                   completedDynamicActions.map((a, i) => `${i+1}. ${a}`).join('\n')
                 : "";
 
+            // Native tool calling gate (per round): when the model is actually handed OpenAI-style
+            // function tools, the system prompt must NOT mention legacy XML tags � otherwise the model
+            // gets confused and emits both. `forceFinalAnswerNoTools` can flip mid-turn, so refresh it.
+            this._discussionCapabilities.nativeToolCalling = this.resolveNativeToolCalling(isAutoModeActive, forceFinalAnswerNoTools);
             const finalBaseInstructions = (isSparseMode && cachedSparseSystemPrompt !== null)
                 ? cachedSparseSystemPrompt
                 : await getProcessedSystemPrompt(
@@ -5854,14 +6057,46 @@ The user has CONFIRMED and VALIDATED your plan.
             let turnEndedByTag = false;
             let detectedEndTagStr = "";
             const nativeToolCalls: Array<{ id: string; name: string; arguments: Record<string, any> }> = [];
-            const nativeTools = (isAutoModeActive && !forceFinalAnswerNoTools && this.agentManager)
+            // Native tool-call surface: expands the deterministic tool-call whitelist so the model does
+            // NOT have to emit fragile text tags (the leading cause of failed auto-mode rounds).
+            // Scouting + code-gen tools are exposed natively; only tools that require discussion-state
+            // bookkeeping (mute_files, unmute_files, add_files_to_context, load_structure, manage_symbols)
+            // stay tag-only because the generic tool.executor does not own that state.
+            // NOTE: names MUST match the `name` fields in src/tools/builtins/*.ts exactly.
+            const nativeToolWhitelist = new Set<string>([
+                'get_tree', 'show_file', 'grep_search', 'show_symbol', 'read_external_file',
+                'query_architecture', 'read_code_graph', 'find_files_by_name',
+                'read_file', 'read_files', 'read_file_relations', 'list_files', 'peek_at_context',
+                'generate_code', 'edit_code', 'update_function',
+                'run_tests', 'run_file',
+                // Destructive FS: the `delete_file` builtin takes a `paths` array and moves
+                // files to the OS trash (with security-guard path validation) � expose it as
+                // a native tool too so agents don't rely on the fragile XML tag.
+                'delete_file'
+            ]);
+            if (this._discussionCapabilities.allowCodeExecution === true) {
+                nativeToolWhitelist.add('execute_command');
+                nativeToolWhitelist.add('execute_python_script');
+            }
+            // In Sparse Mode the append-only KV cache forbids ANY context-mutating tool.
+            // Never advertise them natively � the model must only see get_tree/show_file/grep.
+            const sparseForbiddenNative = new Set<string>([
+                'show_symbol', 'load_structure', 'manage_symbols',
+                'unmute_files', 'mute_files', 'remove_files_from_context',
+                'add_files_to_context', 'peek_files', 'peek_at_context',
+                'read_file', 'read_files', 'read_file_relations', 'update_function'
+            ]);
+            const isSparseCapabilities = this._discussionCapabilities.sparseMode === true;
+            const nativeTools = (this._discussionCapabilities.nativeToolCalling === true && this.agentManager)
                 ? this.agentManager.getTools()
-                    .filter((t: any) => {
-                        if (!t?.name) return false;
-                        if (this._discussionCapabilities.grepEnabled === false && (t.name === 'grep_search' || t.name === 'search_files')) return false;
-                        if (this._discussionCapabilities.sparqlEnabled === false && (t.name === 'query_architecture' || t.name === 'read_code_graph')) return false;
-                        return ['get_tree', 'show_file', 'grep_search', 'show_symbol', 'read_external_file', 'run_tests', 'query_architecture', 'find_files_by_name'].includes(t.name);
-                    })
+                .filter((t: any) => {
+                    if (!t?.name) return false;
+                    if (isSparseCapabilities && sparseForbiddenNative.has(t.name)) return false;
+                    if (this._discussionCapabilities.grepEnabled === false && t.name === 'grep_search') return false;
+                    if (this._discussionCapabilities.sparqlEnabled === false && (t.name === 'query_architecture' || t.name === 'read_code_graph')) return false;
+                    if (this._discussionCapabilities.fileDelete === false && t.name === 'delete_file') return false;
+                    return nativeToolWhitelist.has(t.name);
+                })
                     .map((t: any) => {
                         const props: Record<string, any> = {};
                         const required: string[] = [];
@@ -5883,6 +6118,16 @@ The user has CONFIRMED and VALIDATED your plan.
                         };
                     })
                 : undefined;
+            // Special-tag capabilities (note, preserve, peek_files, mute/unmute, spawn_subagent�)
+            // are advertised as NATIVE tools so the model never guesses an XML syntax. Their
+            // native calls are coerced back to canonical tags by coerceSpecialToolCallAliases().
+            const specialNativeTools = (this._discussionCapabilities.nativeToolCalling === true)
+                ? getActiveSpecialTags(this._discussionCapabilities).map(toNativeFunctionSchema)
+                : [];
+            const combinedNativeTools = [
+                ...(nativeTools || []),
+                ...specialNativeTools
+            ];
             const turnStreamController = new AbortController();
             const onParentAbort = () => turnStreamController.abort();
             if (controller.signal.aborted) {
@@ -5901,7 +6146,7 @@ The user has CONFIRMED and VALIDATED your plan.
                     if (controller?.signal.aborted || turnStreamController.signal.aborted) return;
                     if (firstTokenTimestamp === undefined) {
                         firstTokenTimestamp = Date.now();
-                        // Only now is the model actually "coding" — until the first token we were merely waiting.
+                        // Only now is the model actually "coding" � until the first token we were merely waiting.
                         this.processManager.updateDescription(processId, isFastMode ? "Coding..." : `Coding... (Round ${currentTurnIndex}/${maxTurnsLimit})`);
                     }
                     turnResponse += chunk;
@@ -5921,9 +6166,11 @@ The user has CONFIRMED and VALIDATED your plan.
                     });
                 }, turnStreamController.signal, this._currentDiscussion!.model, {
                     capabilities: this._discussionCapabilities,
-                    temperature: this._discussionCapabilities.enableTemperature ? this._discussionCapabilities.temperature : undefined,
+                    temperature: repetitionTemperatureBoost > 0
+                        ? Math.min(2, (this._discussionCapabilities.enableTemperature ? (this._discussionCapabilities.temperature ?? 0.7) : 0.7) + repetitionTemperatureBoost)
+                        : (this._discussionCapabilities.enableTemperature ? this._discussionCapabilities.temperature : undefined),
                     maxTokens: this._discussionCapabilities.enableMaxTokens ? this._discussionCapabilities.maxTokens : undefined,
-                    tools: nativeTools && nativeTools.length > 0 ? nativeTools : undefined,
+                    tools: combinedNativeTools.length > 0 ? combinedNativeTools : undefined,
                     onToolCalls: (tcs) => { nativeToolCalls.push(...tcs); }
                 });
             } catch (err: any) {
@@ -6020,7 +6267,7 @@ The user has CONFIRMED and VALIDATED your plan.
                 }
             };
 
-            // --- 🔄 EXTENSIBLE ROUND BUDGET: model-initiated round extension ---
+            // --- ?? EXTENSIBLE ROUND BUDGET: model-initiated round extension ---
             // When the LLM still needs more automatic rounds, it can emit [[request_more_rounds]]
             // (optionally [[request_more_rounds=8]]) instead of finishing. We grant the extension
             // (capped by MAX_TOTAL_AUTO_ROUNDS) and strip the marker from the response/buffer.
@@ -6054,6 +6301,7 @@ The user has CONFIRMED and VALIDATED your plan.
 
             // Rule 2: If Auto Mode is OFF (and explicit end tag is not required), do a single round and let the user decide what to do and manually press buttons.
             if (!isAutoModeActive && !requiresEndTagCap && !this._discussionCapabilities.autoApply) {
+                turnStopReason = 'single_turn';
                 await finalizeAndSaveTurn();
                 return;
             }
@@ -6152,6 +6400,16 @@ The user has CONFIRMED and VALIDATED your plan.
                 });
             }
 
+            // -- Special-tag tool-call coercion ---------------------------------
+            // Some handlers are XML-tag ONLY (note, preserve, add_files_to_context,
+            // mute_files, unmute_files, remove_files_from_context, load_structure,
+            // show_symbol, peek_files, manage_symbols, list_personas, spawn_subagent).
+            // They are NOT equipped as generic tools, so when the model invokes one via
+            // <lollms_tool name="note"> or a native call it used to die with
+            // "Tool 'X' is not equipped or does not exist." We transparently rewrite such
+            // calls back to their canonical tag form so the existing handlers run.
+            this.coerceSpecialToolCallAliases(discoveredActions, isSparseMode);
+
             discoveredActions.sort((a, b) => a.index - b.index);
 
             const prefixBufferBeforeTurn = currentFullResponseBuffer.slice(0, Math.max(0, currentFullResponseBuffer.length - turnResponse.length));
@@ -6191,6 +6449,7 @@ The user has CONFIRMED and VALIDATED your plan.
                     };
                     multiPhaseStartedFromCoderPlan = true;
                     roundEntry.notes.push(`Split into ${coderPlan.parts.length}-phase execution plan`);
+                    turnStopReason = 'multi_phase_plan';
                     await finalizeAndSaveTurn(currentFullResponseBuffer);
                     return;
                 }
@@ -6198,6 +6457,7 @@ The user has CONFIRMED and VALIDATED your plan.
 
             // Rule 1.4 & 1.2: Whenever there are file updates and Auto-Apply (or Agent Mode) is ON, apply & auto-fix them FIRST (even if a stop criteria like a form, <delete_files>, or user interaction is also present in the same round)
             let turnPatchReport = "";
+            let deletedFilesInTurn: string[] = [];
             const shouldAutoApplyTurn = this._discussionCapabilities.autoApply === true || this._discussionCapabilities.agentMode === true;
             if (turnHasFileUpdates && shouldAutoApplyTurn) {
                 this.processManager.updateDescription(processId, `Auto Mode: Applying & verifying file updates...`);
@@ -6210,6 +6470,7 @@ The user has CONFIRMED and VALIDATED your plan.
                     skipGuardianRepairLoop: isInsideMultiPhaseExecution || discoveredActions.length > 0 || turnEndTagged || turnHasForm || hasDeleteFilesInTurn || userInteractionCheck.demanded
                 });
                 patchesAppliedInLoop = true;
+                deletedFilesInTurn = Array.isArray(pipeRes.deletedFiles) ? [...pipeRes.deletedFiles] : [];
                 roundEntry.appliedCount += pipeRes.appliedCount;
                 pipeRes.modifiedFiles.forEach(fp => roundEntry.patchesApplied.push({ filePath: fp }));
                 pipeRes.failedPatches.forEach(fp => roundEntry.patchesFailed.push(fp));
@@ -6217,7 +6478,11 @@ The user has CONFIRMED and VALIDATED your plan.
                     const failedDesc = pipeRes.failedPatches.length > 0
                         ? ` Failed patches: ${pipeRes.failedPatches.map(fp => `${fp.filePath} (${fp.error})`).join('; ')}.`
                         : '';
-                    turnPatchReport = `✅ **Patches Applied (${pipeRes.appliedCount})**: [${pipeRes.modifiedFiles.join(', ')}] saved on disk and refreshed in your \`LOADED FILE CONTENTS\` context (including symbol updates). You do not need to run a script to verify the patch text.${failedDesc}\n`;
+                    turnPatchReport = `? **Patches Applied (${pipeRes.appliedCount})**: [${pipeRes.modifiedFiles.join(', ')}] saved on disk and refreshed in your \`LOADED FILE CONTENTS\` context (including symbol updates). You do not need to run a script to verify the patch text.${failedDesc}\n`;
+                }
+                if (deletedFilesInTurn.length > 0) {
+                    turnPatchReport += `? **Files Deleted (${deletedFilesInTurn.length})**: [${deletedFilesInTurn.join(', ')}] removed from disk. No further confirmation is needed.\n`;
+                    roundEntry.notes.push(`Files auto-deleted (${deletedFilesInTurn.length})`);
                 }
             } else if (turnHasFileUpdates && !shouldAutoApplyTurn) {
                 roundEntry.notes.push('Code patches proposed (manual apply mode)');
@@ -6226,25 +6491,34 @@ The user has CONFIRMED and VALIDATED your plan.
             // Stop Cause 1: If the LLM issues a form, stop running after applying any code updates and wait for the user to answer
             if (turnHasForm) {
                 formDetectedInTurn = true;
-                roundEntry.notes.push('Interactive form presented — waiting for user answer');
+                try { this._services?.pipelineManager?.setAttention(this.discussionId, 'form'); } catch {}
+                roundEntry.notes.push('Interactive form presented � waiting for user answer');
                 this.log(`[Auto Mode] Interactive form detected: stopping rounds and waiting for user answer.`, 'INFO');
                 forceFinalAnswerNoTools = true;
+                turnStopReason = 'form_presented';
                 await finalizeAndSaveTurn(currentFullResponseBuffer);
                 return;
             }
 
-            // If <delete_files> was demanded, halt auto execution after applying any code updates to prompt the user
-            if (hasDeleteFilesInTurn) {
+            // <delete_files> halt is ONLY for manual (non-auto-applied) deletions.
+            // In auto-apply/agent mode the files were ALREADY removed by executeAutomationPipeline,
+            // so stopping here with "waiting for confirmation" would be misleading � continue instead.
+            if (hasDeleteFilesInTurn && deletedFilesInTurn.length === 0) {
                 userInteractionDemandedInTurn = true;
-                roundEntry.notes.push('File deletion proposed — waiting for user confirmation');
-                this.log(`[Auto Mode] <delete_files> detected: halting auto execution to prompt user.`, 'INFO');
+                roundEntry.notes.push('File deletion proposed � waiting for user confirmation');
+                this.log(`[Auto Mode] <delete_files> detected (not auto-applied): halting auto execution to prompt user.`, 'INFO');
                 forceFinalAnswerNoTools = true;
+                turnStopReason = 'delete_files_confirmation';
                 await finalizeAndSaveTurn();
                 return;
+            } else if (hasDeleteFilesInTurn && deletedFilesInTurn.length > 0) {
+                roundEntry.notes.push(`Files already auto-deleted (${deletedFilesInTurn.length}) � continuing`);
+                this.log(`[Auto Mode] <delete_files> already auto-applied (${deletedFilesInTurn.length} file(s)); not halting for confirmation.`, 'INFO');
             }
 
             if (forceFinalAnswerNoTools) {
                 roundEntry.notes.push('Final response delivered (loop protection)');
+                turnStopReason = 'loop_protection';
                 await finalizeAndSaveTurn(currentFullResponseBuffer);
                 return;
             }
@@ -6252,6 +6526,7 @@ The user has CONFIRMED and VALIDATED your plan.
             // Stop Cause 4: Explicit end tag emitted -> only stop if no scouting/code-execution commands are demanded in this round
             if (turnEndTagged && !(discoveredActions.length > 0 && isAutoModeActive)) {
                 endedByTagInTurn = true;
+                turnStopReason = 'explicit_end_tag';
                 const finalEndTagStr = detectedEndTagStr || endTagMatchAfterRepair?.tag || '</end>';
                 roundEntry.notes.push(`Completed with explicit end tag (${finalEndTagStr})`);
                 this.log(`[Auto Mode] Explicit end tag (${finalEndTagStr}) detected with no pending executions: stopping.`, 'INFO');
@@ -6268,21 +6543,42 @@ The user has CONFIRMED and VALIDATED your plan.
             }
 
             // Stop Cause 2: LLM demands user interaction -> stop running and wait for user
-            if (userInteractionCheck.demanded) {
+            // EXCEPTION: a bare <delete_files> demand whose files were already auto-deleted by the
+            // pipeline above is NOT a pending confirmation � do not halt on it.
+            const isStaleDeleteDemand = userInteractionCheck.demanded &&
+                userInteractionCheck.reason === 'delete_files' &&
+                deletedFilesInTurn.length > 0;
+            if (userInteractionCheck.demanded && !isStaleDeleteDemand) {
                 userInteractionDemandedInTurn = true;
                 roundEntry.notes.push('Waiting for user input / response');
                 this.log(`[Auto Mode] User interaction demanded (${userInteractionCheck.reason}): stopping loop.`, 'INFO');
                 forceFinalAnswerNoTools = true;
+                turnStopReason = 'user_interaction';
                 await finalizeAndSaveTurn(currentFullResponseBuffer);
                 return;
             }
 
             if (discoveredActions.length > 0 && isAutoModeActive) {
                 const batchFingerprint = discoveredActions.map(a => `${a.tag}:${(a.attrStr || '').trim()}:${a.params}`).join('|');
-                const isDuplicateRepetition = !(turnHasFileUpdates && shouldAutoApplyTurn) && batchFingerprint === lastExecutedFingerprint;
-                lastExecutedFingerprint = (turnHasFileUpdates && shouldAutoApplyTurn) ? "" : batchFingerprint;
-                // A genuine file mutation means workspace state changed → allow re-scouting of the same targets.
-                if (turnHasFileUpdates && shouldAutoApplyTurn) executedActionFingerprints.clear();
+                const hasIntermediaryMutation = turnHasFileUpdates && shouldAutoApplyTurn;
+                // A loop = SAME tag+params with NO intermediary side-effect between calls.
+                // Different parameters (or any intervening file mutation) are never a loop.
+                isDuplicateRepetition = !hasIntermediaryMutation && batchFingerprint === lastExecutedFingerprint;
+                lastExecutedFingerprint = hasIntermediaryMutation ? "" : batchFingerprint;
+                // A genuine file mutation means workspace state changed' allow re-scouting of the same targets.
+                if (hasIntermediaryMutation) executedActionFingerprints.clear();
+
+                // Shake instead of hard-stopping: escalate temperature and rotate a distinct nudge on
+                // every identical repeat. Only force a final answer after 3 unsuccessful shakes.
+                if (isDuplicateRepetition) {
+                    consecutiveIdenticalRepetitions++;
+                    repetitionTemperatureBoost = Math.min(0.75, 0.25 * consecutiveIdenticalRepetitions);
+                    forceStopForRepetition = consecutiveIdenticalRepetitions >= 4;
+                } else {
+                    consecutiveIdenticalRepetitions = 0;
+                    repetitionTemperatureBoost = 0;
+                    forceStopForRepetition = false;
+                }
 
                 await this.updateMessage(assistantMessageId, currentFullResponseBuffer);
 
@@ -6349,14 +6645,14 @@ The user has CONFIRMED and VALIDATED your plan.
                     // for the completed (checkmark/cross) card once the tool returns.
                     const pendingBlockId = `pending-${aIdx}-${Math.random().toString(36).substring(7)}`;
                     const pendingLabel = String(action.tag || 'tool').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' } as any)[c]);
-                    const pendingHtml = `\n\n<details open class="processing-block is-running" data-pending-id="${pendingBlockId}"><summary style="color:var(--vscode-charts-blue);"><span class="spinner" style="width:11px;height:11px;border-width:2px;margin-right:6px;border-color:currentColor;border-bottom-color:transparent;"></span> ${pendingLabel} …</summary><div class="processing-body" style="opacity:.6;">Executing…</div></details>\n\n`;
+                    const pendingHtml = `\n\n<details open class="processing-block is-running" data-pending-id="${pendingBlockId}"><summary style="color:var(--vscode-charts-blue);"><span class="spinner" style="width:11px;height:11px;border-width:2px;margin-right:6px;border-color:currentColor;border-bottom-color:transparent;"></span> ${pendingLabel} �</summary><div class="processing-body" style="opacity:.6;">Executing�</div></details>\n\n`;
                     currentFullResponseBuffer += pendingHtml;
                     try { this._panel?.webview?.postMessage({ command: 'updateMessage', messageId: assistantMessageId, newContent: currentFullResponseBuffer, isFinal: false }); } catch {}
 
                     try {
                         if (isDuplicateRepetition || isDuplicateAction) {
                             isSuccess = false;
-                            toolResult = `Error: REPETITIVE CALL DETECTED. You already executed this exact action (${action.tag}) with identical parameters. Do NOT repeat it — use a different tool, different arguments, or proceed to your final answer.`;
+                            toolResult = `Error: REPETITIVE CALL DETECTED. You already executed this exact action (${action.tag}) with identical parameters. Do NOT repeat it � use a different tool, different arguments, or proceed to your final answer.`;
                             completedDynamicActions.push(`Attempted duplicate action ${action.tag} (BLOCKED).`);
                         } else if (action.tag === 'get_tree') {
                             const attrStr = action.attrStr || '';
@@ -6382,9 +6678,11 @@ The user has CONFIRMED and VALIDATED your plan.
                             const pathM = attrStr.match(/(?:path|file|target)=["']([^"']+)["']/i);
                             const modeM = attrStr.match(/\bmode=["']([^"']+)["']/i);
                             const expandM = attrStr.match(/\b(?:expand|expanded_symbols|expanded|symbols)=["']([^"']+)["']/i);
+                            const forceM = attrStr.match(/\bforce=["']([^"']+)["']/i);
                             const filePath = (pathM ? pathM[1] : '').trim();
                             const modeVal = modeM ? modeM[1].trim() : undefined;
                             const expandVal = expandM ? expandM[1].trim() : (rawInner || undefined);
+                            const forceVal = forceM ? forceM[1].trim().toLowerCase() === 'true' : undefined;
                             toolDisplayName = filePath ? `${filePath} (${modeVal || (expandVal ? 'symbols+expand' : 'full')})` : 'show_file';
                             const { showFileTool } = require('../../tools/builtins/showFile');
                             const env = {
@@ -6392,12 +6690,14 @@ The user has CONFIRMED and VALIDATED your plan.
                                 workspaceRoot: folders?.[0],
                                 contextManager: this._contextManager,
                                 lollmsApi: this._lollmsAPI,
-                                currentPlan: (this.agentManager as any)?.currentPlan || null
+                                currentPlan: (this.agentManager as any)?.currentPlan || null,
+                                sparseMode: this._discussionCapabilities?.sparseMode === true
                             };
                             const sfRes = await showFileTool.execute({
                                 path: filePath,
                                 mode: modeVal,
-                                expanded_symbols: expandVal
+                                expanded_symbols: expandVal,
+                                force: forceVal
                             }, env as any, controller.signal);
                             toolResult = sfRes.output;
                             isSuccess = sfRes.success;
@@ -6439,7 +6739,7 @@ The user has CONFIRMED and VALIDATED your plan.
                                 const allowedToLoad = filesToAdd.filter(f => !thrashingFiles.some(tf => arePathsEqualTurn(tf, f)));
 
                                 if (alreadyActive.length === filesToAdd.length) {
-                                    toolResult = `⚠️ PROTOCOL REMINDER: All requested files [${filesToAdd.join(', ')}] are ALREADY active in your context [C] under 'LOADED FILE CONTENTS'.\nDo NOT output <add_files_to_context> or <unmute_files> for them again. Proceed DIRECTLY to code implementation using <file path="..." action="write|patch|update_symbol"> tags now.`;
+                                    toolResult = `?? PROTOCOL REMINDER: All requested files [${filesToAdd.join(', ')}] are ALREADY active in your context [C] under 'LOADED FILE CONTENTS'.\nDo NOT output <add_files_to_context> or <unmute_files> for them again. Proceed DIRECTLY to code implementation using <file path="..." action="write|patch|update_symbol"> tags now.`;
                                     isSuccess = false;
                                     completedDynamicActions.push(`Attempted redundant file reload for [${filesToAdd.join(', ')}] (already in [C]).`);
                                 } else if (allowedToLoad.length === 0 && thrashingFiles.length > 0) {
@@ -6485,9 +6785,9 @@ The user has CONFIRMED and VALIDATED your plan.
                                     const curTok = this._currentDiscussion?.lastTokenMetrics?.total || 0;
                                     const maxTok = this._currentDiscussion?.lastTokenMetrics?.contextSize || 128000;
                                     const skippedNote = thrashingFiles.length > 0
-                                        ? `\n\n⚠️ Skipped [${thrashingFiles.join(', ')}] (previously cut by Context Compression or repeated without \`<mute_files>\`). Work in phases or use \`<show_symbol>\` / \`<peek_files>\`.`
+                                        ? `\n\n?? Skipped [${thrashingFiles.join(', ')}] (previously cut by Context Compression or repeated without \`<mute_files>\`). Work in phases or use \`<show_symbol>\` / \`<peek_files>\`.`
                                         : '';
-                                    toolResult = `Success: Activated ${Math.max(added.length, targetsToActivate.length)} file(s) into context with full source code ([C]): [${targetsToActivate.join(', ')}] (now ≈${(curTok + addedTok).toLocaleString()} / ${maxTok.toLocaleString()} tokens; added ≈${addedTok.toLocaleString()} tokens).${skippedNote}\nNow proceed directly to code implementation (or mute finished files before loading the next phase).`;
+                                    toolResult = `Success: Activated ${Math.max(added.length, targetsToActivate.length)} file(s) into context with full source code ([C]): [${targetsToActivate.join(', ')}] (now �${(curTok + addedTok).toLocaleString()} / ${maxTok.toLocaleString()} tokens; added �${addedTok.toLocaleString()} tokens).${skippedNote}\nNow proceed directly to code implementation (or mute finished files before loading the next phase).`;
                                     isSuccess = targetsToActivate.length > 0;
                                     completedDynamicActions.push(`Activated ${targetsToActivate.length} files.`);
                                 }
@@ -6568,11 +6868,11 @@ The user has CONFIRMED and VALIDATED your plan.
                                     if (res) {
                                         const defs = await this._contextManager.extractDefinitions(res.uri);
                                         totalStructChars += defs.length;
-                                        defsLog.push(`### 📋 Definitions & Signatures for \`${tf}\`:\n${this.wrapInSafeCodeFence(defs, 'typescript')}`);
+                                        defsLog.push(`### ?? Definitions & Signatures for \`${tf}\`:\n${this.wrapInSafeCodeFence(defs, 'typescript')}`);
                                     }
                                 }
                                 const estStructTokens = Math.max(1, Math.ceil(totalStructChars / 3.5));
-                                toolResult = `Success: Loaded structure & signatures into context for [${targetFiles.join(', ')}] (paying ≈${estStructTokens.toLocaleString()} tokens; use \`<manage_symbols>\` to trim).\nNote: Structure is for reference only. Whenever you need full source code or plan to edit these files, privilege using \`<unmute_files>\` to upgrade them directly from structure to full code.\n\n${defsLog.join('\n\n')}`;
+                                toolResult = `Success: Loaded structure & signatures into context for [${targetFiles.join(', ')}] (paying �${estStructTokens.toLocaleString()} tokens; use \`<manage_symbols>\` to trim).\nNote: Structure is for reference only. Whenever you need full source code or plan to edit these files, privilege using \`<unmute_files>\` to upgrade them directly from structure to full code.\n\n${defsLog.join('\n\n')}`;
                                 isSuccess = true;
                                 completedDynamicActions.push(`Loaded structure for ${targetFiles.length} file(s).`);
                             } else {
@@ -6650,12 +6950,12 @@ The user has CONFIRMED and VALIDATED your plan.
                                 let anyOk = false;
                                 for (const pr of peekRes) {
                                     if (pr.error) {
-                                        outMsgs.push(`❌ ${pr.path}: ${pr.error}`);
+                                        outMsgs.push(`? ${pr.path}: ${pr.error}`);
                                     } else {
                                         anyOk = true;
                                         const preview = pr.content.length > 3000 ? pr.content.substring(0, 3000) + '\n... [truncated]' : pr.content;
                                         const shaTag = pr.sha ? ` (sha=${pr.sha})` : '';
-                                        outMsgs.push(`### 📄 PEEK: \`${pr.path}\`${shaTag}\n\`\`\`\n${preview}\n\`\`\``);
+                                        outMsgs.push(`### ?? PEEK: \`${pr.path}\`${shaTag}\n\`\`\`\n${preview}\n\`\`\``);
                                     }
                                 }
                                 toolResult = outMsgs.join('\n\n');
@@ -6736,7 +7036,7 @@ The user has CONFIRMED and VALIDATED your plan.
                                     try {
                                         const fileBytes = await vscode.workspace.fs.readFile(res.uri);
                                         const text = Buffer.from(fileBytes).toString('utf8');
-                                        toolResult = `### 📄 FULL FILE: \`${reqPath}\` (${text.split('\n').length} lines, ~${Math.ceil(text.length / 3.5)} tokens)\n${this.wrapInSafeCodeFence(text)}`;
+                                        toolResult = `### ?? FULL FILE: \`${reqPath}\` (${text.split('\n').length} lines, ~${Math.ceil(text.length / 3.5)} tokens)\n${this.wrapInSafeCodeFence(text)}`;
                                         isSuccess = true;
                                         completedDynamicActions.push(`Read file: ${reqPath}`);
                                     } catch (e: any) {
@@ -6845,13 +7145,13 @@ The user has CONFIRMED and VALIDATED your plan.
                                 if (paged.length > 0) {
                                     const snippet = paged.map(r => `${r.path}:${r.line} - ${r.snippet}`).join('\n');
                                     const trailer = searchRes.length > offsetVal + pageSize
-                                        ? `\n(${searchRes.length} matches; showing ${offsetVal + 1}–${offsetVal + paged.length} — use offset=${offsetVal + pageSize} to page)`
+                                        ? `\n(${searchRes.length} matches; showing ${offsetVal + 1}�${offsetVal + paged.length} � use offset=${offsetVal + pageSize} to page)`
                                         : '';
-                                    toolResult = `### 🔍 GREP RESULTS FOR "${pattern}" (${searchRes.length} hits):\n${this.wrapInSafeCodeFence(snippet)}${trailer}`;
+                                    toolResult = `### ?? GREP RESULTS FOR "${pattern}" (${searchRes.length} hits):\n${this.wrapInSafeCodeFence(snippet)}${trailer}`;
                                     isSuccess = true;
                                     completedDynamicActions.push(`Grepped for: "${pattern}" (${searchRes.length} hits)`);
                                 } else {
-                                    toolResult = `### 🔍 GREP RESULTS FOR "${pattern}":\nNo matches found${offsetVal > 0 ? ` at offset=${offsetVal}` : ' in workspace'}.`;
+                                    toolResult = `### ?? GREP RESULTS FOR "${pattern}":\nNo matches found${offsetVal > 0 ? ` at offset=${offsetVal}` : ' in workspace'}.`;
                                     isSuccess = true;
                                     completedDynamicActions.push(`Grepped for: "${pattern}" (0 hits)`);
                                 }
@@ -6864,7 +7164,7 @@ The user has CONFIRMED and VALIDATED your plan.
                                 const km = new KnowledgeManager((this._discussionManager as any).context);
                                 const newScore = await km.incrementAccessCount(secPath);
                                 const secContent = await km.readSectionKnowledge(secPath);
-                                toolResult = `### 📖 KNOWLEDGE SECTION LOADED: \`${secPath}\` [${newScore}]\n\`\`\`markdown\n${secContent || '(Section content empty)'}\n\`\`\``;
+                                toolResult = `### ?? KNOWLEDGE SECTION LOADED: \`${secPath}\` [${newScore}]\n\`\`\`markdown\n${secContent || '(Section content empty)'}\n\`\`\``;
                                 isSuccess = true;
                                 completedDynamicActions.push(`Loaded knowledge section: ${secPath} [${newScore}]`);
                                 const rendered = await km.renderContextKnowledge();
@@ -6996,11 +7296,11 @@ The user has CONFIRMED and VALIDATED your plan.
                                 }]);
                                 const pr = peekRes[0];
                                 if (!pr || pr.error) {
-                                    toolResult = `❌ ${reqPath}: ${pr?.error || 'Failed to read range.'}`;
+                                    toolResult = `? ${reqPath}: ${pr?.error || 'Failed to read range.'}`;
                                     isSuccess = false;
                                 } else {
                                     const shaTag = pr.sha ? ` (sha=${pr.sha})` : '';
-                                    toolResult = `### 📄 READ RANGE: \`${pr.path}\`${shaTag}\n\`\`\`\n${pr.content}\n\`\`\``;
+                                    toolResult = `### ?? READ RANGE: \`${pr.path}\`${shaTag}\n\`\`\`\n${pr.content}\n\`\`\``;
                                     isSuccess = true;
                                 }
                                 completedDynamicActions.push(`Read range (${reqPath})`);
@@ -7021,7 +7321,7 @@ The user has CONFIRMED and VALIDATED your plan.
                                 } else {
                                     const defs = await this._contextManager.extractDefinitions(res.uri);
                                     const estTok = Math.max(1, Math.ceil(defs.length / 3.5));
-                                    toolResult = `### 📋 OVERVIEW: \`${reqPath}\` (paying ≈${estTok.toLocaleString()} tokens; use \`<manage_symbols>\` to trim)\n${this.wrapInSafeCodeFence(defs, 'typescript')}`;
+                                    toolResult = `### ?? OVERVIEW: \`${reqPath}\` (paying �${estTok.toLocaleString()} tokens; use \`<manage_symbols>\` to trim)\n${this.wrapInSafeCodeFence(defs, 'typescript')}`;
                                     isSuccess = true;
                                     completedDynamicActions.push(`Read overview (${reqPath})`);
                                 }
@@ -7038,7 +7338,7 @@ The user has CONFIRMED and VALIDATED your plan.
                                 const tok = f.tokens || Math.max(1, Math.ceil((f.bytes || 100) / 3.5));
                                 return `- ${tag} \`${f.path}\` (~${isM ? 0 : tok} tok)`;
                             });
-                            toolResult = `### 📋 CURRENT CONTEXT FILES (${rows.length}):\n${rows.join('\n') || '(No files in context)'}`;
+                            toolResult = `### ?? CURRENT CONTEXT FILES (${rows.length}):\n${rows.join('\n') || '(No files in context)'}`;
                             isSuccess = true;
                             completedDynamicActions.push(`Listed context files (${rows.length})`);
                         } else if (action.tag === 'note') {
@@ -7054,7 +7354,7 @@ The user has CONFIRMED and VALIDATED your plan.
                                 const spPath = pathMod.join(lollmsDir, 'scratchpad.md');
                                 const entry = `\n- [R${currentTurnIndex}] ${noteBody}\n`;
                                 fsMod.appendFileSync(spPath, entry, 'utf8');
-                                toolResult = `✅ Appended note to durable scratchpad (.lollms/scratchpad.md).`;
+                                toolResult = `? Appended note to durable scratchpad (.lollms/scratchpad.md).`;
                                 isSuccess = true;
                                 completedDynamicActions.push(`Appended scratchpad note`);
                             }
@@ -7074,7 +7374,7 @@ The user has CONFIRMED and VALIDATED your plan.
                                 const sourceLine = source ? `\nSource: ${source}` : '';
                                 const entry = `\n## ${title}\nRound: ${currentTurnIndex}${sourceLine}\n\n<!-- LOLLMS_PRESERVED_VERBATIM -->\n${preserveBody}\n<!-- /LOLLMS_PRESERVED_VERBATIM -->\n`;
                                 fsMod.appendFileSync(preservedPath, entry, 'utf8');
-                                toolResult = `✅ Preserved ${preserveBody.length} characters verbatim in .lollms/preserved_context.md. This content is injected into every round and history compaction.`;
+                                toolResult = `? Preserved ${preserveBody.length} characters verbatim in .lollms/preserved_context.md. This content is injected into every round and history compaction.`;
                                 isSuccess = true;
                                 completedDynamicActions.push(`Preserved verbatim context: ${title}`);
                             }
@@ -7097,7 +7397,7 @@ The user has CONFIRMED and VALIDATED your plan.
                                             skipInPrompt: true,
                                             content: this.buildGraphBuildAnimationHtml(
                                                 'Building / Updating Architecture Graph',
-                                                'Parsing AST · linking symbols &amp; imports · syncing ABox (0 tokens consumed)'
+                                                'Parsing AST � linking symbols &amp; imports � syncing ABox (0 tokens consumed)'
                                             )
                                         });
                                         try {
@@ -7106,9 +7406,9 @@ The user has CONFIRMED and VALIDATED your plan.
                                                 this.processManager.updateDescription(processId, `Building Graph: ${label} (0 tokens)`);
                                                 this.updateGeneratingState();
                                             });
-                                            await this.updateMessageContent(graphMsgId, `✅ **Architecture Graph Ready** (0 tokens consumed).`);
+                                            await this.updateMessageContent(graphMsgId, `? **Architecture Graph Ready** (0 tokens consumed).`);
                                         } catch (gErr: any) {
-                                            await this.updateMessageContent(graphMsgId, `⚠️ **Architecture Graph Build Warning**: ${gErr?.message || gErr}`);
+                                            await this.updateMessageContent(graphMsgId, `?? **Architecture Graph Build Warning**: ${gErr?.message || gErr}`);
                                         }
                                     }
                                 }
@@ -7164,10 +7464,10 @@ The user has CONFIRMED and VALIDATED your plan.
                             toolDisplayName = isBackground ? `${lang} (bg)` : (scriptNameMatch ? `${lang}:${scriptNameMatch[1]}` : lang);
 
                             if (!codeBody) {
-                                toolResult = "Error: Empty <execute_code> body — nothing to execute.";
+                                toolResult = "Error: Empty <execute_code> body � nothing to execute.";
                                 isSuccess = false;
                             } else if (!folders || folders.length === 0) {
-                                toolResult = "🛑 SECURITY VIOLATION: An open workspace folder is required for <execute_code>.";
+                                toolResult = "?? SECURITY VIOLATION: An open workspace folder is required for <execute_code>.";
                                 isSuccess = false;
                             } else {
                                 const workspaceRoots = folders.map(f => f.uri.fsPath);
@@ -7214,7 +7514,7 @@ The user has CONFIRMED and VALIDATED your plan.
                                 }
 
                                 if (validation.decision === 'block' || (!executionPermitted && validation.decision !== 'confirm')) {
-                                    toolResult = `🛑 SECURITY VIOLATION: Execution blocked.\nReason: ${denyReason}`;
+                                    toolResult = `?? SECURITY VIOLATION: Execution blocked.\nReason: ${denyReason}`;
                                     isSuccess = false;
                                     completedDynamicActions.push(`Blocked unsafe ${lang} execution: ${denyReason}`);
                                 } else {
@@ -7223,7 +7523,7 @@ The user has CONFIRMED and VALIDATED your plan.
                                         const guardFamilies = Array.isArray((validation as any).families) && (validation as any).families.length > 0
                                             ? (validation as any).families.join(', ')
                                             : 'strict_mode';
-                                        const confirmPrompt = `### 🛡️ Security Confirmation Required (\`<execute_code lang="${lang}">\`)
+                                        const confirmPrompt = `### ??? Security Confirmation Required (\`<execute_code lang="${lang}">\`)
 **Guard Family:** \`${guardFamilies}\`
 **Reason:** ${denyReason}
 
@@ -7231,9 +7531,9 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
 
 <lollms_form title="Approve Code Execution" id="exec_confirm_${Date.now()}">
   <radio name="decision" label="Choose how to proceed:" required="true">
-    <option value="allow_once">✅ Accept Once (Run this script)</option>
-    <option value="allow_discussion">🔓 Accept for Whole Discussion (Auto-approve future scripts)</option>
-    <option value="refuse">🛑 Refuse / Block</option>
+    <option value="allow_once">? Accept Once (Run this script)</option>
+    <option value="allow_discussion">?? Accept for Whole Discussion (Auto-approve future scripts)</option>
+    <option value="refuse">?? Refuse / Block</option>
   </radio>
 </lollms_form>
 
@@ -7264,7 +7564,7 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                                             executionPermitted = true;
                                         } else {
                                             executionPermitted = false;
-                                            toolResult = `🛑 SECURITY BLOCK: Execution cancelled by user (${safeReason}).`;
+                                            toolResult = `?? SECURITY BLOCK: Execution cancelled by user (${safeReason}).`;
                                             isSuccess = false;
                                             completedDynamicActions.push(`User blocked ${lang} execution.`);
                                         }
@@ -7417,7 +7717,7 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                                             const bgStatus = execRes.stillRunning
                                                 ? ` | status="running" (PID: ${execRes.pid})`
                                                 : ` | status="exited(rc=${execRes.code})"`;
-                                            toolResult = `### ⚡ EXECUTE_CODE (${lang})${bgStatus}\n**stdout:**\n${this.wrapInSafeCodeFence(out || '(empty)')}\n${errOut ? `**stderr:**\n${this.wrapInSafeCodeFence(errOut)}\n` : ''}`;
+                                            toolResult = `### ? EXECUTE_CODE (${lang})${bgStatus}\n**stdout:**\n${this.wrapInSafeCodeFence(out || '(empty)')}\n${errOut ? `**stderr:**\n${this.wrapInSafeCodeFence(errOut)}\n` : ''}`;
                                             completedDynamicActions.push(`Executed ${lang} code (exit ${execRes.code}).`);
                                         } catch (execErr: any) {
                                             toolResult = `Error executing <execute_code lang="${lang}">: ${execErr.message}`;
@@ -7435,8 +7735,8 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                                 toolResult = 'No personalities found.';
                                 isSuccess = false;
                             } else {
-                                toolResult = `### 🎭 AVAILABLE PERSONAS (${personas.length})\n` +
-                                    personas.map((p: any) => `- \`${p.id}\`: **${p.name}** — ${p.description || 'No description'}`).join('\n');
+                                toolResult = `### ?? AVAILABLE PERSONAS (${personas.length})\n` +
+                                    personas.map((p: any) => `- \`${p.id}\`: **${p.name}** � ${p.description || 'No description'}`).join('\n');
                                 isSuccess = true;
                             }
                             completedDynamicActions.push('Listed available personas');
@@ -7446,7 +7746,7 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                             const subtask = action.params.trim();
 
                             if (roleAttr === 'scout' && scoutResults.has(aIdx)) {
-                                toolResult = `### 🎭 SCOUT REPORT\n${scoutResults.get(aIdx) || '(No report returned)'}`;
+                                toolResult = `### ?? SCOUT REPORT\n${scoutResults.get(aIdx) || '(No report returned)'}`;
                                 isSuccess = true;
                                 completedDynamicActions.push('Scout sub-agent completed (parallel)');
                             } else {
@@ -7459,7 +7759,7 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                                     this.processManager.updateDescription(processId, `${opts.role === 'writer' ? 'Writer' : 'Scout'} (${opts.label}): Working...`);
                                     this.updateGeneratingState();
                                     const { report } = await this.runSubAgent(opts);
-                                    toolResult = `### 🎭 SUB-AGENT REPORT (${opts.label})\n${report || '(No report returned)'}`;
+                                    toolResult = `### ?? SUB-AGENT REPORT (${opts.label})\n${report || '(No report returned)'}`;
                                     isSuccess = true;
                                     completedDynamicActions.push(`Sub-agent ${opts.label} completed subtask`);
                                 }
@@ -7510,6 +7810,69 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                                     isSuccess = res.success;
                                     completedDynamicActions.push(`Managed symbols for ${targetPath}`);
                                 }
+                            } else if (name === 'delete_file') {
+                                // Native <delete_file> tool call: route through the SAME safe deletion path
+                                // as the XML <delete_files> tag (security-guard snapshot + confirm skip),
+                                // so agent rollback works and the fileDelete capability is honored.
+                                const rawPaths = parsedParams?.paths ?? parsedParams?.path ?? parsedParams?.files ?? [];
+                                const pathList: string[] = (Array.isArray(rawPaths) ? rawPaths : [rawPaths])
+                                    .map((p: any) => String(p || '').trim())
+                                    .filter((p: string) => p.length > 0);
+
+                                if (pathList.length === 0) {
+                                    toolResult = 'Error: delete_file requires a non-empty "paths" array.';
+                                    isSuccess = false;
+                                } else if (this._discussionCapabilities.fileDelete === false) {
+                                    toolResult = 'File deletion is disabled for this discussion (HUD: "File Delete" capability is off).';
+                                    isSuccess = false;
+                                } else {
+                                    const uniquePaths = Array.from(new Set(pathList));
+                                    const safePaths = uniquePaths.filter(p => !AgentSecurityGuard.isProtectedPath(p).protected);
+                                    const blockedPaths = uniquePaths.filter(p => !safePaths.includes(p));
+
+                                    // Snapshot each target for reversible rollback before deletion.
+                                    if (isAutoModeActive && this.agentManager && folders && folders.length > 0) {
+                                        for (const p of safePaths) {
+                                            const resolved = await this._contextManager.resolveWorkspaceFromPath(p);
+                                            if (resolved) {
+                                                try {
+                                                    await this.agentManager.securityGuard.collectFilesForDeletionSnapshot(
+                                                        folders[0], resolved.uri, resolved.relativePath, 'delete_file'
+                                                    );
+                                                } catch {}
+                                            }
+                                        }
+                                    }
+
+                                    if (safePaths.length === 0) {
+                                        toolResult = `?? SECURITY VIOLATION: All requested paths are protected and cannot be deleted: ${blockedPaths.join(', ')}`;
+                                        isSuccess = false;
+                                    } else {
+                                        const delRes: any = await vscode.commands.executeCommand(
+                                            'lollms-vs-coder.deleteFile', safePaths, { silent: true, skipConfirm: true }
+                                        );
+                                        const deletedPaths: string[] = Array.isArray(delRes?.deletedPaths) ? delRes.deletedPaths : safePaths;
+                                        const failedPaths: string[] = Array.isArray(delRes?.failedPaths) ? delRes.failedPaths : [];
+
+                                        if (this.agentManager) {
+                                            this.syncAgentSecurityState(
+                                                this.agentManager.getSecurityLevel(),
+                                                this.agentManager.securityGuard.getActiveMutationCount()
+                                            );
+                                        }
+
+                                        if (deletedPaths.length > 0) {
+                                            toolResult = `? Deleted ${deletedPaths.length} path(s) (moved to Trash): ${deletedPaths.join(', ')}` +
+                                                (failedPaths.length > 0 ? `\nFailed (not found): ${failedPaths.join(', ')}` : '') +
+                                                (blockedPaths.length > 0 ? `\nBlocked protected path(s): ${blockedPaths.join(', ')}` : '');
+                                            isSuccess = true;
+                                            completedDynamicActions.push(`Deleted ${deletedPaths.length} path(s) via native delete_file tool`);
+                                        } else {
+                                            toolResult = `No files were deleted. Failed/not found: ${(failedPaths.length > 0 ? failedPaths : uniquePaths).join(', ')}`;
+                                            isSuccess = false;
+                                        }
+                                    }
+                                }
                             } else if (isSparseMode && ['add_files_to_context', 'remove_files_from_context', 'show_symbol', 'peek_at_context', 'read_file', 'read_files'].includes(name)) {
                                 toolResult = `Error: Tool '${name}' is disabled in Sparse Mode. Use <get_tree /> and <show_file path="..." mode="full|symbols" /> instead.`;
                                 isSuccess = false;
@@ -7521,15 +7884,16 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                             } else {
                                 const toolDef = this.agentManager.getTools().find((t: any) => t.name === name);
                                 if (toolDef) {
-                                    const env = { 
-                                        agentManager: this.agentManager, 
-                                        workspaceRoot: folders?.[0], 
-                                        contextManager: this._contextManager, 
+                                    const env = {
+                                        agentManager: this.agentManager,
+                                        workspaceRoot: folders?.[0],
+                                        contextManager: this._contextManager,
                                         lollmsApi: this._lollmsAPI,
                                         skillsManager: this._skillsManager,
                                         codeGraphManager: this._codeGraphManager,
                                         personalityManager: this._personalityManager,
-                                        currentPlan: (this.agentManager as any)?.currentPlan || null
+                                        currentPlan: (this.agentManager as any)?.currentPlan || null,
+                                        sparseMode: this._discussionCapabilities?.sparseMode === true
                                     };
                                     const result = await toolDef.execute(parsedParams, env, controller.signal);
                                     toolResult = result.output;
@@ -7690,15 +8054,24 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                 const assistantTurnMsg: ChatMessage = { role: 'assistant', content: cleanTurnText };
 
                 const batchResultsFormatted = executedResults.map((r, i) => {
-                    const icon = r.success ? '✅' : '❌';
+                    const icon = r.success ? '?' : '?';
                     return `#### Action ${i + 1} [${r.tag}: ${r.name}] - ${icon}\n${r.output}`;
                 }).join('\n\n---\n\n');
 
                 const batchUserMsg: ChatMessage = { 
                     id: 'sparse_obs_' + Date.now() + '_' + currentTurnIndex,
                     role: 'user', 
-                    content: `### 📋 BATCH EXECUTION RESULTS (${executedResults.length} actions executed in order)\n\n${batchResultsFormatted}\n\nReview all results above, adjust your reasoning, and proceed with the next logical step of the user request.` 
+                    content: `### ?? BATCH EXECUTION RESULTS (${executedResults.length} actions executed in order)\n\n${batchResultsFormatted}\n\nReview all results above, adjust your reasoning, and proceed with the next logical step of the user request.` 
                 };
+                if (isDuplicateRepetition && typeof batchUserMsg.content === 'string') {
+                    const shakeMsgs = [
+                        "### ?? SHAKE #1 � Different approach required\nYour last tool call used **identical parameters** with **no state change** in between. Repeating it will fail again. Change the arguments, switch tools, or verify from a new angle.",
+                        "### ?? SHAKE #2 � You are looping\nSame call, same result. STOP and re-read the previous tool output, then pick a **materially different** tool or parameters.",
+                        "### ?? SHAKE #3 � FINAL WARNING\nThis is the third identical repeat. If you repeat it once more the harness will force a final summary. Make a different move NOW."
+                    ];
+                    const shakeIdx = Math.max(0, Math.min(consecutiveIdenticalRepetitions - 1, shakeMsgs.length - 1));
+                    batchUserMsg.content += `\n\n${shakeMsgs[shakeIdx]}`;
+                }
                 loopTransientTurns.push(assistantTurnMsg, batchUserMsg);
                 if (isSparseMode && this._currentDiscussion?.llmHistory) {
                     this._currentDiscussion.llmHistory.push(batchUserMsg);
@@ -7711,14 +8084,38 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                     return sum + txt.length;
                 }, 0);
 
-                if (!isSparseMode && loopTransientTurns.length > 2 && getTransientChars(loopTransientTurns.slice(0, -2)) > 6000) {
+                // Compact accumulated in-loop tool-output turns in BOTH normal AND sparse mode.
+                // Sparse mode previously skipped this, so tool outputs piled up unbounded in
+                // _currentDiscussion.llmHistory across rounds and eventually bloated the context.
+                if (loopTransientTurns.length > 2 && getTransientChars(loopTransientTurns.slice(0, -2)) > 6000) {
                     const olderTransient = loopTransientTurns.slice(0, -2).map(m => {
-                        if (typeof m.content === 'string' && m.content.length > 600) {
-                            return { ...m, content: `${m.content.substring(0, 400)}\n... [Earlier turn tool output compacted to save context tokens]` };
+                        const txt = typeof m.content === 'string'
+                            ? m.content
+                            : (Array.isArray(m.content) ? m.content.map((p: any) => p?.type === 'text' ? (p.text || '') : '').join('\n') : '');
+                        if (txt.length > 600) {
+                            return { ...m, content: `${txt.substring(0, 400)}\n... [Earlier turn tool output compacted to save context tokens]` };
                         }
                         return m;
                     });
                     loopTransientTurns = [...olderTransient, ...loopTransientTurns.slice(-2)];
+                    // Bounded working-memory window: never let the in-loop transient turns grow past
+                    // MAX_TRANSIENT_TURNS messages across an entire auto-mode turn. This is the key
+                    // cross-turn discussion-bloat guard (applies in normal AND sparse mode), because
+                    // this array is persisted into llmHistory and otherwise grows by 2 messages/round.
+                    const MAX_TRANSIENT_TURNS = 8;
+                    if (loopTransientTurns.length > MAX_TRANSIENT_TURNS) {
+                        loopTransientTurns = loopTransientTurns.slice(-MAX_TRANSIENT_TURNS);
+                    }
+                    // Keep the Sparse-Mode persisted llmHistory in sync so the append-only cache
+                    // does not retain the bloated originals on subsequent sends.
+                    if (isSparseMode && this._currentDiscussion?.llmHistory) {
+                        const compactedById = new Map(
+                            loopTransientTurns.filter((m): m is ChatMessage & { id: string } => !!m.id).map(m => [m.id, m])
+                        );
+                        this._currentDiscussion.llmHistory = this._currentDiscussion.llmHistory.map(
+                            m => (m.id && compactedById.has(m.id)) ? compactedById.get(m.id)! : m
+                        );
+                    }
                 }
 
                 if (turnPatchReport && typeof batchUserMsg.content === 'string') {
@@ -7727,11 +8124,11 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
 
                 const roundsRemaining = Math.max(0, maxTurnsLimit - currentTurnIndex);
                 if (typeof batchUserMsg.content === 'string') {
-                    let roundBudgetNotice = `\n\n🔄 **Auto-Mode Round Budget**: ${roundsRemaining} of ${maxTurnsLimit} round(s) remaining (next is Round ${currentTurnIndex + 1}/${maxTurnsLimit}).`;
+                    let roundBudgetNotice = `\n\n?? **Auto-Mode Round Budget**: ${roundsRemaining} of ${maxTurnsLimit} round(s) remaining (next is Round ${currentTurnIndex + 1}/${maxTurnsLimit}).`;
                     if (roundsRemaining === 1) {
-                        roundBudgetNotice += `\n🛑 **LAST AUTO-MODE ROUND**: This is your FINAL automatic turn. If work is NOT done, emit \`[[request_more_rounds]]\` (optionally \`[[request_more_rounds=8]]\`) in THIS response to extend the budget; do not stop silently. Otherwise wrap up, clean up temporary instrumentation/scratch files, deliver your final report, and end with </end>.`;
+                        roundBudgetNotice += `\n?? **LAST AUTO-MODE ROUND**: This is your FINAL automatic turn. If work is NOT done, emit \`[[request_more_rounds]]\` (optionally \`[[request_more_rounds=8]]\`) in THIS response to extend the budget; do not stop silently. Otherwise wrap up, clean up temporary instrumentation/scratch files, deliver your final report, and end with </end>.`;
                     } else if (roundsRemaining <= 3) {
-                        roundBudgetNotice += `\n⚠️ **APPROACHING ROUND LIMIT**: Prepare to conclude and clean up temporary files. If you will not finish before the limit, emit \`[[request_more_rounds]]\` to extend the budget now, otherwise emit your final summary and end with </end>.`;
+                        roundBudgetNotice += `\n?? **APPROACHING ROUND LIMIT**: Prepare to conclude and clean up temporary files. If you will not finish before the limit, emit \`[[request_more_rounds]]\` to extend the budget now, otherwise emit your final summary and end with </end>.`;
                     }
                     batchUserMsg.content += roundBudgetNotice;
                 }
@@ -7776,6 +8173,17 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                             ...existingLlm.slice(0, lastUserPromptIdx + 1),
                             ...loopTransientTurns
                         ];
+                    } else {
+                        // Prompt id not found: still guarantee the append-only cache tail reflects the
+                        // REDUCED transient turns instead of retaining the bloated originals pushed
+                        // earlier this round. Strip any stray observation messages (sparse_obs_*,
+                        // sparse_end_*, sparse_fail_*) and re-append the current (bounded) window.
+                        const isTransientId = (id?: string) => !!id && /^sparse_(?:obs|end|fail)_/.test(id);
+                        const withoutStaleTransients = existingLlm.filter(m => !isTransientId(m.id));
+                        this._currentDiscussion.llmHistory = [
+                            ...withoutStaleTransients,
+                            ...loopTransientTurns
+                        ];
                     }
                 }
                 if (turnBudgetOpt.compressionCollapsible && assistantMessageId) {
@@ -7802,7 +8210,7 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
 
                     const requestedTargetsList = Array.from(new Set([...turnJustAddedFiles, ...(turnBudgetOpt.cutFiles || [])]));
                     if (typeof batchUserMsg.content === 'string') {
-                        batchUserMsg.content += `\n\n### ⚠️ CONTEXT SIZE EXCEEDED — SPLIT WORK INTO PHASES (MANDATORY)
+                        batchUserMsg.content += `\n\n### ?? CONTEXT SIZE EXCEEDED � SPLIT WORK INTO PHASES (MANDATORY)
 The requested context/tool operations pushed the total context size to ~${turnBudgetOpt.initialTotalTokens.toLocaleString()} tokens (exceeding the safe threshold of ~${turnBudgetOpt.triggerBudget.toLocaleString()} / ${turnBudgetOpt.maxTokens.toLocaleString()} tokens).
 To prevent infinite pruning/unmuting loops, **split your work into sequential phases** using the exact raw <plan> XML format below (never wrap in backticks or fences).
 
@@ -7826,20 +8234,20 @@ Output **ONLY** a raw <plan> block (do NOT emit unmute_files, add_files_to_conte
         </files_list>
     </phase>
 </plan>
-Keep each phase focused on a small subset (1–3 files${requestedTargetsList.length > 0 ? ` from: ${requestedTargetsList.map(f => `\`${f}\``).join(', ')}` : ''}) so every phase fits comfortably inside the ~${turnBudgetOpt.triggerBudget.toLocaleString()} token budget.`;
+Keep each phase focused on a small subset (1�3 files${requestedTargetsList.length > 0 ? ` from: ${requestedTargetsList.map(f => `\`${f}\``).join(', ')}` : ''}) so every phase fits comfortably inside the ~${turnBudgetOpt.triggerBudget.toLocaleString()} token budget.`;
                     }
                 } else {
                     if (turnBudgetOpt.cutFiles && turnBudgetOpt.cutFiles.length > 0) {
                         turnBudgetOpt.cutFiles.forEach(cf => cutByCompressionFiles.add(cf));
                         if (typeof batchUserMsg.content === 'string') {
-                            batchUserMsg.content += `\n\n> ⚠️ **Context Budget Notice**: To fit the model's context window, the Context Manager compacted/muted: ${turnBudgetOpt.cutFiles.map(f => `\`${f}\``).join(', ')}.\n> **Work in Phases**: Do NOT re-request all cut files at once. Complete your edits/analysis on the currently loaded [C] subset first, emit <mute_files> on finished files before loading the next subset, or use <show_symbol> / <peek_files> for targeted lookups.`;
+                            batchUserMsg.content += `\n\n> ?? **Context Budget Notice**: To fit the model's context window, the Context Manager compacted/muted: ${turnBudgetOpt.cutFiles.map(f => `\`${f}\``).join(', ')}.\n> **Work in Phases**: Do NOT re-request all cut files at once. Complete your edits/analysis on the currently loaded [C] subset first, emit <mute_files> on finished files before loading the next subset, or use <show_symbol> / <peek_files> for targeted lookups.`;
                         }
                     }
 
-                    if (consecutiveCompressionLoopCount >= 2 || (isDuplicateRepetition && !anySuccess)) {
+                    if (consecutiveCompressionLoopCount >= 2 || (forceStopForRepetition && !anySuccess)) {
                         forceFinalAnswerNoTools = true;
                         if (typeof batchUserMsg.content === 'string') {
-                            batchUserMsg.content += `\n\n### 🛑 CONTEXT LOOP PROTECTION ENGAGED\nAuto Mode tool execution is paused for your next response to prevent an infinite context-activation loop.\nRespond directly NOW using your currently loaded files: deliver the <file> edits for this phase, summarize what remains for the next phase, or emit a <user_instruction> block telling the user what to run or verify.`;
+                            batchUserMsg.content += `\n\n### ?? CONTEXT LOOP PROTECTION ENGAGED\nAuto Mode tool execution is paused for your next response to prevent an infinite context-activation loop.\nRespond directly NOW using your currently loaded files: deliver the <file> edits for this phase, summarize what remains for the next phase, or emit a <user_instruction> block telling the user what to run or verify.`;
                         }
                     }
                 }
@@ -7871,7 +8279,8 @@ Keep each phase focused on a small subset (1–3 files${requestedTargetsList.len
                     if (consecutiveEmptyTurns >= 2) {
                         roundEntry.notes.push('Stopped: model produced repeated empty responses (no output)');
                         this.log('[Auto Mode] Stopped: model returned empty responses twice in a row (no output).', 'WARN');
-                        const emptyStopNotice = `\n\n> ⚠️ **Stopped: No Output From Model** — the model returned an empty response with no tool calls, file edits, or end tag twice in a row. This usually indicates a stalled provider or an exhausted context. Try reducing context (mute files) or retry manually.`;
+                        turnStopReason = 'empty_response';
+                        const emptyStopNotice = `\n\n> ?? **Stopped: No Output From Model** � the model returned an empty response with no tool calls, file edits, or end tag twice in a row. This usually indicates a stalled provider or an exhausted context. Try reducing context (mute files) or retry manually.`;
                         if (assistantMessageId) {
                             currentFullResponseBuffer += emptyStopNotice;
                             fullResponse = currentFullResponseBuffer;
@@ -7890,13 +8299,13 @@ Keep each phase focused on a small subset (1–3 files${requestedTargetsList.len
                 loopMessages.push({ role: 'assistant', content: stripThinkingTags(turnResponse).trim() });
                 const roundsRemainingEndTag = Math.max(0, maxTurnsLimit - currentTurnIndex);
                 const endTagBudgetWarning = roundsRemainingEndTag === 1
-                    ? `\n🛑 **LAST AUTO-MODE ROUND (1/${maxTurnsLimit} remaining)**: This is your FINAL automatic turn. If your work is NOT complete, you MUST emit \`[[request_more_rounds]]\` (optionally \`[[request_more_rounds=8]]\`) in THIS response instead of </end> to extend the budget — do not stop silently. Otherwise, deliver your final report, clean up temporary files, and end with </end>.`
+                    ? `\n?? **LAST AUTO-MODE ROUND (1/${maxTurnsLimit} remaining)**: This is your FINAL automatic turn. If your work is NOT complete, you MUST emit \`[[request_more_rounds]]\` (optionally \`[[request_more_rounds=8]]\`) in THIS response instead of </end> to extend the budget � do not stop silently. Otherwise, deliver your final report, clean up temporary files, and end with </end>.`
                     : (roundsRemainingEndTag <= 3
-                        ? `\n⚠️ **APPROACHING ROUND LIMIT (${roundsRemainingEndTag}/${maxTurnsLimit} remaining)**: Prepare to wrap up and clean up temporary files. If you will NOT finish before the limit, emit \`[[request_more_rounds]]\` (optionally \`[[request_more_rounds=8]]\`) in your response to extend the budget BEFORE it runs out — otherwise end with </end>.`
-                        : `\n🔄 **Auto-Mode Round Budget**: ${roundsRemainingEndTag} of ${maxTurnsLimit} round(s) remaining.`);
+                        ? `\n?? **APPROACHING ROUND LIMIT (${roundsRemainingEndTag}/${maxTurnsLimit} remaining)**: Prepare to wrap up and clean up temporary files. If you will NOT finish before the limit, emit \`[[request_more_rounds]]\` (optionally \`[[request_more_rounds=8]]\`) in your response to extend the budget BEFORE it runs out � otherwise end with </end>.`
+                        : `\n?? **Auto-Mode Round Budget**: ${roundsRemainingEndTag} of ${maxTurnsLimit} round(s) remaining.`);
                 const endTagContinuationMsg: ChatMessage = {
                     role: 'user',
-                    content: `${turnPatchReport ? `${turnPatchReport}\n` : ''}### ⏳ CONTINUATION REQUIRED — EXPLICIT END TAG MISSING
+                    content: `${turnPatchReport ? `${turnPatchReport}\n` : ''}### ? CONTINUATION REQUIRED � EXPLICIT END TAG MISSING
 "Require Explicit End Tag" is enabled and your response did not contain the completion marker.${endTagBudgetWarning}
 - If work remains, continue IMMEDIATELY: emit raw top-level tool tags ${toolExamples} or <file path="..." action="write|patch|update_symbol"> mutation tags (never wrapped in backticks or code fences).
 - Do NOT wait for the user to say "continue".
@@ -7957,8 +8366,8 @@ Respond immediately.`
                     id: 'sparse_fail_' + Date.now(),
                     role: 'user',
                     content: isSparseMode
-                        ? `### ❌ PATCH APPLICATION FAILED (${roundEntry.patchesFailed.length} file(s))\nThe following patches failed to apply to disk:\n${failedReport}\n\nUse \`<show_file path="..." mode="full" />\` if you need to re-check exact lines, then output corrected \`<file path="..." action="patch|update_symbol|write">\` blocks.`
-                        : `### ❌ PATCH APPLICATION FAILED (${roundEntry.patchesFailed.length} file(s))\nThe following patches failed to apply to disk:\n${failedReport}\n\nPlease inspect the current file contents in \`LOADED FILE CONTENTS\` and output corrected \`<file path="..." action="patch|update_symbol|write">\` blocks.`
+                        ? `### ? PATCH APPLICATION FAILED (${roundEntry.patchesFailed.length} file(s))\nThe following patches failed to apply to disk:\n${failedReport}\n\nUse \`<show_file path="..." mode="full" />\` if you need to re-check exact lines, then output corrected \`<file path="..." action="patch|update_symbol|write">\` blocks.`
+                        : `### ? PATCH APPLICATION FAILED (${roundEntry.patchesFailed.length} file(s))\nThe following patches failed to apply to disk:\n${failedReport}\n\nPlease inspect the current file contents in \`LOADED FILE CONTENTS\` and output corrected \`<file path="..." action="patch|update_symbol|write">\` blocks.`
                 };
                 loopTransientTurns.push({ role: 'assistant', content: cleanFailTurn }, failFeedbackMsg);
                 if (isSparseMode && this._currentDiscussion?.llmHistory) {
@@ -7979,6 +8388,7 @@ Respond immediately.`
                 // Stop Cause 3: No pending tool call / no further continuation required when requireExplicitEndTag is off -> stop cleanly
                 roundEntry.notes.push(roundEntry.appliedCount > 0 ? 'Final changes applied' : 'Final response delivered');
                 this.log(`[Auto Mode] Stopping cleanly (discoveredActions=${discoveredActions.length}, turnHasFileUpdates=${turnHasFileUpdates}, requireExplicitEndTag=${requiresEndTagCap}).`, 'INFO');
+                turnStopReason = 'clean_stop';
                 await finalizeAndSaveTurn(currentFullResponseBuffer, isSparseMode ? stripThinkingTags(turnResponse).trim() : undefined);
             }
         };
@@ -8076,6 +8486,7 @@ const contextWindowSize = this._currentDiscussion?.lastTokenMetrics?.contextSize
                 totalTokens: totalTaskTokens,
                 totalDurationMs,
                 objective: cleanObjective,
+                stopReason: turnStopReason,
                 perRound: roundMetrics,
                 executionSummary: {
                     totalRounds: roundSummaries.length,
@@ -8083,6 +8494,7 @@ const contextWindowSize = this._currentDiscussion?.lastTokenMetrics?.contextSize
                     totalFailed,
                     totalScouting,
                     stoppedByMaxRounds,
+                    stopReason: turnStopReason,
                     maxRoundsLimit: maxTurnsLimit,
                     rounds: roundSummaries.map(r => ({
                         round: r.round,
@@ -8171,7 +8583,7 @@ const contextWindowSize = this._currentDiscussion?.lastTokenMetrics?.contextSize
             await emitHarnessStatsIfNeeded();
         }
 
-        // ── CONCATENATE ALL STEPS INTO A SINGLE UNIFIED MESSAGE ──
+        // -- CONCATENATE ALL STEPS INTO A SINGLE UNIFIED MESSAGE --
         if (!formDetectedInTurn && !userInteractionDemandedInTurn && !endedByTagInTurn && this._activeMultiPartPlan && Array.isArray(this._activeMultiPartPlan.parts) && !controller?.signal.aborted) {
             const totalParts = this._activeMultiPartPlan.totalParts || this._activeMultiPartPlan.parts.length;
             while (this._activeMultiPartPlan.currentPartIndex + 1 < totalParts && !controller?.signal.aborted) {
@@ -8196,7 +8608,7 @@ const contextWindowSize = this._currentDiscussion?.lastTokenMetrics?.contextSize
 
 
                 // 3. Replace the live scouting block with the compressed Phase findings card
-                const phaseCardHtml = `\n\n---\n### 🐾 Phase ${nextPartIdx + 1} of ${totalParts}
+                const phaseCardHtml = `\n\n---\n### ?? Phase ${nextPartIdx + 1} of ${totalParts}
 <details open class="processing-block librarian-compressed-directive" style="border-left: 3px solid var(--vscode-charts-orange); background: rgba(214, 122, 13, 0.08); margin: 8px 0 12px 0; border-radius: 6px;">
 <summary style="color: var(--vscode-charts-orange); font-weight: bold; cursor: pointer; padding: 6px 10px; display: flex; align-items: center; gap: 6px;">
     <i class="codicon codicon-library"></i> <span>Librarian Directive (Phase ${nextPartIdx + 1} Findings &amp; Instructions)</span>
@@ -8233,7 +8645,7 @@ const contextWindowSize = this._currentDiscussion?.lastTokenMetrics?.contextSize
                 const targetFilesJoined = (nextPhase.editFiles || []).map((f: string) => '`' + f + '`').join(', ');
                 const stepUserPrompt: ChatMessage = {
                     role: 'user',
-                    content: `### 🐾 Phase ${nextPartIdx + 1} of ${totalParts} Implementation\nFollow the Lead Librarian's instructions for this phase:\n${phaseFindings}\n\nTarget files: ${targetFilesJoined}\nOutput the code modifications inside \`<file path="..." action="write|patch|update_symbol">\` tags.`
+                    content: `### ?? Phase ${nextPartIdx + 1} of ${totalParts} Implementation\nFollow the Lead Librarian's instructions for this phase:\n${phaseFindings}\n\nTarget files: ${targetFilesJoined}\nOutput the code modifications inside \`<file path="..." action="write|patch|update_symbol">\` tags.`
                 };
 
                 const phaseMessages = buildLoopMessages(currentContextPayload, false);
@@ -8328,15 +8740,37 @@ const contextWindowSize = this._currentDiscussion?.lastTokenMetrics?.contextSize
             await emitHarnessStatsIfNeeded();
         }
 
+        // "Continue" button: when requireExplicitEndTag is on and the turn ended WITHOUT an
+        // explicit end tag (e.g. max rounds, empty response, loop protection, patch-failure
+        // exhaustion), surface a one-click escape hatch. The internal auto-loop already nudges
+        // the model; this is the manual fallback for cases where the loop truly terminates.
+        if (!this._isDisposed && this._panel.webview && assistantMessageId) {
+            const requiresEndTagFinal =
+                (this._discussionCapabilities as any).requireExplicitEndTag === true ||
+                (this._currentDiscussion?.capabilities as any)?.requireExplicitEndTag === true;
+            const endedWithoutEndTag =
+                requiresEndTagFinal && !endedByTagInTurn && !formDetectedInTurn &&
+                !userInteractionDemandedInTurn && !controller?.signal.aborted;
+            if (endedWithoutEndTag) {
+                this._panel.webview.postMessage({
+                    command: 'showContinueButton',
+                    messageId: assistantMessageId,
+                    reason: turnStopReason || 'unknown'
+                });
+            }
+        }
+
         this.processManager.unregister(processId);
         this.updateGeneratingState();
         await this.commitDiscussionFilesToGlobal();
         this.updateContextAndTokens({ isBackgroundSync: false });
 
+        this._lastTurnCanAdvancePipeline = !formDetectedInTurn && !userInteractionDemandedInTurn && !controller?.signal.aborted && !!this._currentPipelineTaskId;
+
         if (!controller?.signal.aborted && (Date.now() - generationStartTime) >= 5000) {
             const discTitle = this._currentDiscussion?.title || 'Discussion';
             vscode.window.showInformationMessage(
-                `✅ Lollms: Generation complete for "${discTitle}".`,
+                `? Lollms: Generation complete for "${discTitle}".`,
                 'Focus Chat'
             ).then(choice => {
                 if (choice === 'Focus Chat' && !this._isDisposed) {
@@ -8404,7 +8838,7 @@ const contextWindowSize = this._currentDiscussion?.lastTokenMetrics?.contextSize
             const stackBlock = error?.stack ? `\n\n<details class="processing-block"><summary><i class="codicon codicon-bug"></i> Diagnostic Details (Stack Trace)</summary><div class="processing-body"><pre style="margin:0; padding:8px; font-family:var(--vscode-editor-font-family); font-size:10.5px; white-space:pre-wrap;">${error.stack}</pre></div></details>` : '';
 
             const isConnectionRefused = error?.code === 'ECONNREFUSED' || error?.message?.includes('ECONNREFUSED');
-            const errorTitle = isConnectionRefused ? '🔌 Connection Error' : '⚠️ Execution Error';
+            const errorTitle = isConnectionRefused ? '?? Connection Error' : '?? Execution Error';
 
             const errorMessage = `### ${errorTitle}
 ${isConnectionRefused ? `Lollms could not complete the request to \`${(this._lollmsAPI as any).config.apiUrl}\`.` : `An error occurred while preparing or executing the request.`}
@@ -8440,14 +8874,26 @@ ${isConnectionRefused ? `Lollms could not complete the request to \`${(this._lol
             }
 
             // Always add the error in a separate system message
-            await this.addMessageToDiscussion({ 
+            await this.addMessageToDiscussion({
                 id: 'error_' + Date.now(),
-                role: 'system', 
+                role: 'system',
                 content: errorMessage,
                 timestamp: Date.now()
             });
+
+            // Mark the running pipeline task as failed so the monitor turns it red
+            // and the pipeline never silently hangs on a "running" ghost task.
+            if (this._currentPipelineTaskId) {
+                this._services?.pipelineManager?.markDone(
+                    this.discussionId,
+                    this._currentPipelineTaskId,
+                    error?.message || 'Generation failed'
+                );
+                this._currentPipelineTaskId = undefined;
+            }
+            this._lastTurnCanAdvancePipeline = false;
         }
-    } finally { 
+    } finally {
         ChatPanel.activeGenerations.delete(this.discussionId); 
         
         this._activeGenerationListener = undefined;
@@ -8470,7 +8916,130 @@ ${isConnectionRefused ? `Lollms could not complete the request to \`${(this._lol
         this.commitDiscussionFilesToGlobal().catch(() => {});
         this.updateGeneratingState(); 
         this.updateContextAndTokens(); 
+        this.maybeAdvancePipeline();
     }
+  }
+
+  /**
+   * Advances the per-discussion prompt pipeline after a generation finishes.
+   * A task is considered "done" only when the previous turn ended cleanly
+   * (no error, no form, no user-interaction demand) so interactive rounds
+   * never auto-advance past the user's reply.
+   */
+  private maybeAdvancePipeline(): void {
+      const pm = this._services?.pipelineManager;
+      if (!pm || !this._currentPipelineTaskId) return;
+
+      if (!this._lastTurnCanAdvancePipeline) {
+          // Error / form / user-interaction: keep task pending for the user to resume manually.
+          this._lastTurnCanAdvancePipeline = false;
+          return;
+      }
+      this._lastTurnCanAdvancePipeline = false;
+
+      const finishedTaskId = this._currentPipelineTaskId;
+      this._currentPipelineTaskId = undefined;
+      pm.markDone(this.discussionId, finishedTaskId);
+
+      const next = pm.getNextPending(this.discussionId);
+      if (!next) return;
+
+      pm.markRunning(this.discussionId, next.id);
+      this._currentPipelineTaskId = next.id;
+
+      setTimeout(async () => {
+          if (this._isDisposed) return;
+          try {
+              await this.sendMessage({
+                  id: 'user_pipeline_' + next.id,
+                  role: 'user',
+                  content: next.prompt
+              });
+          } catch (err: any) {
+              this.log(`Pipeline auto-advance failed: ${err?.message || err}`, 'ERROR');
+              pm.markDone(this.discussionId, next.id, err?.message || 'Pipeline dispatch failed');
+              this._currentPipelineTaskId = undefined;
+          }
+      }, 150);
+  }
+
+  /**
+   * Handles an "Append Task" request from the composer.
+   * If nothing is currently generating, the task starts immediately.
+   * Otherwise it is queued and will run automatically after the current
+   * turn completes cleanly.
+   */
+  /**
+   * Public entry used by the Sovereign Processes Monitor: starts the next pending
+   * pipeline task for this discussion. If a generation is already running, it is a
+   * no-op (the queue will advance automatically once the current turn finishes).
+   */
+  public runNextPipelineTask(): void {
+      const pm = this._services?.pipelineManager;
+      if (!pm) return;
+      if (this._isSendingMessage || this.processManager?.getForDiscussion(this.discussionId)) {
+          vscode.window.setStatusBarMessage('Agent is already running; its queue will advance automatically.', 3000);
+          return;
+      }
+      if (this._currentPipelineTaskId) return; // already have a task in flight
+
+      const next = pm.getNextPending(this.discussionId);
+      if (!next) {
+          vscode.window.showWarningMessage('No pending tasks in this agent pipeline. Add a task first.');
+          return;
+      }
+      pm.markRunning(this.discussionId, next.id);
+      this._currentPipelineTaskId = next.id;
+      setTimeout(async () => {
+          if (this._isDisposed) return;
+          try {
+              await this.sendMessage({ id: 'user_pipeline_' + next.id, role: 'user', content: next.prompt });
+          } catch (err: any) {
+              this.log(`Pipeline run failed: ${err?.message || err}`, 'ERROR');
+              pm.markDone(this.discussionId, next.id, err?.message || 'Pipeline dispatch failed');
+              this._currentPipelineTaskId = undefined;
+          }
+      }, 120);
+  }
+
+  private handleAppendToPipeline(rawPrompt: string): void {
+      const pm = this._services?.pipelineManager;
+      if (!pm) return;
+      const prompt = (rawPrompt || '').trim();
+      if (!prompt) {
+          vscode.window.showWarningMessage('Cannot append an empty task to the pipeline.');
+          return;
+      }
+      if (this._currentDiscussion) {
+          pm.setTitle(this.discussionId, this._currentDiscussion.title || this.discussionId);
+      }
+      const task = pm.appendTask(this.discussionId, prompt);
+      const isGenerating = this.processManager?.getForDiscussion(this.discussionId) || this._isSendingMessage;
+
+      if (!this._currentPipelineTaskId && !isGenerating) {
+          pm.markRunning(this.discussionId, task.id);
+          this._currentPipelineTaskId = task.id;
+          setTimeout(async () => {
+              if (this._isDisposed) return;
+              try {
+                  await this.sendMessage({
+                      id: 'user_pipeline_' + task.id,
+                      role: 'user',
+                      content: prompt
+                  });
+              } catch (err: any) {
+                  this.log(`Pipeline start failed: ${err?.message || err}`, 'ERROR');
+                  pm.markDone(this.discussionId, task.id, err?.message || 'Pipeline dispatch failed');
+                  this._currentPipelineTaskId = undefined;
+              }
+          }, 100);
+      } else {
+          vscode.window.setStatusBarMessage(`Task queued in pipeline (${task.id}).`, 3000);
+      }
+      this._panel?.webview?.postMessage({
+          command: 'pipelineUpdated',
+          tasks: pm.getPipeline(this.discussionId)?.tasks || []
+      });
   }
 
   private async handleAutomatedSearch(query: string, messageId: string) {
@@ -8622,7 +9191,7 @@ Check specifically for:
 4. **Integration**: Does this code align with the rest of the project context?
 `;
 
-      const prompt = `### 🔍 SURGICAL INSPECTION: ${filePath}
+      const prompt = `### ?? SURGICAL INSPECTION: ${filePath}
       ${hunkPrompt}
 
       **STRICT REQUIREMENT:**
@@ -8660,7 +9229,7 @@ ${targetContent}
                   content: '', 
                   startTime: Date.now(), 
                   model: this._currentDiscussion?.model,
-                  personalityName: '🔍 Code Inspector',
+                  personalityName: '?? Code Inspector',
                   timestamp: Date.now()
               } 
           });
@@ -8715,7 +9284,7 @@ ${targetContent}
               role: 'assistant',
               content: processedResponse,
               model: this._currentDiscussion?.model,
-              personalityName: '🔍 Code Inspector',
+              personalityName: '?? Code Inspector',
               timestamp: Date.now()
           }, false);
 
@@ -8723,7 +9292,7 @@ ${targetContent}
               command: 'finalizeMessage', 
               id: assistantMessageId, 
               fullContent: processedResponse,
-              personalityName: '🔍 Code Inspector'
+              personalityName: '?? Code Inspector'
           });
 
           if (!isApplied && type === 'file') {
@@ -8912,9 +9481,9 @@ ${targetContent}
       await this.addMessageToDiscussion({
           id: 'debug_run_launch_' + Date.now(),
           role: 'system',
-          content: `🐞 **Debug Loop Initiated**
+          content: `?? **Debug Loop Initiated**
 - **Command**: \`${finalCmd}\`
-- **Mode**: ${isAssistant ? '👤 Assistant Mode (Human validation at each step)' : '🤖 Agent Mode (Autonomous)'}
+- **Mode**: ${isAssistant ? '?? Assistant Mode (Human validation at each step)' : '?? Agent Mode (Autonomous)'}
 - *Running project in background, capturing output and logs...*`,
           skipInPrompt: true
       });
@@ -8973,7 +9542,7 @@ ${cleanOutput || '(No output recorded)'}
 
           let debugPrompt = "";
           if (hasError) {
-              debugPrompt = `### 🐞 RUN/VIEW/FIX DEBUG LOOP: ISSUE DETECTED
+              debugPrompt = `### ?? RUN/VIEW/FIX DEBUG LOOP: ISSUE DETECTED
 I executed the project using \`${finalCmd}\` and an issue was detected. The full log was written to \`${logFileName}\` and added to your context.
 
 **EXECUTION SUMMARY / LOG EXCERPT:**
@@ -8987,7 +9556,7 @@ ${cleanOutput.substring(0, 3000) || '(Process exited with error)'}
 3. **Propose Surgical Fix**: Provide the surgical fix using \`<file path="..." action="patch">\` (or targeted symbol replacement \`<file path="..." action="update_symbol">\`).
 ${isAssistant ? '4. **Human Validation Gate**: Because we are in Assistant Mode, do not assume changes are applied automatically. Present the changes clearly for the user to review in the diff editor and apply. Explain how the fix resolves the issue.' : '4. Apply the fix and verify.'}`;
           } else {
-              debugPrompt = `### 🐞 RUN/VIEW/FIX DEBUG LOOP: CLEAN RUN
+              debugPrompt = `### ?? RUN/VIEW/FIX DEBUG LOOP: CLEAN RUN
 I executed the project using \`${finalCmd}\` and it ran without errors (Exit Code 0). Output was saved to \`${logFileName}\`.
 
 **OUTPUT EXCERPT:**
@@ -9014,7 +9583,7 @@ Please review the output to verify if the application state behaved as expected 
               vscode.window.showErrorMessage(`Debug execution failed: ${err.message}`);
               await this.addMessageToDiscussion({
                   role: 'system',
-                  content: `❌ **Debug Execution Error:** ${err.message}`,
+                  content: `? **Debug Execution Error:** ${err.message}`,
                   skipInPrompt: true
               });
           }
@@ -9046,7 +9615,7 @@ Please review the output to verify if the application state behaved as expected 
 
       const isAgent = this._discussionCapabilities.agentMode === true;
       const promptLabel = isAgent
-          ? `Confirm test command for ${workspaceFolder.name} (🤖 Agent Mode: will loop test/code/auto-apply until tests pass):`
+          ? `Confirm test command for ${workspaceFolder.name} (?? Agent Mode: will loop test/code/auto-apply until tests pass):`
           : `Confirm or customize the test command for ${workspaceFolder.name}:`;
 
       const commandInput = await vscode.window.showInputBox({
@@ -9081,7 +9650,7 @@ Please review the output to verify if the application state behaved as expected 
           await this.addMessageToDiscussion({
               id: 'test_loop_launch_' + Date.now(),
               role: 'system',
-              content: `🧪 **Autonomous TDD Loop Engaged (Agent Mode)**
+              content: `?? **Autonomous TDD Loop Engaged (Agent Mode)**
 - **Command**: \`${finalCmd}\`
 - **Protocol**: \`Test -> Code -> Auto-Apply -> Test -> ...\` until all tests pass.
 - *Running test suite and beginning autonomous resolution...*`,
@@ -9096,7 +9665,7 @@ Please review the output to verify if the application state behaved as expected 
                   await this.addMessageToDiscussion({
                       id: 'test_loop_success_' + Date.now(),
                       role: 'assistant',
-                      content: `🎉 **All Tests Passed Successfully!** (Resolved in ${loopResult.iterations} round${loopResult.iterations === 1 ? '' : 's'})
+                      content: `?? **All Tests Passed Successfully!** (Resolved in ${loopResult.iterations} round${loopResult.iterations === 1 ? '' : 's'})
 
 **Test Command**: \`${finalCmd}\`
 **Final Test Output**:
@@ -9109,7 +9678,7 @@ All code modifications have been verified and applied to disk.${diffSuffix}`
                   await this.addMessageToDiscussion({
                       id: 'test_loop_fail_' + Date.now(),
                       role: 'assistant',
-                      content: `🛑 **Test Loop Concluded with Failures** (Reached ${loopResult.iterations} round${loopResult.iterations === 1 ? '' : 's'})
+                      content: `?? **Test Loop Concluded with Failures** (Reached ${loopResult.iterations} round${loopResult.iterations === 1 ? '' : 's'})
 
 **Last Test Output**:
 \`\`\`
@@ -9132,7 +9701,7 @@ Please inspect the remaining failures above or adjust your test command.${diffSu
       await this.addMessageToDiscussion({
           id: 'test_run_launch_' + Date.now(),
           role: 'system',
-          content: `🧪 **Executing Project Tests**\nCommand: \`${finalCmd}\`\n*Running tests in background, capturing output to \`test_run.log\`...*`,
+          content: `?? **Executing Project Tests**\nCommand: \`${finalCmd}\`\n*Running tests in background, capturing output to \`test_run.log\`...*`,
           skipInPrompt: true
       });
 
@@ -9195,7 +9764,7 @@ ${res.output || '(No output recorded)'}
               vscode.window.showErrorMessage(`Test run failed: ${err.message}`);
               await this.addMessageToDiscussion({
                   role: 'system',
-                  content: `❌ **Test Execution Error:** ${err.message}`,
+                  content: `? **Test Execution Error:** ${err.message}`,
                   skipInPrompt: true
               });
           }
@@ -9486,8 +10055,8 @@ ${res.output || '(No output recorded)'}
           id: 'execution_result_' + Date.now() + Math.random().toString(36).substring(2),
           role: 'user',
           content: success 
-            ? `✅ **Project Executed Successfully**\n\`\`\`\n${output}\n\`\`\`\n`
-            : `❌ **Project Execution Failed**\n\`\`\`\n${output}\n\`\`\`\n`
+            ? `? **Project Executed Successfully**\n\`\`\`\n${output}\n\`\`\`\n`
+            : `? **Project Execution Failed**\n\`\`\`\n${output}\n\`\`\`\n`
       };
       this.addMessageToDiscussion(message);
       this.analyzeExecutionResult(null, null, output, success ? 0 : 1);
@@ -9704,7 +10273,7 @@ ${res.output || '(No output recorded)'}
                         role: 'assistant',
                         content: auditedResponse,
                         model: generationSession.model,
-                        personalityName: '🛡️ Verifier (Guardian)',
+                        personalityName: '??? Verifier (Guardian)',
                         timestamp: Date.now()
                     });
 
@@ -9713,7 +10282,7 @@ ${res.output || '(No output recorded)'}
                             command: 'finalizeMessage', 
                             id: verifiedMsgId, 
                             fullContent: auditedResponse,
-                            personalityName: '🛡️ Verifier (Guardian)'
+                            personalityName: '??? Verifier (Guardian)'
                         });
                     }
                     assistantMessageId = verifiedMsgId;
@@ -9930,6 +10499,9 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                 break;
             case 'showError':
                 vscode.window.showErrorMessage(message.message);
+                break;
+            case 'appendToPipeline':
+                this.handleAppendToPipeline(message.prompt || '');
                 break;
             case 'sendMessage': {
                 const userMsg = message.message;
@@ -10185,7 +10757,7 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                         // Final context refresh to show new state in HUD
                         this.updateContextAndTokens({ isBackgroundSync: true });
 
-                        // 🛑 AUTOMATED AI BATCH REPAIR DISPATCH
+                        // ?? AUTOMATED AI BATCH REPAIR DISPATCH
                         // Only trigger autonomous batch repair in Agent Mode with autoFix enabled.
                         // In Assistant Mode, do not automatically retry; the user retains manual control.
                         const isAutonomousAgent = this._discussionCapabilities.agentMode === true;
@@ -10427,7 +10999,7 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                 const content = await this._contextManager.readSpecificFiles(filesToCopy);
                                 if (content) {
                                     await vscode.env.clipboard.writeText(content);
-                                    vscode.window.showInformationMessage(`✅ Copied ${filesToCopy.length} files to clipboard.`);
+                                    vscode.window.showInformationMessage(`? Copied ${filesToCopy.length} files to clipboard.`);
                                 } else {
                                     vscode.window.showErrorMessage("Failed to read any of the requested files.");
                                 }
@@ -10458,7 +11030,8 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                 contextManager: this._contextManager,
                                 lollmsApi: this._lollmsAPI,
                                 workspaceRoot: vscode.workspace.workspaceFolders?.[0],
-                                currentPlan: (this.agentManager as any)?.currentPlan || null
+                                currentPlan: (this.agentManager as any)?.currentPlan || null,
+                                sparseMode: this._discussionCapabilities?.sparseMode === true
                             };
 
                             for (const act of actions) {
@@ -10468,6 +11041,7 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                         const norm = String(p || '').replace(/\\/g, '/').toLowerCase().trim();
                                         if (!norm || seenFullFiles.has(norm)) return false;
                                         seenFullFiles.add(norm);
+                                        return true; // deduped: only the first occurrence is kept
                                         return true;
                                     });
                                     if (toRead.length > 0) {
@@ -10492,7 +11066,7 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                         const res = await this._contextManager.resolveWorkspaceFromPath(p);
                                         if (res) {
                                             const defs = await this._contextManager.extractDefinitions(res.uri);
-                                            chunks.push(`### 📋 Definitions & Signatures for \`${p}\`:\n\`\`\`typescript\n${defs}\n\`\`\``);
+                                            chunks.push(`### ?? Definitions & Signatures for \`${p}\`:\n\`\`\`typescript\n${defs}\n\`\`\``);
                                         }
                                     }
                                 } else if (act.type === 'manage_symbols' && act.payload?.path) {
@@ -10502,7 +11076,7 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                         const symText = syms.length > 0
                                             ? await this._contextManager.extractDefinitionsAndSymbols(res.uri, syms)
                                             : await this._contextManager.extractDefinitions(res.uri);
-                                        chunks.push(`### 🧩 Symbols for \`${act.payload.path}\`:\n\`\`\`typescript\n${symText}\n\`\`\``);
+                                        chunks.push(`### ?? Symbols for \`${act.payload.path}\`:\n\`\`\`typescript\n${symText}\n\`\`\``);
                                     }
                                 } else if (act.type === 'peek' && Array.isArray(act.payload)) {
                                     const peekResults = await this._contextManager.peekFiles(act.payload);
@@ -10521,12 +11095,12 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                     const snippet = searchRes.length > 0
                                         ? searchRes.slice(0, 25).map(r => `${r.path}:${r.line} - ${r.snippet}`).join('\n')
                                         : 'No matches found.';
-                                    chunks.push(`### 🔍 GREP RESULTS FOR "${act.payload.pattern}":\n\`\`\`\n${snippet}\n\`\`\``);
+                                    chunks.push(`### ?? GREP RESULTS FOR "${act.payload.pattern}":\n\`\`\`\n${snippet}\n\`\`\``);
                                 } else if (act.type === 'sparql' && act.payload?.query) {
                                     const { KnowledgeManager } = require('../../knowledgeManager');
                                     const km = new KnowledgeManager((this._discussionManager as any).context);
                                     const sparqlOut = await km.executeSparql(act.payload.query, vscode.workspace.workspaceFolders?.[0]);
-                                    chunks.push(`### 📊 SPARQL RESULT:\n${sparqlOut}`);
+                                    chunks.push(`### ?? SPARQL RESULT:\n${sparqlOut}`);
                                 } else if (act.type === 'unpack_directory') {
                                     const dirs = Array.isArray(act.payload?.dirs) ? act.payload.dirs : (Array.isArray(act.payload) ? act.payload : []);
                                     for (const dir of dirs) {
@@ -10535,7 +11109,7 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                     }
                                 } else if (act.type === 'get_tree') {
                                     const res = await this._contextManager.getCleanProjectTree({ path: act.payload?.path });
-                                    if (res.success && res.tree) chunks.push(`### 🌳 PROJECT TREE\n${res.tree}`);
+                                    if (res.success && res.tree) chunks.push(`### ?? PROJECT TREE\n${res.tree}`);
                                 } else if (act.type === 'show_file' && act.payload?.path) {
                                     const { showFileTool } = require('../../tools/builtins/showFile');
                                     const sfRes = await showFileTool.execute(act.payload, env as any, new AbortController().signal);
@@ -10544,7 +11118,7 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                     const { KnowledgeManager } = require('../../knowledgeManager');
                                     const km = new KnowledgeManager((this._discussionManager as any).context);
                                     const secContent = await km.readSectionKnowledge(act.payload.path);
-                                    chunks.push(`### 📖 KNOWLEDGE SECTION \`${act.payload.path}\`:\n\`\`\`markdown\n${secContent || '(Section content empty)'}\n\`\`\``);
+                                    chunks.push(`### ?? KNOWLEDGE SECTION \`${act.payload.path}\`:\n\`\`\`markdown\n${secContent || '(Section content empty)'}\n\`\`\``);
                                 } else if (act.type === 'mute' || act.type === 'remove_context') {
                                     const paths = Array.isArray(act.payload) ? act.payload : [];
                                     if (paths.length > 0) {
@@ -10556,7 +11130,7 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                             const combined = chunks.filter(Boolean).join('\n\n');
                             if (combined) {
                                 await vscode.env.clipboard.writeText(combined);
-                                vscode.window.showInformationMessage(`✅ Copied ${actions.length} scouting/context item(s) in order to clipboard.`);
+                                vscode.window.showInformationMessage(`? Copied ${actions.length} scouting/context item(s) in order to clipboard.`);
                             } else {
                                 vscode.window.showWarningMessage("No content could be extracted from the requested actions.");
                             }
@@ -10677,9 +11251,9 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                 const res = await this._contextManager.resolveWorkspaceFromPath(p);
                                 if (res) {
                                     const defs = await this._contextManager.extractDefinitions(res.uri);
-                                    defsLog.push(`### 📋 Definitions & Signatures for \`${p}\`:\n\`\`\`typescript\n${defs}\n\`\`\``);
+                                    defsLog.push(`### ?? Definitions & Signatures for \`${p}\`:\n\`\`\`typescript\n${defs}\n\`\`\``);
                                 } else {
-                                    defsLog.push(`### ❌ File \`${p}\`\n(File not found)`);
+                                    defsLog.push(`### ? File \`${p}\`\n(File not found)`);
                                 }
                             }
                             const text = defsLog.join('\n\n');
@@ -10698,8 +11272,8 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                         try {
                             const peekResults = await this._contextManager.peekFiles(filesToPeek);
                             const formattedResults = peekResults.map(r => {
-                                if (r.error) return `### ❌ File \`${r.path}\`\nError: ${r.error}`;
-                                return `### 📄 PEEK SLICE: \`${r.path}\`\n\`\`\`\n${r.content}\n\`\`\``;
+                                if (r.error) return `### ? File \`${r.path}\`\nError: ${r.error}`;
+                                return `### ?? PEEK SLICE: \`${r.path}\`\n\`\`\`\n${r.content}\n\`\`\``;
                             }).join('\n\n');
 
                             const repromptMsg: ChatMessage = {
@@ -10757,7 +11331,7 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                 const res = await this._contextManager.resolveWorkspaceFromPath(p);
                                 if (res) {
                                     const defs = await this._contextManager.extractDefinitions(res.uri);
-                                    defsLog.push(`### 📋 Definitions & Signatures for \`${p}\`:\n\`\`\`typescript\n${defs}\n\`\`\``);
+                                    defsLog.push(`### ?? Definitions & Signatures for \`${p}\`:\n\`\`\`typescript\n${defs}\n\`\`\``);
                                 }
                             }
                             await this.sendMessage({
@@ -10826,10 +11400,10 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                             try {
                                 if (action.type === 'peek') {
                                     const peekRes = await this._contextManager.peekFiles(action.payload);
-                                    const sliceText = peekRes.map(r => r.error ? `[${r.path}: ${r.error}]` : `### 📄 ${r.path}\n\`\`\`\n${r.content}\n\`\`\``).join('\n\n');
+                                    const sliceText = peekRes.map(r => r.error ? `[${r.path}: ${r.error}]` : `### ?? ${r.path}\n\`\`\`\n${r.content}\n\`\`\``).join('\n\n');
                                     isSuccess = !peekRes.some(r => r.error);
                                     outputText = sliceText;
-                                    resultsLog.push(`#### ✅ Peek Execution (${action.payload.length} files)\n${sliceText}`);
+                                    resultsLog.push(`#### ? Peek Execution (${action.payload.length} files)\n${sliceText}`);
                                 } else if (action.type === 'add_context') {
                                     const unmutedCount = await this.unmuteFiles(action.payload);
                                     const added = await provider?.addFilesToContext(action.payload) || [];
@@ -10837,20 +11411,20 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                     const unmuteNotice = unmutedCount > 0 ? ` (Unmuted ${unmutedCount} file(s))` : '';
                                     isSuccess = added.length > 0 || unmutedCount > 0 || action.payload.length > 0;
                                     outputText = `Added to context: [${action.payload.join(', ')}]${unmuteNotice}`;
-                                    resultsLog.push(`#### ✅ Added to Context: [${action.payload.join(', ')}]${unmuteNotice}`);
+                                    resultsLog.push(`#### ? Added to Context: [${action.payload.join(', ')}]${unmuteNotice}`);
                                 } else if (action.type === 'unmute') {
                                     const count = await this.unmuteFiles(action.payload);
                                     await provider?.addFilesToContext(action.payload);
                                     this.recordCurrentPromptFiles(action.payload);
                                     isSuccess = count > 0 || action.payload.length > 0;
                                     outputText = `Unmuted ${action.payload.length} file(s): [${action.payload.join(', ')}]`;
-                                    resultsLog.push(`#### ✅ Unmuted Files: [${action.payload.join(', ')}] (${count} files reactivated with full content)`);
+                                    resultsLog.push(`#### ? Unmuted Files: [${action.payload.join(', ')}] (${count} files reactivated with full content)`);
                                 } else if (action.type === 'mute') {
                                     const paths = Array.isArray(action.payload) ? action.payload : [];
                                     const count = await this.muteFiles(paths);
                                     isSuccess = paths.length > 0;
                                     outputText = `Muted ${count} file(s): [${paths.join(', ')}]`;
-                                    resultsLog.push(`#### ✅ Muted Files: [${paths.join(', ')}]`);
+                                    resultsLog.push(`#### ? Muted Files: [${paths.join(', ')}]`);
                                 } else if (action.type === 'remove_context') {
                                     const paths = Array.isArray(action.payload) ? action.payload : [];
                                     const uris: vscode.Uri[] = [];
@@ -10868,7 +11442,7 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                     await this.removeFilesFromDiscussionContext(paths);
                                     isSuccess = paths.length > 0;
                                     outputText = `Removed from context: [${paths.join(', ')}]`;
-                                    resultsLog.push(`#### ✅ Removed from Context: [${paths.join(', ')}]`);
+                                    resultsLog.push(`#### ? Removed from Context: [${paths.join(', ')}]`);
                                 } else if (action.type === 'load_structure') {
                                     const files = Array.isArray(action.payload) ? action.payload : [action.payload];
                                     await this.unmuteFiles(files);
@@ -10894,12 +11468,12 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                         const res = await this._contextManager.resolveWorkspaceFromPath(p);
                                         if (res) {
                                             const defs = await this._contextManager.extractDefinitions(res.uri);
-                                            defsLog.push(`### 📋 Definitions & Signatures for \`${p}\`:\n\`\`\`typescript\n${defs}\n\`\`\``);
+                                            defsLog.push(`### ?? Definitions & Signatures for \`${p}\`:\n\`\`\`typescript\n${defs}\n\`\`\``);
                                         }
                                     }
                                     isSuccess = defsLog.length > 0;
                                     outputText = `Loaded structure & signatures for [${files.join(', ')}]`;
-                                    resultsLog.push(`#### ✅ Structure & Signatures Loaded for [${files.join(', ')}]\n${defsLog.join('\n\n')}`);
+                                    resultsLog.push(`#### ? Structure & Signatures Loaded for [${files.join(', ')}]\n${defsLog.join('\n\n')}`);
                                 } else if (action.type === 'manage_symbols') {
                                     const p = action.payload?.path || '';
                                     const actList = Array.isArray(action.payload?.activate) ? action.payload.activate : [];
@@ -10908,7 +11482,7 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                     const res = await this.applySymbolBatchUpdate(p, actList, deactList, modeVal);
                                     isSuccess = res.success;
                                     outputText = res.message;
-                                    resultsLog.push(`#### ${res.success ? '✅' : '❌'} Manage Symbols (${p})\n${res.message}`);
+                                    resultsLog.push(`#### ${res.success ? '?' : '?'} Manage Symbols (${p})\n${res.message}`);
                                 } else if (action.type === 'read_full_file') {
                                     const reqPath = action.payload?.path || '';
                                     const res = await this._contextManager.resolveWorkspaceFromPath(reqPath);
@@ -10916,12 +11490,12 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                         const fileBytes = await vscode.workspace.fs.readFile(res.uri);
                                         const text = Buffer.from(fileBytes).toString('utf8');
                                         isSuccess = true;
-                                        outputText = `### 📄 FULL FILE: \`${reqPath}\`\n${this.wrapInSafeCodeFence(text)}`;
-                                        resultsLog.push(`#### ✅ Read File (${reqPath})\n${outputText}`);
+                                        outputText = `### ?? FULL FILE: \`${reqPath}\`\n${this.wrapInSafeCodeFence(text)}`;
+                                        resultsLog.push(`#### ? Read File (${reqPath})\n${outputText}`);
                                     } else {
                                         isSuccess = false;
                                         outputText = `Error: Could not resolve path "${reqPath}" on disk.`;
-                                        resultsLog.push(`#### ❌ Read File (${reqPath})\n${outputText}`);
+                                        resultsLog.push(`#### ? Read File (${reqPath})\n${outputText}`);
                                     }
                                 } else if (action.type === 'grep') {
                                     const pattern = action.payload?.pattern || '';
@@ -10935,8 +11509,8 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                         ? searchRes.slice(0, 15).map(r => `${r.path}:${r.line} - ${r.snippet}`).join('\n')
                                         : 'No matches found in workspace.';
                                     isSuccess = true;
-                                    outputText = `### 🔍 GREP RESULTS FOR "${pattern}" (${searchRes.length} hits):\n${this.wrapInSafeCodeFence(snippet)}`;
-                                    resultsLog.push(`#### ✅ Grep "${pattern}" (${searchRes.length} hits)\n${outputText}`);
+                                    outputText = `### ?? GREP RESULTS FOR "${pattern}" (${searchRes.length} hits):\n${this.wrapInSafeCodeFence(snippet)}`;
+                                    resultsLog.push(`#### ? Grep "${pattern}" (${searchRes.length} hits)\n${outputText}`);
                                 } else if (action.type === 'unpack_directory') {
                                     const dirs = Array.isArray(action.payload?.dirs) ? action.payload.dirs : [];
                                     const msgs: string[] = [];
@@ -10948,7 +11522,7 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                     }
                                     isSuccess = allOk;
                                     outputText = msgs.join('\n\n');
-                                    resultsLog.push(`#### ${allOk ? '✅' : '❌'} Unpack Directory (${dirs.join(', ')})\n${outputText}`);
+                                    resultsLog.push(`#### ${allOk ? '?' : '?'} Unpack Directory (${dirs.join(', ')})\n${outputText}`);
                                 } else if (action.type === 'sparql') {
                                     const query = action.payload?.query || '';
                                     const { KnowledgeManager } = require('../../knowledgeManager');
@@ -10956,7 +11530,7 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                     const sparqlOut = await km.executeSparql(query, folders?.[0]);
                                     isSuccess = !String(sparqlOut).includes('Error');
                                     outputText = sparqlOut || 'No matches.';
-                                    resultsLog.push(`#### ${isSuccess ? '✅' : '❌'} SPARQL Query\n${outputText}`);
+                                    resultsLog.push(`#### ${isSuccess ? '?' : '?'} SPARQL Query\n${outputText}`);
                                 } else if (action.type === 'get_tree') {
                                     const { getTreeTool } = require('../../tools/builtins/getTree');
                                     const env = {
@@ -10969,7 +11543,7 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                     const treeRes = await getTreeTool.execute(action.payload || {}, env as any, execCtrl.signal);
                                     isSuccess = treeRes.success;
                                     outputText = treeRes.output;
-                                    resultsLog.push(`#### ${treeRes.success ? '✅' : '❌'} Get Tree\n${treeRes.output}`);
+                                    resultsLog.push(`#### ${treeRes.success ? '?' : '?'} Get Tree\n${treeRes.output}`);
                                 } else if (action.type === 'show_file') {
                                     const { showFileTool } = require('../../tools/builtins/showFile');
                                     const env = {
@@ -10977,12 +11551,13 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                         workspaceRoot: folders?.[0],
                                         contextManager: this._contextManager,
                                         lollmsApi: this._lollmsAPI,
-                                        currentPlan: (this.agentManager as any)?.currentPlan || null
+                                        currentPlan: (this.agentManager as any)?.currentPlan || null,
+                                        sparseMode: this._discussionCapabilities?.sparseMode === true
                                     };
                                     const sfRes = await showFileTool.execute(action.payload || {}, env as any, execCtrl.signal);
                                     isSuccess = sfRes.success;
                                     outputText = sfRes.output;
-                                    resultsLog.push(`#### ${sfRes.success ? '✅' : '❌'} Show File (${action.payload?.path || ''})\n${sfRes.output}`);
+                                    resultsLog.push(`#### ${sfRes.success ? '?' : '?'} Show File (${action.payload?.path || ''})\n${sfRes.output}`);
                                 } else if (action.type === 'load_knowledge') {
                                     const secPath = action.payload?.path || '';
                                     const { KnowledgeManager } = require('../../knowledgeManager');
@@ -10990,8 +11565,8 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                     const newScore = await km.incrementAccessCount(secPath);
                                     const secContent = await km.readSectionKnowledge(secPath);
                                     isSuccess = true;
-                                    outputText = `### 📖 KNOWLEDGE SECTION LOADED: \`${secPath}\` [${newScore}]\n\`\`\`markdown\n${secContent || '(Empty)'}\n\`\`\``;
-                                    resultsLog.push(`#### ✅ Load Knowledge (${secPath})\n${outputText}`);
+                                    outputText = `### ?? KNOWLEDGE SECTION LOADED: \`${secPath}\` [${newScore}]\n\`\`\`markdown\n${secContent || '(Empty)'}\n\`\`\``;
+                                    resultsLog.push(`#### ? Load Knowledge (${secPath})\n${outputText}`);
                                 } else if (action.type === 'show_symbol') {
                                     const { showSymbolTool } = require('../../tools/builtins/showSymbol');
                                     const env = {
@@ -11010,7 +11585,7 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                     const label = action.payload.symbols 
                                         ? (Array.isArray(action.payload.symbols) ? action.payload.symbols.join(', ') : action.payload.symbols)
                                         : (action.payload.symbol || action.payload.target);
-                                    resultsLog.push(`#### ${symRes.success ? '✅' : '❌'} Symbols: ${action.payload.target || ''} [${label}]\n${symRes.output}`);
+                                    resultsLog.push(`#### ${symRes.success ? '?' : '?'} Symbols: ${action.payload.target || ''} [${label}]\n${symRes.output}`);
                                 } else if (action.type === 'read_external_file') {
                                     const { readExternalFileTool } = require('../../tools/builtins/readExternalFile');
                                     const env = {
@@ -11024,7 +11599,7 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                     isSuccess = extRes.success;
                                     outputText = extRes.output;
                                     const label = action.payload?.path || 'External Files List';
-                                    resultsLog.push(`#### ${extRes.success ? '✅' : '❌'} Read External File (${label})\n${extRes.output}`);
+                                    resultsLog.push(`#### ${extRes.success ? '?' : '?'} Read External File (${label})\n${extRes.output}`);
                                 } else if (action.type === 'run_tests') {
                                     const { runTestsTool } = require('../../tools/builtins/runTests');
                                     const env = {
@@ -11038,7 +11613,7 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                     isSuccess = testRes.success;
                                     outputText = testRes.output;
                                     const label = Array.isArray(action.payload?.targets) ? action.payload.targets.join(', ') : (action.payload?.targets || 'tests');
-                                    resultsLog.push(`#### ${testRes.success ? '✅' : '❌'} Run Tests (${label})\n${testRes.output}`);
+                                    resultsLog.push(`#### ${testRes.success ? '?' : '?'} Run Tests (${label})\n${testRes.output}`);
                                 } else if (action.type === 'tool') {
                                     const toolDef = this.agentManager.getTools().find((t: any) => t.name === action.payload.name);
                                     if (toolDef) {
@@ -11050,22 +11625,23 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                             skillsManager: this._skillsManager,
                                             codeGraphManager: this._codeGraphManager,
                                             personalityManager: this._personalityManager,
-                                            currentPlan: (this.agentManager as any)?.currentPlan || null
+                                            currentPlan: (this.agentManager as any)?.currentPlan || null,
+                                            sparseMode: this._discussionCapabilities?.sparseMode === true
                                         };
                                         const toolRes = await toolDef.execute(action.payload.params || {}, env as any, execCtrl.signal);
                                         isSuccess = toolRes.success;
                                         outputText = toolRes.output;
-                                        resultsLog.push(`#### ${toolRes.success ? '✅' : '❌'} Tool: ${action.payload.name}\n${toolRes.output}`);
+                                        resultsLog.push(`#### ${toolRes.success ? '?' : '?'} Tool: ${action.payload.name}\n${toolRes.output}`);
                                     } else {
                                         isSuccess = false;
                                         outputText = `Tool '${action.payload.name}' not found.`;
-                                        resultsLog.push(`#### ❌ Tool Not Found: ${action.payload.name}`);
+                                        resultsLog.push(`#### ? Tool Not Found: ${action.payload.name}`);
                                     }
                                 }
                             } catch (actionErr: any) {
                                 isSuccess = false;
                                 outputText = actionErr.message;
-                                resultsLog.push(`#### ❌ Action Error: ${actionErr.message}`);
+                                resultsLog.push(`#### ? Action Error: ${actionErr.message}`);
                             }
 
                             // 2. Notify UI: Item processing finished
@@ -11104,10 +11680,10 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                             this.recordPendingJustAddedFiles(justAddedInBatch);
                         }
                         if (message.reprompt !== false) {
-                            const observationPrompt = `### 📋 BATCH EXECUTION RESULTS (${actions.length} actions executed in order)\n\n${resultsLog.join('\n\n---\n\n')}\n\nReview the observation results above and proceed with your technical answer.`;
+                            const observationPrompt = `### ?? BATCH EXECUTION RESULTS (${actions.length} actions executed in order)\n\n${resultsLog.join('\n\n---\n\n')}\n\nReview the observation results above and proceed with your technical answer.`;
                             await this.sendMessage({ role: 'user', content: observationPrompt });
                         } else {
-                            vscode.window.showInformationMessage(`✅ Applied ${actions.length} scouting/context action(s) in order.`);
+                            vscode.window.showInformationMessage(`? Applied ${actions.length} scouting/context action(s) in order.`);
                         }
                     }
                 }
@@ -11430,7 +12006,7 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                     }
 
                     if (addedCount > 0) {
-                        vscode.window.showInformationMessage(`✅ Added ${addedCount} file(s) to the discussion context.`);
+                        vscode.window.showInformationMessage(`? Added ${addedCount} file(s) to the discussion context.`);
                     }
 
                     this.updateContextAndTokens();
@@ -11553,9 +12129,9 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                                             this.processManager.updateDescription(processId, label);
                                             this.updateGeneratingState();
                                         });
-                                        await this.updateMessageContent(diagGraphMsgId, `✅ **Architecture Graph Ready** — compiling diagram (0 tokens consumed).`);
+                                        await this.updateMessageContent(diagGraphMsgId, `? **Architecture Graph Ready** � compiling diagram (0 tokens consumed).`);
                                     } catch (gErr: any) {
-                                        await this.updateMessageContent(diagGraphMsgId, `⚠️ **Architecture Graph Build Warning**: ${gErr?.message || gErr}`);
+                                        await this.updateMessageContent(diagGraphMsgId, `?? **Architecture Graph Build Warning**: ${gErr?.message || gErr}`);
                                     }
                                 }
                             }
@@ -11573,7 +12149,7 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                             this.updateGeneratingState();
                             await this.updateContextAndTokens({ isBackgroundSync: false });
 
-                            vscode.window.showInformationMessage(`✅ Added ${diagType.id.replace('_', ' ')} to discussion context.`);
+                            vscode.window.showInformationMessage(`? Added ${diagType.id.replace('_', ' ')} to discussion context.`);
                         } catch (diagErr: any) {
                             Logger.error(`Failed to generate diagram: ${diagErr.message}`);
                             vscode.window.showErrorMessage(`Failed to generate diagram: ${diagErr.message}`);
@@ -11609,7 +12185,7 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                             await this.addMessageToDiscussion({
                                 id: loadingMsgId,
                                 role: 'system',
-                                content: `📺 Fetching YouTube transcript for: ${videoId}...`
+                                content: `?? Fetching YouTube transcript for: ${videoId}...`
                             });
 
                             const ytRes = await (this._contextManager as any).fetchYoutubeTranscript(videoId, lang);
@@ -11621,18 +12197,18 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
 
                                     const filename = `youtube_${videoId.replace(/[^a-zA-Z0-9_-]/g, '_')}.md`;
                                     const fileUri = vscode.Uri.joinPath(cacheDir, filename);
-                                    const markdownContent = `# 📺 YouTube Video Transcript: ${videoId}\nSource: https://www.youtube.com/watch?v=${videoId}\nLanguage: ${lang}\n\n${ytRes.output}`;
+                                    const markdownContent = `# ?? YouTube Video Transcript: ${videoId}\nSource: https://www.youtube.com/watch?v=${videoId}\nLanguage: ${lang}\n\n${ytRes.output}`;
 
                                     await vscode.workspace.fs.writeFile(fileUri, Buffer.from(markdownContent, 'utf8'));
                                     const relPath = path.join('.lollms', 'external_files', filename).replace(/\\/g, '/');
                                     await this._contextManager.getContextStateProvider()?.addFilesToContext([relPath]);
 
-                                    await this.updateMessageContent(loadingMsgId, `✅ **YouTube Transcript Added:** \`${relPath}\`\n\nPreview:\n> ${ytRes.output.substring(0, 300)}...`);
+                                    await this.updateMessageContent(loadingMsgId, `? **YouTube Transcript Added:** \`${relPath}\`\n\nPreview:\n> ${ytRes.output.substring(0, 300)}...`);
                                     this.updateContextAndTokens();
-                                    vscode.window.showInformationMessage(`✅ YouTube transcript saved to ${relPath} and added to context.`);
+                                    vscode.window.showInformationMessage(`? YouTube transcript saved to ${relPath} and added to context.`);
                                 }
                             } else {
-                                await this.updateMessageContent(loadingMsgId, `❌ **YouTube Transcript Failed:** ${ytRes.output}`);
+                                await this.updateMessageContent(loadingMsgId, `? **YouTube Transcript Failed:** ${ytRes.output}`);
                                 vscode.window.showErrorMessage(`YouTube Transcript Failed: ${ytRes.output}`);
                             }
                         } else if (action === 'scrape') {
@@ -11643,14 +12219,14 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                             await this.addMessageToDiscussion({
                                 id: loadingMsgId,
                                 role: 'system', 
-                                content: `🌐 Processing ${action}: ${targetUrl}...`
+                                content: `?? Processing ${action}: ${targetUrl}...`
                             });
 
                             const result = await this._contextManager.processUrl(targetUrl, lang, undefined, undefined, depth, new Set(), this._discussionCapabilities);
                             const gateLabel = result.gateResult && result.gateResult.verdict !== 'clean'
-                                ? `\n🛡️ **Context Poisoning Gate:** \`${result.gateResult.verdict.toUpperCase()}\` (Risk Score: ${result.gateResult.riskScore}/100)`
+                                ? `\n??? **Context Poisoning Gate:** \`${result.gateResult.verdict.toUpperCase()}\` (Risk Score: ${result.gateResult.riskScore}/100)`
                                 : '';
-                            await this.updateMessageContent(loadingMsgId, `✅ **Web Content Added:** ${targetUrl}\nSaved as: \`${result.filename}\`${gateLabel}\n\nPreview:\n> ${result.summary}`);
+                            await this.updateMessageContent(loadingMsgId, `? **Web Content Added:** ${targetUrl}\nSaved as: \`${result.filename}\`${gateLabel}\n\nPreview:\n> ${result.summary}`);
                             this.updateContextAndTokens();
                         } else if (action === 'open_browser') {
                             const query = (params?.query || '').trim();
@@ -11699,7 +12275,7 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                         this.updateContextAndTokens();
                     }
                     if (blockedReasons.length > 0) {
-                        vscode.window.showWarningMessage(`🛡️ Context Poisoning Gate / Fetch blocked ${blockedReasons.length} page(s): ${blockedReasons[0]}`);
+                        vscode.window.showWarningMessage(`??? Context Poisoning Gate / Fetch blocked ${blockedReasons.length} page(s): ${blockedReasons[0]}`);
                     }
                 }
                 break;
@@ -11748,13 +12324,13 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                         await this.addMessageToDiscussion({
                              id: loadingMsgId,
                              role: 'system', 
-                             content: `🌐 Scraping content from: ${url}...`
+                             content: `?? Scraping content from: ${url}...`
                         });
                         
                         // We use the context manager to process and save the URL content
                         const result = await this._contextManager.processUrl(url, language);
                         
-                        await this.updateMessageContent(loadingMsgId, `✅ **URL Added to Context:** ${url}\nSaved as: \`${result.filename}\`\n\nPreview:\n> ${result.summary}`);
+                        await this.updateMessageContent(loadingMsgId, `? **URL Added to Context:** ${url}\nSaved as: \`${result.filename}\`\n\nPreview:\n> ${result.summary}`);
                         
                         // It automatically adds to context, so we refresh tokens
                         this.updateContextAndTokens();
@@ -11808,7 +12384,7 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                 await this.auditFileDiagnostics(message.filePath, message.messageId, message.blockIndex, message.blockId);
                 break;
             case 'acceptFileRepair':
-                vscode.window.showInformationMessage(`✅ Accepted current file state for ${path.basename(message.filePath)} (${message.errorsCount} errors remaining).`);
+                vscode.window.showInformationMessage(`? Accepted current file state for ${path.basename(message.filePath)} (${message.errorsCount} errors remaining).`);
                 if (message.filePath) {
                     try {
                         const res = await this._contextManager.resolveWorkspaceFromPath(message.filePath);
@@ -11892,7 +12468,7 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                         this.updateContextAndTokens({ isBackgroundSync: false });
                         const addedCount = Array.isArray(addedFiles) ? addedFiles.length : 0;
                         const addedInfo = addedCount > 0 ? ` (+${addedCount} files added to context)` : '';
-                        vscode.window.showInformationMessage(`📚 Librarian: Selection applied (${this._currentDiscussion.mutedFiles.length} files muted)${addedInfo}.`);
+                        vscode.window.showInformationMessage(`?? Librarian: Selection applied (${this._currentDiscussion.mutedFiles.length} files muted)${addedInfo}.`);
                     }
                 }
                 break;
@@ -12421,7 +12997,7 @@ OUTPUT RULES:
                         knowledge: ''
                     });
                     this.updateContextAndTokens({ isBackgroundSync: false });
-                    vscode.window.showInformationMessage("🧹 Knowledge Base (.lollms/KNOWLEDGE.md & structure.md) has been reset.");
+                    vscode.window.showInformationMessage("?? Knowledge Base (.lollms/KNOWLEDGE.md & structure.md) has been reset.");
                 }
                 break;
             case 'loadKnowledgeSection':
@@ -12606,7 +13182,7 @@ OUTPUT RULES:
                         success = false;
                         result = `SPARQL Error: ${e.message}`;
                     }
-                    if (/### ❌ SPARQL Query Error|^SPARQL Error:/i.test(result)) success = false;
+                    if (/### ? SPARQL Query Error|^SPARQL Error:/i.test(result)) success = false;
 
                     webview.postMessage({
                         command: 'applyAllResult',
@@ -12635,7 +13211,7 @@ OUTPUT RULES:
                             }
 
                             // If triggered manually by user click while NOT generating, simulate the next turn privately
-                            const responsePrompt = `### 📋 SPARQL QUERY RESULT\nQuery executed on the complete ontology graph:\n\`\`\`sparql\n${params.query}\n\`\`\`\n\n**Result:**\n${result}\n\nAnalyze these results and proceed with the mission.`;
+                            const responsePrompt = `### ?? SPARQL QUERY RESULT\nQuery executed on the complete ontology graph:\n\`\`\`sparql\n${params.query}\n\`\`\`\n\n**Result:**\n${result}\n\nAnalyze these results and proceed with the mission.`;
 
                             activePanel.sendMessage({ role: 'system', content: responsePrompt } as any);
                         }
@@ -12780,7 +13356,7 @@ Task:
 
                             await this.addMessageToDiscussion({
                                 role: 'system',
-                                content: '✋ **Mission Paused.** The Architect has stopped to receive your feedback. Provide your thoughts below to adjust the strategy.'
+                                content: '? **Mission Paused.** The Architect has stopped to receive your feedback. Provide your thoughts below to adjust the strategy.'
                             });
                         } else {
                             // KILL: Complete exit from agent mode. 
@@ -12827,7 +13403,7 @@ Task:
                     } else if (act === 'checkpoint' && this.agentManager) {
                         const res = await this.agentManager.createSecurityCheckpoint();
                         if (res.success) {
-                            vscode.window.showInformationMessage(`📸 ${res.message}`);
+                            vscode.window.showInformationMessage(`?? ${res.message}`);
                         } else {
                             vscode.window.showWarningMessage(res.message);
                         }
@@ -12853,16 +13429,16 @@ Task:
                         const muts = this.agentManager.securityGuard.getMutations();
                         const level = this.agentManager.getSecurityLevel();
                         const report = [
-                            `# 🛡️ Agent Security Audit & Mutation Vault`,
+                            `# ??? Agent Security Audit & Mutation Vault`,
                             `- **Security Level**: \`${level.toUpperCase()}\``,
                             `- **Active Reversible Snapshots**: ${muts.filter(m => !m.reverted).length}`,
                             ``,
-                            `## 📝 Recorded File Mutations`,
+                            `## ?? Recorded File Mutations`,
                             muts.length > 0
-                                ? muts.map(m => `- \`${new Date(m.timestamp).toLocaleTimeString()}\` **${m.action.toUpperCase()}** via \`${m.tool}\` → \`${m.filePath}\`${m.reverted ? ' *(REVERTED)*' : ''}`).join('\n')
+                                ? muts.map(m => `- \`${new Date(m.timestamp).toLocaleTimeString()}\` **${m.action.toUpperCase()}** via \`${m.tool}\` ? \`${m.filePath}\`${m.reverted ? ' *(REVERTED)*' : ''}`).join('\n')
                                 : '*No file mutations recorded yet.*',
                             ``,
-                            `## 🔍 Security Gate Decisions`,
+                            `## ?? Security Gate Decisions`,
                             logs.length > 0
                                 ? logs.map(l => `- \`${new Date(l.timestamp).toLocaleTimeString()}\` **[${l.verdict.toUpperCase()}]** \`${l.tool}\` on \`${l.target}\`: ${l.reason}`).join('\n')
                                 : '*No security interventions triggered yet.*'
@@ -12963,6 +13539,21 @@ Task:
                 void this.regenerateFromMessage(message.messageId).catch((err: any) => {
                     this.log(`regenerateFromMessage failed: ${err?.message || err}`, 'ERROR');
                 });
+                break;
+            case 'continueGeneration':
+                void (async () => {
+                    if (this._isDisposed || !this._currentDiscussion) return;
+                    if (this._isSendingMessage || this._inputResolver) {
+                        vscode.window.showWarningMessage('Another operation is in progress. Please wait.');
+                        return;
+                    }
+                    this._panel?.webview?.postMessage({ command: 'clearContinueButtons' });
+                    await this.sendMessage({
+                        id: 'user_continue_' + Date.now(),
+                        role: 'user',
+                        content: 'Continue from where you left off. Do not repeat completed work; pick up the next logical step and finish with an explicit </end> when the task is 100% complete.'
+                    });
+                })().catch((err: any) => this.log(`continueGeneration failed: ${err?.message || err}`, 'ERROR'));
                 break;
             case 'insertMessage':
                 await this.insertMessage(message.afterMessageId, message.role, message.content, message.isPastedAsAi);
@@ -13141,7 +13732,7 @@ Task:
                             return;
                         }
 
-                        // 🛡️ BUFFER-ONLY PROTOCOL: 
+                        // ??? BUFFER-ONLY PROTOCOL: 
                         // If buttonId is present, we NEVER save to disk automatically.
                         // We send the raw data back to the UI to be handled as a draft.
                         if (message.buttonId) {
@@ -13177,7 +13768,7 @@ Task:
                         // 2. Clear global UI overlay
                         webview.postMessage({ command: 'setGeneratingState', isGenerating: false });
 
-                        this.addMessageToDiscussion({ role: 'system', content: `❌ Image generation failed: ${error.message}` });
+                        this.addMessageToDiscussion({ role: 'system', content: `? Image generation failed: ${error.message}` });
                     }
                 });
                 break;
@@ -13320,7 +13911,7 @@ Task:
                                 const searchPart = searchMatch ? searchMatch[1] : failingSnippet;
                                 const crossFile = await findHunkInWorkspace(searchPart, cleanPath, this._contextManager);
                                 if (crossFile) {
-                                    crossNotice = `\n> ⚠️ **MISPLACED HUNK DETECTED**: This search block was not found in \`${cleanPath}\`, but matched \`${crossFile.filePath}\` around line ${crossFile.line}.`;
+                                    crossNotice = `\n> ?? **MISPLACED HUNK DETECTED**: This search block was not found in \`${cleanPath}\`, but matched \`${crossFile.filePath}\` around line ${crossFile.line}.`;
                                     affectedFiles.add(crossFile.filePath);
                                 }
                             } catch {}
@@ -13358,12 +13949,12 @@ ${diskExcerpt}
                             this.updateContextAndTokens({ isBackgroundSync: true });
                         }
 
-                        const fixUserPrompt = `### 🛠️ FIX FAILED HUNKS (${failedHunks.length} failed hunk${failedHunks.length > 1 ? 's' : ''})
+                        const fixUserPrompt = `### ??? FIX FAILED HUNKS (${failedHunks.length} failed hunk${failedHunks.length > 1 ? 's' : ''})
 I ran **Apply All**, and the following hunk(s) failed to apply to disk. Please fix these hunks based on the actual current file contents on disk:
 
 ${itemizedReports.join('\n\n---\n\n')}
 
-### 📋 INSTRUCTIONS:
+### ?? INSTRUCTIONS:
 1. Inspect the ground-truth file contents currently on disk (loaded in context [C] and excerpted above).
 2. Ensure every \`<<<<<<< SEARCH\` block matches the exact lines, indentation, and whitespace currently on disk (or use \`action="update_symbol"\` / \`action="write"\` if needed).
 3. Output ONLY the corrected \`<file path="..." action="patch|update_symbol|write">\` blocks for the failed hunks.`;
@@ -13425,7 +14016,7 @@ ${itemizedReports.join('\n\n---\n\n')}
 
                     // 5. Trigger Re-tokenization
                     this.updateContextAndTokens();
-                    vscode.window.showInformationMessage(`✅ Active skills updated (${activeSkillsForHUD.length} skill${activeSkillsForHUD.length === 1 ? '' : 's'} active).`);
+                    vscode.window.showInformationMessage(`? Active skills updated (${activeSkillsForHUD.length} skill${activeSkillsForHUD.length === 1 ? '' : 's'} active).`);
                 }
                 break;
             }
@@ -13553,7 +14144,7 @@ ${itemizedReports.join('\n\n---\n\n')}
                         }
                         this._panel.webview.postMessage({ command: 'updateBriefingContent', text: '' });
                         this.updateContextAndTokens({ isBackgroundSync: false });
-                        vscode.window.showInformationMessage("🎯 Mission Briefing cleared.");
+                        vscode.window.showInformationMessage("?? Mission Briefing cleared.");
                         return;
                     }
 
@@ -13628,6 +14219,15 @@ ${itemizedReports.join('\n\n---\n\n')}
                         partial.autoExecuteScouting = true;
                         partial.autoExecuteTools = true;
                         (partial as any).autoMode = true;
+                    }
+
+                    // Explicit tool-calling-format switch from the HUD protocols menu.
+                    // true = force native (OpenAI-style) function calling, false = force the
+                    // Lollms XML tag format. Undefined keeps the automatic behavior.
+                    if (partial.nativeToolCallingExplicit === true) {
+                        (partial as any).nativeToolCalling = true;
+                    } else if (partial.nativeToolCallingExplicit === false) {
+                        (partial as any).nativeToolCalling = false;
                     }
 
                     const isComposablePartial = partial.autoExecuteScouting !== undefined ||
@@ -13761,7 +14361,7 @@ ${itemizedReports.join('\n\n---\n\n')}
                     if (reprompt) {
                         await this.sendMessage({
                             role: 'user',
-                            content: `### 🧪 TEST EXECUTION RESULTS\n${testRes.output}\n\nReview the test results above and proceed accordingly.`
+                            content: `### ?? TEST EXECUTION RESULTS\n${testRes.output}\n\nReview the test results above and proceed accordingly.`
                         });
                     }
                 }
@@ -13803,7 +14403,7 @@ ${itemizedReports.join('\n\n---\n\n')}
             case 'runTool':
                 const isAssistantForTool = !this._discussionCapabilities.agentMode && !this._discussionCapabilities.dynamicMode;
                 if (isAssistantForTool && message.tool !== 'run_tests' && message.tool !== 'read_external_file') {
-                    vscode.window.showWarningMessage("Tools are deactivated in Assistant mode. Switch to Co-Engineer (🧠) or Agent (🤖) mode to use tools.");
+                    vscode.window.showWarningMessage("Tools are deactivated in Assistant mode. Switch to Co-Engineer (??) or Agent (??) mode to use tools.");
                     break;
                 }
 
@@ -13882,7 +14482,7 @@ ${itemizedReports.join('\n\n---\n\n')}
                             if (buttonId) {
                                 webview.postMessage({ command: 'imageGenerationResult', buttonId: buttonId, success: false, error: e.message });
                             }
-                            this.addMessageToDiscussion({ role: 'system', content: `❌ Tool execution failed: ${e.message}` });
+                            this.addMessageToDiscussion({ role: 'system', content: `? Tool execution failed: ${e.message}` });
                         } finally {
                             this.processManager.unregister(processId);
                             this.updateGeneratingState();
@@ -13987,7 +14587,7 @@ ${itemizedReports.join('\n\n---\n\n')}
                             // Notify chat with a system message containing the hash
                             await this.addMessageToDiscussion({
                                 role: 'system',
-                                content: `✅ **Commit Successful**\n**Hash:** \`${hash}\`\n*Link to this fix for CVE tracking.*`
+                                content: `? **Commit Successful**\n**Hash:** \`${hash}\`\n*Link to this fix for CVE tracking.*`
                             });
                             // Update the UI state
                             this._panel.webview.postMessage({ command: 'updateGitState', branch: await this._gitIntegration.getCurrentBranch(folder), lastHash: hash });
@@ -14158,7 +14758,7 @@ ${itemizedReports.join('\n\n---\n\n')}
                             doctrine: doctrine
                         });
 
-                        vscode.window.showInformationMessage("🎯 Project Doctrine successfully generated and placed into Mission Briefing.");
+                        vscode.window.showInformationMessage("?? Project Doctrine successfully generated and placed into Mission Briefing.");
                     } catch (err: any) {
                         Logger.error(`Auto-build doctrine failed: ${err.message}`);
                         webview.postMessage({
@@ -14195,7 +14795,7 @@ ${itemizedReports.join('\n\n---\n\n')}
                     });
                     this.updateContextAndTokens({ isBackgroundSync: false });
                     vscode.window.showInformationMessage(
-                        `🗜️ Mission Briefing compacted (Pruned ${res.prunedStaleCount} stale, merged ${res.deduplicatedCount} duplicate${res.compactedViaLlm ? ', consolidated via AI' : ''}).`
+                        `??? Mission Briefing compacted (Pruned ${res.prunedStaleCount} stale, merged ${res.deduplicatedCount} duplicate${res.compactedViaLlm ? ', consolidated via AI' : ''}).`
                     );
                 }
                 break;
@@ -14233,7 +14833,7 @@ ${itemizedReports.join('\n\n---\n\n')}
                     });
 
                     this.updateContextAndTokens({ isBackgroundSync: false });
-                    vscode.window.showInformationMessage(`🎯 Mission Briefing updated (${effectiveAction.toUpperCase()}, ${effectiveScope.toUpperCase()}).`);
+                    vscode.window.showInformationMessage(`?? Mission Briefing updated (${effectiveAction.toUpperCase()}, ${effectiveScope.toUpperCase()}).`);
                 }
                 break;
             case 'clearMissionBriefing':
@@ -14257,7 +14857,7 @@ ${itemizedReports.join('\n\n---\n\n')}
                         text: ''
                     });
                     this.updateContextAndTokens({ isBackgroundSync: false });
-                    vscode.window.showInformationMessage("🎯 Mission Briefing cleared.");
+                    vscode.window.showInformationMessage("?? Mission Briefing cleared.");
                 }
                 break;
             case 'saveMissionBriefing':
@@ -14290,7 +14890,7 @@ ${itemizedReports.join('\n\n---\n\n')}
                 }
 
                 this.updateContextAndTokens({ isBackgroundSync: false });
-                vscode.window.showInformationMessage("🎯 Mission Briefing updated.");
+                vscode.window.showInformationMessage("?? Mission Briefing updated.");
                 break;
             case 'internetHelpSearch':
                 // Execute ONLY the web research agent loop. 
@@ -14306,7 +14906,7 @@ ${itemizedReports.join('\n\n---\n\n')}
                     await this.addMessageToDiscussion({
                         id: webAgentMsgId, 
                         role: 'system', 
-                        content: `**🌍 Web Research Agent (Manual)**\n*Researching: "${query}"...*\n\n`, 
+                        content: `**?? Web Research Agent (Manual)**\n*Researching: "${query}"...*\n\n`, 
                         skipInPrompt: true 
                     });
 
@@ -14331,7 +14931,7 @@ ${itemizedReports.join('\n\n---\n\n')}
                 
                 // 1. Sync state and register process
                 this._discussionCapabilities.debugMode = true;
-                const { id: dbgProcId, controller: dbgCtrl } = this.processManager.register(this.discussionId, '🛰️ Orchestrator: Initializing Debug Sandbox...');
+                const { id: dbgProcId, controller: dbgCtrl } = this.processManager.register(this.discussionId, '??? Orchestrator: Initializing Debug Sandbox...');
                 const manualPrompt = message.prompt || "Improve project quality and ensure stability.";
 
                 try {
@@ -14345,7 +14945,7 @@ ${itemizedReports.join('\n\n---\n\n')}
                 } catch (e: any) {
                     if (e.name !== 'AbortError') {
                         this.log(`Debug Mission failed: ${e.message}`, 'ERROR');
-                        this.addMessageToDiscussion({ role: 'system', content: `❌ **Debug Mission Failed:** ${e.message}` });
+                        this.addMessageToDiscussion({ role: 'system', content: `? **Debug Mission Failed:** ${e.message}` });
                     }
                 } finally {
                     this.processManager.unregister(dbgProcId);
@@ -14378,7 +14978,7 @@ ${itemizedReports.join('\n\n---\n\n')}
                     const agent = this.agentManager;
                     const plan = (agent as any)['currentPlan'];
                     const logs = (agent as any).completedActionsHistory || [];
-                    const report = `### 🐛 BUG REPORT DIAGNOSTICS\n\n**OBJECTIVE**: ${plan?.objective || 'N/A'}\n\n**LAST PLAN STATE**:\n${JSON.stringify(plan, null, 2)}\n\n**ACTION LOGS**:\n${logs.join('\n')}`;
+                    const report = `### ?? BUG REPORT DIAGNOSTICS\n\n**OBJECTIVE**: ${plan?.objective || 'N/A'}\n\n**LAST PLAN STATE**:\n${JSON.stringify(plan, null, 2)}\n\n**ACTION LOGS**:\n${logs.join('\n')}`;
                     await vscode.env.clipboard.writeText(report);
                     vscode.window.showInformationMessage("Diagnostic report copied to clipboard. Paste it into a new issue.");
                 }
@@ -14395,7 +14995,7 @@ ${itemizedReports.join('\n\n---\n\n')}
                     await this.addMessageToDiscussion({
                         id: skillLogId, 
                         role: 'system', 
-                        content: `**💡 Auto-Skill Agent (Manual)**\n*Analyzing relevant skills...*\n\n`, 
+                        content: `**?? Auto-Skill Agent (Manual)**\n*Analyzing relevant skills...*\n\n`, 
                         skipInPrompt: true 
                     });
 
@@ -14417,9 +15017,9 @@ ${itemizedReports.join('\n\n---\n\n')}
                             await this._discussionManager.saveDiscussion(this._currentDiscussion);
                         }
                         this.updateContextAndTokens();
-                        await this.updateMessageContent(skillLogId, `**💡 Auto-Skill Agent (Manual)**\n*Update complete. ${newSkills.length} skills active.*`);
+                        await this.updateMessageContent(skillLogId, `**?? Auto-Skill Agent (Manual)**\n*Update complete. ${newSkills.length} skills active.*`);
                     } else {
-                        await this.updateMessageContent(skillLogId, `**💡 Auto-Skill Agent (Manual)**\n*No changes needed. Context is optimal.*`);
+                        await this.updateMessageContent(skillLogId, `**?? Auto-Skill Agent (Manual)**\n*No changes needed. Context is optimal.*`);
                     }
                 } catch (e: any) {
                     if (e.name !== 'AbortError') {
@@ -14470,9 +15070,35 @@ ${itemizedReports.join('\n\n---\n\n')}
       return openFence;
   }
 
+  /**
+   * Some agent capabilities are XML-TAG handlers only (they live in the tag-dispatch chain
+   * of the auto-mode round loop) and are intentionally NOT equipped as generic tools.
+   * When a model invokes one via `<lollms_tool name="note">�</lollms_tool>` or a native
+   * tool call, the generic tool lookup would fail with "Tool 'X' is not equipped".
+   *
+   * This pass rewrites such calls back into their canonical tag form IN PLACE so the
+   * existing, battle-tested handlers execute them instead of erroring out.
+   */
+  private coerceSpecialToolCallAliases(actions: Array<{ tag: string; params: string; attrStr?: string }>, _isSparseMode: boolean): void {
+      const caps = this._discussionCapabilities;
+      for (const action of actions) {
+          if (action.tag !== 'lollms_tool') continue;
+          let call: any;
+          try { call = JSON.parse(action.params); } catch { continue; }
+          const name = String(call?.name || '').trim();
+          if (!name) continue;
+          const coerced = coerceSpecialTagCall(name, call?.arguments ?? call?.params ?? {}, caps);
+          if (coerced) {
+              action.tag = coerced.tag;
+              action.params = coerced.params;
+              action.attrStr = coerced.attrStr;
+          }
+      }
+  }
+
   private formatSafeToolResult(rawResult: string): string {
       // Strip any leaked processing-block / card markup FIRST (echoed UI cards, pending or completed,
-      // that end up inside a tool result — e.g. the model echoing a rendered card back into its own
+      // that end up inside a tool result � e.g. the model echoing a rendered card back into its own
       // tool tag body). Escaping alone would leave it as visible literal HTML; we want it gone.
       let cleaned = String(rawResult || '')
           // Raw card markup (model echoed a live card verbatim).
@@ -14481,7 +15107,7 @@ ${itemizedReports.join('\n\n---\n\n')}
           .replace(/<\/?details\b[^>]*>/gi, '')
           .replace(/<div\b[^>]*class=["'][^"']*\bprocessing-body\b[^"']*["'][^>]*>/gi, '')
           .replace(/<\/?(?:summary|svg|circle|path)\b[^>]*>/gi, '')
-          // Already-escaped card markup (&lt;details ... processing-block ...&lt;/details&gt;) — the
+          // Already-escaped card markup (&lt;details ... processing-block ...&lt;/details&gt;) � the
           // form that actually leaked into the SPARQL body. Strip it so it never renders as text.
           .replace(/&lt;details\b[^&]*?\bprocessing-block\b[\s\S]*?&lt;\/details(?:&gt;|>)/gi, '')
           .replace(/&lt;\/?details\b[^&]*?&gt;/gi, '')
@@ -14508,7 +15134,7 @@ ${itemizedReports.join('\n\n---\n\n')}
       // Guarantee a trailing newline. Callers append `</div></details>` directly
       // after this value; without a newline a closing code fence fuses into
       // `\`\`\`</div></details>`, which markdown never treats as a valid fence
-      // closer — leaking the raw closers as visible text.
+      // closer � leaking the raw closers as visible text.
       if (escaped && !escaped.endsWith('\n')) {
           escaped += '\n';
       }
@@ -15370,15 +15996,15 @@ ${itemizedReports.join('\n\n---\n\n')}
           seen.add(key);
           objectiveParts.push(`${label}${clean.slice(0, maxLen)}`);
       };
-      // Originating mission (task 1) — always kept, medium detail.
+      // Originating mission (task 1) � always kept, medium detail.
       if (userTurns[0]) pushObjective(extractText(userTurns[0]), 500, '');
-      // Older intermediate tasks (task 2, task 3, ...) — heavily condensed.
+      // Older intermediate tasks (task 2, task 3, ...) � heavily condensed.
       for (const ut of userTurns.slice(1, -1)) {
           if (objectiveParts.join(' ').length > 1400) break;
           const txt = extractText(ut);
           if (directivePattern.test(txt)) pushObjective(txt, 220, '');
       }
-      // Most recent task before the cutoff — kept detailed (it is still live work).
+      // Most recent task before the cutoff � kept detailed (it is still live work).
       if (userTurns.length > 1) {
           const recent = extractText(userTurns[userTurns.length - 1]);
           if (recent.trim()) pushObjective(recent, 1000, '[MOST RECENT TASK - keep detailed] ');
@@ -15499,7 +16125,7 @@ ${itemizedReports.join('\n\n---\n\n')}
           const c = this.sanitizeMessageContentForPrompt(m.content);
           const t = typeof c === 'string' ? c : (Array.isArray(c) ? c.map((p: any) => (p?.type === 'text' ? p.text || '' : '[image]')).join(' ') : '');
           const flat = t.replace(/\s+/g, ' ').trim();
-          return flat.length > 220 ? flat.slice(0, 220) + '…' : flat;
+          return flat.length > 220 ? flat.slice(0, 220) + '�' : flat;
       };
       const listing = messages.map((m, i) => `[${i}] ${m.role}: ${oneLine(m)}`).join('\n');
       const prompt = `You are the main context compressor. Decide, per CONTIGUOUS range of messages, whether to KEEP it VERBATIM (because it carries the live objective, an unresolved question, critical code/decisions, or actionable state that must survive) or COMPRESS it (older/narrative/redundant context a sub-agent can summarize tightly).
@@ -15520,7 +16146,7 @@ ${listing}`;
               { role: 'user', content: prompt }
           ], signal, targetModel, timeoutMs);
           const parsed: Array<{ startIndex: number; endIndex: number; action: 'keep' | 'compress'; reason?: string }> = [];
-          const re = /(KEEP|COMPRESS)\s+(\d+)\s*[-–]\s*(\d+)\s*(.*)/gi;
+          const re = /(KEEP|COMPRESS)\s+(\d+)\s*[-�]\s*(\d+)\s*(.*)/gi;
           let mm: RegExpExecArray | null;
           while ((mm = re.exec(raw)) !== null) {
               const s = parseInt(mm[2], 10);
@@ -15748,7 +16374,7 @@ ${listing}`;
       const compressedUserMsg: ChatMessage = {
           id: `compressed_history_user_${ts}`,
           role: 'user',
-          content: `[COMPRESSED CONVERSATION HISTORY — SUMMARIZED UP TO PREVIOUS ASSISTANT RESPONSE]\nEarlier turns (${sliceToCompress.length} messages) were compressed to fit context limits:\n\n${summaryText}${scratchpadRef}`
+          content: `[COMPRESSED CONVERSATION HISTORY � SUMMARIZED UP TO PREVIOUS ASSISTANT RESPONSE]\nEarlier turns (${sliceToCompress.length} messages) were compressed to fit context limits:\n\n${summaryText}${scratchpadRef}`
       };
       const compressedAckMsg: ChatMessage = {
           id: `compressed_history_ack_${ts}`,
@@ -15883,10 +16509,15 @@ ${listing}`;
           const promptTokens = Math.ceil(promptText.length / 3.5);
           const imgCost = estimateImageTokens(targetModel) || 600;
           const imageCount = (currentContext.images?.length || 0) + activeHistory.reduce((acc, m) => acc + (Array.isArray(m.content) ? m.content.filter((p: any) => p?.type === 'image_url').length : 0), 0);
-          const transientTurnTokens = Math.ceil(getMsgTextLength(initialTransientTurns) / 3.5);
-          const fixedOverheadTokens = 3000 + skillsTokens + promptTokens + transientTurnTokens + (imageCount * imgCost) + extraOverheadTokens;
+          // Transient turns (in-loop tool outputs) are MUTABLE and tracked as a first-class
+          // reducible component. Previously they were baked into a fixed overhead ONCE, so a
+          // bloated discussion (huge tool outputs) could never be shrunk � pruning files/history/
+          // tree to zero still left the turn over budget, forcing an over-capacity send.
+          let activeTransientTurns = initialTransientTurns.map(m => ({ ...m }));
+          let transientTurnTokens = Math.ceil(getMsgTextLength(activeTransientTurns) / 3.5);
+          const fixedOverheadTokens = 3000 + skillsTokens + promptTokens + (imageCount * imgCost) + extraOverheadTokens;
 
-          const initialTotalTokens = fixedOverheadTokens + historyTokens + filesTokens + treeTokens;
+          const initialTotalTokens = fixedOverheadTokens + transientTurnTokens + historyTokens + filesTokens + treeTokens;
 
           // Do not compress while total outbound context is still under the trigger budget
           if (initialTotalTokens <= triggerBudget) {
@@ -15912,7 +16543,35 @@ ${listing}`;
           const mutedFilePaths: { path: string; tokens: number }[] = [];
           let mutedSavedTokens = 0;
 
-          const recalculateTotal = () => fixedOverheadTokens + historyTokens + filesTokens + treeTokens;
+          const recalculateTotal = () => fixedOverheadTokens + transientTurnTokens + historyTokens + filesTokens + treeTokens;
+
+          // Recursive reducer for the DISCUSSION side: accumulated in-loop tool-output turns.
+          // The latest 2 turns stay intact (current assistant reasoning + latest observation);
+          // older turns are collapsed to a head+tail window. This is what keeps a bloated
+          // discussion (large tool outputs piling up across rounds) from surviving pruning when
+          // the model's context is otherwise reduced to zero. Works in BOTH normal and sparse mode.
+          const getTurnText = (m: ChatMessage): string => typeof m.content === 'string'
+              ? m.content
+              : (Array.isArray(m.content) ? m.content.map((p: any) => p?.type === 'text' ? (p.text || '') : '').join('\n') : '');
+          const reduceTransientTurns = (aggressive: boolean): boolean => {
+              const KEEP_RECENT = 2;
+              if (activeTransientTurns.length <= KEEP_RECENT) return false;
+              const before = transientTurnTokens;
+              const cutoff = activeTransientTurns.length - KEEP_RECENT;
+              const headChars = aggressive ? 320 : 700;
+              const tailChars = aggressive ? 140 : 320;
+              activeTransientTurns = activeTransientTurns.map((m, idx) => {
+                  if (idx >= cutoff) return m;
+                  const txt = getTurnText(m);
+                  const budget = aggressive ? 520 : 1300;
+                  if (txt.length <= budget) return m;
+                  const collapsed = `${txt.slice(0, headChars)}\n\n... [${txt.length - headChars - tailChars > 0 ? txt.length - headChars - tailChars : 0} chars of earlier tool output compacted to save context] ...\n\n${txt.slice(-tailChars)}`;
+                  return { ...m, content: collapsed };
+              });
+              transientTurnTokens = Math.ceil(getMsgTextLength(activeTransientTurns) / 3.5);
+              totalEstimated = recalculateTotal();
+              return transientTurnTokens < before;
+          };
 
           // Step 0: Non-destructive deduplication of older code blocks already loaded in context
           const beforeCompactHistoryLen = getMsgTextLength(activeHistory);
@@ -16196,6 +16855,33 @@ ${listing}`;
               return true;
           };
 
+          // Recursive last-resort reducer: when symbol/structure shrinking cannot touch a block
+          // (e.g. a single giant file, or a block already in structure mode), summarize its body
+          // down to a head+tail window so the model still sees the file exists and can unmute it.
+          // This is the "if it hurts, summarize to reduce size" fallback that prevents the
+          // provider from receiving an over-capacity payload and returning an empty response.
+          const abridgedPaths: { path: string; savedTokens: number }[] = [];
+          let abridgedSavedTokens = 0;
+          const forceAbbreviateBlock = (cand: FileCandidate, keepHead = 60, keepTail = 30): boolean => {
+              if (cand.muted) return false;
+              const body = (cand.block.rawContent || '').replace(/\s+$/, '');
+              const lines = body.split('\n');
+              if (lines.length <= keepHead + keepTail + 5) return false;
+              const head = lines.slice(0, keepHead).join('\n');
+              const tail = lines.slice(-keepTail).join('\n');
+              const omitted = lines.length - keepHead - keepTail;
+              const abridged = `<!-- NOTE: Content summarized during emergency context reduction (kept first ${keepHead} + last ${keepTail} of ${lines.length} lines). Load the full file with <unmute_files>${cand.path}</unmute_files> if you need the omitted ${omitted} line(s). -->\n<file path="${cand.path}" mode="abridged">\n${head}\n... [${omitted} line(s) summarized out to fit model context] ...\n${tail}\n</file>\n\n`;
+              const newTokens = Math.max(1, Math.ceil(abridged.length / 3.5));
+              if (newTokens >= cand.tokens - 20) return false;
+              const saved = cand.tokens - newTokens;
+              cand.tokens = newTokens;
+              cand.block.fullMatch = abridged;
+              cand.block.rawContent = abridged;
+              filesTokens = Math.max(0, filesTokens - saved);
+              totalEstimated = recalculateTotal();
+              return true;
+          };
+
           // Proactive History Cap: Never let conversation history exceed historyMaxPercent (default 30%) without compressing
           if (historyTokens > historyBudgetTokens && activeHistory.length > 0) {
               await runHistoryCompression();
@@ -16206,6 +16892,18 @@ ${listing}`;
           for (let pass = 0; pass < MAX_PROTECTION_PASSES && totalEstimated > targetBudget; pass++) {
               if (signal.aborted) break;
               let madeProgress = false;
+
+              // Tier 0 (Discussion side): compact accumulated in-loop tool-output turns. Runs FIRST
+              // because a bloated discussion is the most common irreducible cause once files/history/
+              // tree are already reduced. Escalates from soft to aggressive head+tail collapsing.
+              if (transientTurnTokens > 1000 && activeTransientTurns.length > 2) {
+                  const aggressive = pass >= 1 || transientTurnTokens > Math.round(targetBudget * 0.35);
+                  if (reduceTransientTurns(aggressive)) {
+                      madeProgress = true;
+                      if (totalEstimated <= targetBudget) break;
+                      continue;
+                  }
+              }
 
               const isHistoryBottleneck = historyCompressedCount === 0 && historyTokens > 1000 &&
                   (pruningStrategy === 'permissive' || historyTokens > historyBudgetTokens || historyTokens >= filesTokens * 0.6 || historyTokens > Math.round(targetBudget * 0.35));
@@ -16320,6 +17018,24 @@ ${listing}`;
                       }
                   }
               }
+              if (totalEstimated <= targetBudget) break;
+
+              // Tier F (Recursive Last Resort): if every tier failed to make progress, this means
+              // the bloat is an irreducible block (typically one giant just-added/mentioned file
+              // that symbol/structure shrinking cannot reduce). Rather than give up and send an
+              // over-capacity payload (which yields an empty provider response), summarize the
+              // largest remaining blocks to a head+tail window so the loop keeps converging.
+              if (!madeProgress && totalEstimated > triggerBudget) {
+                  const largestBlocks = candidateBlocks
+                      .filter(c => !c.muted)
+                      .sort((a, b) => b.tokens - a.tokens);
+                  for (const cand of largestBlocks) {
+                      if (totalEstimated <= targetBudget) break;
+                      if (forceAbbreviateBlock(cand)) {
+                          madeProgress = true;
+                      }
+                  }
+              }
 
               if (!madeProgress) break;
           }
@@ -16391,6 +17107,34 @@ ${listing}`;
               this._discussionManager.saveDiscussion(this._currentDiscussion).catch(() => {});
           }
 
+          // DISCUSSION HARD-COLLAPSE: if the transient turns alone are still bloating the
+          // outbound payload (e.g. the last 2 tool observations are huge and reduceTransientTurns
+          // cannot touch them), collapse even the RECENT turns to a compact head+tail window as an
+          // absolute last resort. This is the "summarize the discussion to reduce size" guarantee for
+          // BOTH normal and sparse mode, so no discussion can ever force an over-capacity send.
+          let transientHardCollapsed = false;
+          if (totalEstimated > triggerBudget && transientTurnTokens > 500 && activeTransientTurns.length > 0) {
+              const before = transientTurnTokens;
+              activeTransientTurns = activeTransientTurns.map((m, idx) => {
+                  const isRecent = idx >= activeTransientTurns.length - 2;
+                  const txt = getTurnText(m);
+                  const headChars = isRecent ? 500 : 260;
+                  const tailChars = isRecent ? 240 : 120;
+                  const budget = isRecent ? 1400 : 700;
+                  if (txt.length <= budget) return m;
+                  return {
+                      ...m,
+                      content: `${txt.slice(0, headChars)}\n\n... [${Math.max(0, txt.length - headChars - tailChars)} chars of tool output summarized to fit the model context] ...\n\n${txt.slice(-tailChars)}`
+                  };
+              });
+              transientTurnTokens = Math.ceil(getMsgTextLength(activeTransientTurns) / 3.5);
+              totalEstimated = recalculateTotal();
+              if (transientTurnTokens < before) {
+                  transientHardCollapsed = true;
+                  this.log(`[Context Compression] DISCUSSION HARD-COLLAPSE: transient turns summarized ${before.toLocaleString()}?${transientTurnTokens.toLocaleString()} tok; total now ~${totalEstimated.toLocaleString()} tok.`, 'WARN');
+              }
+          }
+
           // EMERGENCY PRE-SEND GUARD: after every pruning tier, if the outbound payload STILL
           // meets/exceeds 99% of the model's hard capacity, the provider will overflow and
           // return an empty response. Force a final hard truncation of the oldest history so
@@ -16420,9 +17164,67 @@ ${listing}`;
               }
           }
 
+          // FINAL HARD CAP: guarantee the outbound payload can actually be sent. If the estimate
+          // STILL exceeds the model's hard capacity after every pruning tier, the provider returns
+          // an EMPTY response ("exhausted context"). Drop the lowest-priority (never just-added) file
+          // blocks from THIS outbound payload only (NOT persisted as muted) until it fits under capacity.
+          const hardCapDroppedPaths: string[] = [];
+          const hardCapAbridgedPaths: string[] = [];
+          const hardCapCeil = Math.floor(maxTokens * 0.97);
+          if (totalEstimated > hardCapCeil) {
+              // Last resort #1 (RECURSIVE SUMMARIZATION): abbreviate the largest blocks � INCLUDING
+              // just-added/protected files � down to a head+tail window. This guarantees we reduce
+              // the payload size ("summarize to reduce the size") instead of sending an oversize
+              // context that the provider rejects with an empty response.
+              const summarizeCandidates = candidateBlocks
+                  .filter(c => !c.muted)
+                  .sort((a, b) => b.tokens - a.tokens);
+              for (const cand of summarizeCandidates) {
+                  if (totalEstimated <= hardCapCeil) break;
+                  if (forceAbbreviateBlock(cand, 40, 20)) {
+                      if (!hardCapAbridgedPaths.includes(cand.path)) hardCapAbridgedPaths.push(cand.path);
+                  }
+              }
+
+              // Last resort #2 (DROP): only if summarization was insufficient, drop the lowest-
+              // priority blocks. Just-added files are dropped LAST (they are sorted to the end),
+              // never skipped outright, so a single giant just-added file can no longer deadlock
+              // the reduction and force an over-capacity send.
+              if (totalEstimated > hardCapCeil) {
+                  const dropCandidates = candidateBlocks
+                      .filter(c => !c.muted)
+                      .sort((a, b) => Number(a.isJustAdded) - Number(b.isJustAdded) || a.score - b.score || b.tokens - a.tokens);
+                  for (const cand of dropCandidates) {
+                      if (totalEstimated <= hardCapCeil) break;
+                      cand.muted = true;
+                      filesTokens = Math.max(0, filesTokens - cand.tokens);
+                      totalEstimated = recalculateTotal();
+                      hardCapDroppedPaths.push(cand.path);
+                  }
+              }
+
+              if (hardCapAbridgedPaths.length > 0) {
+                  this.log(`[Context Compression] HARD CAP: summarized ${hardCapAbridgedPaths.length} oversized file block(s) to head+tail windows to fit ${maxTokens.toLocaleString()} tok (now ~${totalEstimated.toLocaleString()} tok).`, 'WARN');
+              }
+              if (hardCapDroppedPaths.length > 0) {
+                  this.log(`[Context Compression] HARD CAP: dropped ${hardCapDroppedPaths.length} file block(s) from outbound payload to fit ${maxTokens.toLocaleString()} tok (now ~${totalEstimated.toLocaleString()} tok).`, 'WARN');
+              }
+          }
+
           const compressionSummaryLines: string[] = [];
+          if (hardCapAbridgedPaths.length > 0) {
+              const abridgedList = hardCapAbridgedPaths.slice(0, 15).map(p => `\`${p}\``).join(', ') + (hardCapAbridgedPaths.length > 15 ? ` +${hardCapAbridgedPaths.length - 15} more` : '');
+              compressionSummaryLines.push(`- **Oversized Files Summarized**: Reduced ${hardCapAbridgedPaths.length} file block(s) to head+tail windows for THIS request only to fit the ${maxTokens.toLocaleString()}-token limit (use \`<unmute_files>\` to reload any of them): ${abridgedList}.`);
+          }
+          if (hardCapDroppedPaths.length > 0) {
+              const droppedList = hardCapDroppedPaths.slice(0, 15).map(p => `\`${p}\``).join(', ') + (hardCapDroppedPaths.length > 15 ? ` +${hardCapDroppedPaths.length - 15} more` : '');
+              compressionSummaryLines.push(`- **Outbound Hard Cap Enforced**: Dropped ${hardCapDroppedPaths.length} lower-priority file block(s) from THIS request only to stay under the ${maxTokens.toLocaleString()}-token model limit (they remain in your context for later turns): ${droppedList}.`);
+          }
           if (emergencyTrimmedCount > 0) {
               compressionSummaryLines.push(`- **Emergency Context Guard**: Outbound load hit 99%+ of the model capacity; hard-trimmed ${emergencyTrimmedCount} oldest message(s) to guarantee the send fits under ${maxTokens.toLocaleString()} tokens.`);
+          }
+          if (transientHardCollapsed) {
+              compressionSummaryLines.push(`- **Discussion Tool Outputs Summarized**: Compacted accumulated in-loop tool-output turns (including recent ones) to fit the context window. Earlier tool results are retained in condensed form; re-run a scouting tool if you need the exact original output again.`);
           }
           if (compactedCodeBlocksCount > 0) {
               compressionSummaryLines.push(`- **Older Code Blocks Compacted**: Replaced ${compactedCodeBlocksCount} duplicate code block(s) in earlier assistant turns with references to active loaded files.`);
@@ -16454,8 +17256,8 @@ ${listing}`;
 
           let compressionReport: string | undefined = undefined;
           let compressionCollapsible: string | undefined = undefined;
-          if (compressionSummaryLines.length > 0) {
-              const didCompactHistory = historyCompressedCount > 0 || compactedCodeBlocksCount > 0;
+          if (compressionSummaryLines.length > 0 || initialTotalTokens > maxTokens) {
+              const didCompactHistory = historySavedTokens > 0 || compactedCodeBlocksCount > 0;
               const didCompactCode = convertedToSymbols.length > 0 || finalStructureEntries.length > 0 || mutedFilePaths.length > 0;
               const didCompactTree = omittedFolders.length > 0;
               const chosenTargets: string[] = [];
@@ -16467,15 +17269,21 @@ ${listing}`;
               const phasedRuleLine = allCutFilesList.length > 0
                   ? `\n- **Optimize Your Context**: Current full context size is **~${totalEstimated.toLocaleString()} / ${maxTokens.toLocaleString()} tokens**. Please help keep context lean: mute/remove useless or finished files (<mute_files> / <remove_files_from_context>), or collapse large files into symbols (<manage_symbols path="..." activate="Sym1, Sym2" />) while keeping only the few symbols you need intact. If a file or symbol is too large, use <show_symbol> or sliced <peek_files> (when enabled) rather than re-unmuting the entire file.`
                   : '';
-              compressionReport = `Automated context compression ran [${strategyLabel}] before sending because context exceeded budget (${initialTotalTokens.toLocaleString()} → ${totalEstimated.toLocaleString()} est. tokens; model limit: ${maxTokens.toLocaleString()}):\n${compressionSummaryLines.join('\n')}${phasedRuleLine}`;
+              const netReduced = totalEstimated < initialTotalTokens;
+              compressionReport = netReduced
+                  ? `Automated context compression ran [${strategyLabel}] before sending because context exceeded budget (${initialTotalTokens.toLocaleString()} ? ${totalEstimated.toLocaleString()} est. tokens; model limit: ${maxTokens.toLocaleString()}):\n${compressionSummaryLines.join('\n')}${phasedRuleLine}`
+                  : `Context exceeded budget (${initialTotalTokens.toLocaleString()} est. tokens; model limit: ${maxTokens.toLocaleString()}) but could NOT be reduced below capacity � the model may return an empty response. Mute files / remove attachments to shrink context:\n${compressionSummaryLines.join('\n')}${phasedRuleLine}`;
               this.log(`[Context Compression] ${compressionReport.replace(/\n/g, ' | ')}`, 'INFO');
 
               const replacementHistory = activeHistory.find(m => m.id?.startsWith('compressed_history_user_'));
               const replacementHistoryText = replacementHistory && typeof replacementHistory.content === 'string'
                   ? `\n\n### Actual Replacement History Sent to the Model\n\n${replacementHistory.content}`
                   : '';
-              const compressionBody = `🗜️ **Context Compression Applied — Chose: ${strategyLabel}** (~${initialTotalTokens.toLocaleString()} → ~${totalEstimated.toLocaleString()} tokens / ${maxTokens.toLocaleString()} limit)\n${compressionSummaryLines.join('\n')}${replacementHistoryText}`;
-              compressionCollapsible = `\n\n<details class="processing-block"><summary style="color:var(--vscode-charts-orange);"><i class="codicon codicon-warning"></i> Context Compression Applied — Chose: ${strategyLabel} (~${initialTotalTokens.toLocaleString()} → ~${totalEstimated.toLocaleString()} tokens / ${maxTokens.toLocaleString()} limit)</summary><div class="processing-body">\n\n${compressionBody}\n\n</div></details>
+              const compressionBody = `${netReduced ? '???' : '??'} **Context ${netReduced ? 'Compression Applied � Chose: ' + strategyLabel : 'NOT Reduced Below Capacity'}** (~${initialTotalTokens.toLocaleString()} ? ~${totalEstimated.toLocaleString()} tokens / ${maxTokens.toLocaleString()} limit)\n${compressionSummaryLines.join('\n')}${replacementHistoryText}`;
+              const collapsibleColor = netReduced ? 'var(--vscode-charts-orange)' : 'var(--vscode-charts-red)';
+              const collapsibleIcon = netReduced ? 'codicon-warning' : 'codicon-error';
+              const collapsibleLabel = netReduced ? `Context Compression Applied � Chose: ${strategyLabel}` : 'Context NOT Reduced Below Capacity';
+              compressionCollapsible = `\n\n<details class="processing-block ${netReduced ? '' : 'is-failed'}"><summary style="color:${collapsibleColor};"><i class="codicon ${collapsibleIcon}"></i> ${collapsibleLabel} (~${initialTotalTokens.toLocaleString()} ? ~${totalEstimated.toLocaleString()} tokens / ${maxTokens.toLocaleString()} limit)</summary><div class="processing-body">\n\n${compressionBody}\n\n</div></details>
 
 \n\n`;
               if (!currentAssistantMessageId) {
@@ -16493,7 +17301,7 @@ ${listing}`;
               let updated = tree;
               for (const fp of files) {
                   const base = path.basename(fp).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                  const lineRe = new RegExp(`^([ \\t]*(?:├──|└──|\\|──)[ \\t]+${base}[ \\t]+)\\[(?:C|D|M)\\]`, 'gm');
+                  const lineRe = new RegExp(`^([ \\t]*(?:+--|+--|\\|--)[ \\t]+${base}[ \\t]+)\\[(?:C|D|M)\\]`, 'gm');
                   updated = updated.replace(lineRe, `$1${targetTag}`);
               }
               return updated;
@@ -16525,7 +17333,7 @@ ${listing}`;
           return {
               contextData: prunedContext,
               history: activeHistory,
-              transientTurns: initialTransientTurns,
+              transientTurns: activeTransientTurns,
               cutFiles: allCutFilesList,
               shrunkFiles: shrunkFilesList,
               mutedFiles: mutedFilesList,
@@ -16585,7 +17393,7 @@ ${listing}`;
               this.updateContextAndTokens({ isBackgroundSync: false });
 
               vscode.window.showInformationMessage(
-                  `✅ Knowledge Graph ABox populated (${graphData.nodes.length} nodes, ${graphData.edges.length} relationships in knowledge.ttl)!`,
+                  `? Knowledge Graph ABox populated (${graphData.nodes.length} nodes, ${graphData.edges.length} relationships in knowledge.ttl)!`,
                   "Open knowledge.ttl"
               ).then(sel => {
                   if (sel === "Open knowledge.ttl") {
@@ -16651,7 +17459,7 @@ ${listing}`;
               await this._contextManager.setCachedTokens(relPath, compHash, toks);
           } catch {}
 
-          vscode.window.showInformationMessage(`✅ Added '${safeName}' to External & Research (.lollms/external_files).`);
+          vscode.window.showInformationMessage(`? Added '${safeName}' to External & Research (.lollms/external_files).`);
       } catch (err: any) {
           vscode.window.showErrorMessage(`Failed to save external content: ${err.message}`);
       } finally {
@@ -16706,7 +17514,7 @@ ${listing}`;
           await this.unmuteFiles(relativePathsAdded);
           await this.addFilesToDiscussionContext(relativePathsAdded);
           this.recordCurrentPromptFiles(relativePathsAdded);
-          vscode.window.showInformationMessage(`🔗 Linked ${linkedCount} external file(s) as live read-only reference.`);
+          vscode.window.showInformationMessage(`?? Linked ${linkedCount} external file(s) as live read-only reference.`);
       }
 
       this._panel.webview.postMessage({ command: 'setGeneratingState', isGenerating: false });
@@ -16792,7 +17600,7 @@ ${listing}`;
           await this._contextManager.getContextStateProvider()?.addFilesToContext(relativePathsAdded);
           this._contextManager.recordRecentlyAddedFiles(relativePathsAdded);
           this.recordCurrentPromptFiles(relativePathsAdded);
-          vscode.window.showInformationMessage(`✅ Imported ${importedCount} document(s) into .lollms/external_files.`);
+          vscode.window.showInformationMessage(`? Imported ${importedCount} document(s) into .lollms/external_files.`);
       }
 
       this._panel.webview.postMessage({ command: 'setGeneratingState', isGenerating: false });
@@ -16875,11 +17683,11 @@ ${listing}`;
           }
 
           if (contextData.projectTree) {
-              sections.push(`### 🌳 SOURCE PROJECT STRUCTURE\n${contextData.projectTree}`);
+              sections.push(`### ?? SOURCE PROJECT STRUCTURE\n${contextData.projectTree}`);
           }
 
           if (includeActiveFiles && contextData.selectedFilesContent) {
-              sections.push(`### 📄 SOURCE PROJECT LOADED FILES\n${contextData.selectedFilesContent}`);
+              sections.push(`### ?? SOURCE PROJECT LOADED FILES\n${contextData.selectedFilesContent}`);
           }
 
           if (includeArchitecture) {
@@ -16888,17 +17696,17 @@ ${listing}`;
                   : '';
               const structureGuide = await this._contextManager.getStructureGuide();
               if (graphSummary) {
-                  sections.push(`### 🗺️ CODE ARCHITECTURE GRAPH SUMMARY\n${graphSummary.substring(0, 12000)}`);
+                  sections.push(`### ??? CODE ARCHITECTURE GRAPH SUMMARY\n${graphSummary.substring(0, 12000)}`);
               }
               if (structureGuide) {
-                  sections.push(`### 🏛️ ARCHITECTURE & KNOWLEDGE GUIDE\n${structureGuide.substring(0, 8000)}`);
+                  sections.push(`### ??? ARCHITECTURE & KNOWLEDGE GUIDE\n${structureGuide.substring(0, 8000)}`);
               }
           }
 
           if (includeBriefing) {
               const briefing = this._contextManager.renderBriefing(this._currentDiscussion);
               if (briefing) {
-                  sections.push(`### 🎯 MISSION BRIEFING & PROJECT CONVENTIONS\n${briefing}`);
+                  sections.push(`### ?? MISSION BRIEFING & PROJECT CONVENTIONS\n${briefing}`);
               }
           }
 
@@ -16914,7 +17722,7 @@ ${listing}`;
                   .filter(Boolean)
                   .join('\n\n');
               if (recentHistory) {
-                  sections.push(`### 🕒 RELEVANT RECENT DISCUSSION CONTEXT\n${recentHistory}`);
+                  sections.push(`### ?? RELEVANT RECENT DISCUSSION CONTEXT\n${recentHistory}`);
               }
           }
 
@@ -16927,29 +17735,29 @@ ${listing}`;
           const systemPrompt = `You are a Principal Cross-Project Software Architect.
 Your task is to write a **complete, self-contained Master Prompt & Technical Handoff Document** addressed directly to an AI coding agent working inside ANOTHER project/repository.
 
-### 🎯 PURPOSE
+### ?? PURPOSE
 ${modeDirective}
 
-### 🛡️ STRICT GROUNDING & QUALITY RULES
+### ??? STRICT GROUNDING & QUALITY RULES
 1. **THE TARGET AGENT CANNOT SEE THIS REPOSITORY**: You must include every relevant contract, interface, type signature, endpoint, message schema, protocol rule, and architectural invariant explicitly inside the generated document.
 2. **ZERO HALLUCINATION**: Only cite file paths, symbol names, endpoints, config keys, and behaviors explicitly observed in the provided \`${sourceProjectName}\` context.
 3. **DIRECTLY ACTIONABLE FOR AN AI AGENT**: Write in second-person imperative ("You are working in...", "Implement...", "Verify...") so the user can copy-paste your entire output straight into the other project's AI agent chat.
 4. **REQUIRED DOCUMENT STRUCTURE**:
-   - **# 🤖 Cross-Project Agent Handoff Prompt** (Role, Mission Objective, and Relationship to \`${sourceProjectName}\`)
+   - **# ?? Cross-Project Agent Handoff Prompt** (Role, Mission Objective, and Relationship to \`${sourceProjectName}\`)
    - **## 1. Source Project Contracts & Reference Architecture** (Exact APIs, types, protocols, file references, and key code/schema excerpts from \`${sourceProjectName}\`)
    - **## 2. Step-by-Step Implementation Guide** (Ordered, concrete implementation tasks for the target agent)
    - **## 3. Edge Cases, Security & Invariants** (Error handling, validation rules, and pitfalls to avoid)
    - **## 4. Verification Checklist** (Concrete checks/tests the target agent should run after implementing)
 5. Output ONLY the Markdown document itself with no outer conversational preamble.`;
 
-          const userMessage = `### 🧭 USER'S CROSS-PROJECT REQUEST
+          const userMessage = `### ?? USER'S CROSS-PROJECT REQUEST
 "${userRequest}"
 ${targetProject ? `\n**Target Project / Stack**: ${targetProject}` : ''}
 **Mode**: ${mode.toUpperCase()}
 
 ---
 
-### 📦 SOURCE PROJECT GROUND TRUTH (${sourceProjectName})
+### ?? SOURCE PROJECT GROUND TRUTH (${sourceProjectName})
 ${sections.join('\n\n')}`;
 
           let lastPostTime = 0;
@@ -17125,7 +17933,7 @@ ${sections.join('\n\n')}`;
           const startL = Math.max(1, lNum - 5);
           const endL = doc ? Math.min(doc.lineCount, lNum + 5) : lNum + 5;
 
-          return `${idx + 1}. [Line ${lNum}:${colNum}]${src} (${e.criticality ? String(e.criticality).toUpperCase() : 'ERROR'}) ${msg}\n   Context around issue (lines ${startL}–${endL}):\n   \`\`\`${docLang}\n${windowText}\n   \`\`\``;
+          return `${idx + 1}. [Line ${lNum}:${colNum}]${src} (${e.criticality ? String(e.criticality).toUpperCase() : 'ERROR'}) ${msg}\n   Context around issue (lines ${startL}�${endL}):\n   \`\`\`${docLang}\n${windowText}\n   \`\`\``;
       }).join('\n\n');
 
       const isPy = docLang === 'python';
@@ -17140,7 +17948,7 @@ ${sections.join('\n\n')}`;
       const systemPrompt = `You are the Senior Linter & Diagnostic Repair Architect (Guardian Protocol).
 Your task is to inspect the reported language server compiler/linter errors in \`${filePath}\` and generate surgical code repairs to make the file 100% clean.
 
-### 🛡️ STRICT REPAIR CONSTITUTION:
+### ??? STRICT REPAIR CONSTITUTION:
 1. **SINGLE-FILE EDITING BOUNDARY (MANDATORY)**:
    - You can ONLY modify \`${filePath}\`. You are strictly forbidden from modifying other files.
    - All code patches must apply directly to \`${filePath}\`.
@@ -17157,7 +17965,7 @@ Your task is to inspect the reported language server compiler/linter errors in \
    If an error fundamentally belongs to an external file:
    - Make a safe, clean accommodation in \`${filePath}\` if possible.
    - Clearly state that the root cause is external and propose a ready-to-use prompt for the main discussion:
-     ### 📋 PROPOSED PROMPT FOR MAIN DISCUSSION:
+     ### ?? PROPOSED PROMPT FOR MAIN DISCUSSION:
      \`\`\`markdown
      [Prompt describing external file and needed changes]
      \`\`\`
@@ -17173,13 +17981,13 @@ ${aReplace}
 Or use targeted symbol replacement: \`<file path="${filePath}" action="update_symbol" symbol="SymbolName">...</file>\`
 7. Provide a brief 1-2 sentence explanation of what was fixed outside code blocks.`;
 
-      const userMessageText = `### 🔍 COMPILER / LINTER ERRORS DETECTED IN \`${filePath}\` (Round ${round}):
+      const userMessageText = `### ?? COMPILER / LINTER ERRORS DETECTED IN \`${filePath}\` (Round ${round}):
 ${errorReportLines || 'No active errors listed. Verify syntax.'}
 
-${userPromptHint ? `### 👤 USER INSTRUCTIONS / HINTS:\n"${userPromptHint}"\n` : ''}
-> ⚠️ **NO LINE COUNTING**: Locate the code directly using the snippets and variable names above. Do NOT count lines.
+${userPromptHint ? `### ?? USER INSTRUCTIONS / HINTS:\n"${userPromptHint}"\n` : ''}
+> ?? **NO LINE COUNTING**: Locate the code directly using the snippets and variable names above. Do NOT count lines.
 
-### 📄 CURRENT CODE ON DISK (\`${filePath}\`):
+### ?? CURRENT CODE ON DISK (\`${filePath}\`):
 \`\`\`${docLang}
 ${currentFileContent}
 \`\`\`
@@ -17369,7 +18177,7 @@ Generate the surgical fix to resolve these errors.`;
 
 
               await vscode.env.clipboard.writeText(systemPrompt);
-              vscode.window.showInformationMessage("✅ System prompt (with context) copied to clipboard.");
+              vscode.window.showInformationMessage("? System prompt (with context) copied to clipboard.");
           } catch (e: any) {
               vscode.window.showErrorMessage(`Failed to copy system prompt: ${e.message}`);
           } finally {
@@ -17721,7 +18529,7 @@ private async _getHtmlForWebview(webview: vscode.Webview): Promise<string> {
                     ? "2. **INDENTATION SENSITIVITY**: This is Python code. Ensure your SEARCH and REPLACE blocks respect the exact nesting levels."
                     : `2. **LANGUAGE COMPLIANCE**: Target language is \`${doc.languageId}\`. Ensure valid syntax and brackets.`;
 
-                const repairPrompt = `### 🛡️ GUARDIAN PROTOCOL: REPAIR MISSION
+                const repairPrompt = `### ??? GUARDIAN PROTOCOL: REPAIR MISSION
 I have detected ${diagnostics.length} functional error(s) in your previous output for \`${relativePath}\`. 
 
 **LINE-BY-LINE ERRORS:**
@@ -17744,7 +18552,7 @@ ${langGuidance}
 
                 try {
                     if (agent) {
-                        (agent as any).completedActionsHistory.push(`[GUARDIAN REPAIR] 🛡️ START: Attempting to fix ${diagnostics.length} errors in \`${relativePath}\` (Retry ${retries}/${max}).`);
+                        (agent as any).completedActionsHistory.push(`[GUARDIAN REPAIR] ??? START: Attempting to fix ${diagnostics.length} errors in \`${relativePath}\` (Retry ${retries}/${max}).`);
                     }
 
                     const rawResponse = await this._lollmsAPI.sendChat([
@@ -17767,7 +18575,7 @@ ${langGuidance}
                     }
 
                     if (agent) {
-                        (agent as any).completedActionsHistory.push(`[GUARDIAN REPAIR] 📝 PATCH APPLIED: Sent surgical fix to \`${relativePath}\`. Waiting for linter verification...`);
+                        (agent as any).completedActionsHistory.push(`[GUARDIAN REPAIR] ?? PATCH APPLIED: Sent surgical fix to \`${relativePath}\`. Waiting for linter verification...`);
                     }
 
                     // Wait for diagnostics to refresh
@@ -17775,7 +18583,7 @@ ${langGuidance}
 
                     const remaining = vscode.languages.getDiagnostics(fileUri).filter(d => d.severity === vscode.DiagnosticSeverity.Error);
                     if (agent && remaining.length === 0) {
-                        (agent as any).completedActionsHistory.push(`[GUARDIAN REPAIR] ✅ SUCCESS: \`${relativePath}\` is now clean.`);
+                        (agent as any).completedActionsHistory.push(`[GUARDIAN REPAIR] ? SUCCESS: \`${relativePath}\` is now clean.`);
                     }
                 } catch (e: any) {
                     this.log(`Repair failed for ${relativePath}: ${e.message}`, 'ERROR');
@@ -17851,7 +18659,7 @@ ${langGuidance}
                     // 5. Authoritatively update context and tokens
                     await this.updateContextAndTokens({ isBackgroundSync: false });
 
-                    vscode.window.showInformationMessage(`✅ Chat history compressed (~${res.liberatedTokens.toLocaleString()} tokens liberated). Files preserved in context.`);
+                    vscode.window.showInformationMessage(`? Chat history compressed (~${res.liberatedTokens.toLocaleString()} tokens liberated). Files preserved in context.`);
                     return true;
                 } else {
                     this._panel.webview.postMessage({ command: 'tokenCalculationFinished' });

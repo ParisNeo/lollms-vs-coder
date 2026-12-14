@@ -15,7 +15,7 @@ export const executeCommandTool: ToolDefinition = {
         { name: "shell", type: "string", description: "Optional: 'powershell', 'cmd', or 'bash'. Defaults to system default.", required: false },
         { name: "timeout_s", type: "number", description: "Optional: Execution timeout in seconds. Default is 900s (15 minutes). Use higher values for long tasks like downloading or training.", required: false }
         ],
-    manualTagFormat: `<edit_image_asset width="1280" height="720"><input_file>path</input_file><prompt>...</prompt><output_file>path</output_file></edit_image_asset>`,
+    manualTagFormat: '<' + 'execute_command command="npm run build" timeout_s="120" />',
         async execute(params: { command: string, shell?: string, timeout_s?: number }, env: ToolExecutionEnv, signal: AbortSignal): Promise<{ success: boolean; output: string; }> {
         if (!params.command) {
             return { success: false, output: "Error: 'command' parameter is required." };
@@ -40,18 +40,38 @@ export const executeCommandTool: ToolDefinition = {
             workspaceRoots.unshift(env.workspaceRoot.uri.fsPath);
         }
         const secLevel = env.agentManager?.getSecurityLevel?.() || 'guarded';
-        const staticRes = AgentSecurityGuard.analyzeShellCommand(params.command, secLevel, workspaceRoots);
-        if (staticRes.decision === 'block') {
-            Logger.error(`[SECURITY HARD-BLOCK] Command: ${params.command}. Reason: ${staticRes.reason}`);
-            return {
-                success: false,
-                output: `🛑 SECURITY VIOLATION: Execution blocked deterministically.\nReason: ${staticRes.reason}`
-            };
+        const guardOptions = typeof (env.agentManager as any)?.buildGuardOptions === 'function'
+            ? (env.agentManager as any).buildGuardOptions()
+            : { workspaceRoots, level: secLevel };
+        const isFullAccess = guardOptions?.allowAll === true;
+
+        // In FULL ACCESS mode the user has pre-authorized every execution — skip the
+        // deterministic gate entirely (no hard-block, no prompt).
+        if (!isFullAccess) {
+            const staticRes = AgentSecurityGuard.analyzeShellCommand(params.command, secLevel, workspaceRoots, guardOptions);
+            if (staticRes.decision === 'block' || staticRes.decision === 'confirm') {
+                // Do NOT hard-fail: let the user decide (allow once / session / checkpoint / block).
+                const approval = await env.agentManager.requestSecurityApproval(
+                    staticRes.decision === 'block' ? 'Confirm Blocked Shell Command' : 'Confirm Shell Command',
+                    `Command: \`${params.command}\`\nReason: ${staticRes.reason}`,
+                    'execute_command',
+                    params.command,
+                    signal,
+                    { allowCheckpoint: true }
+                );
+                if (approval === 'block') {
+                    Logger.error(`[SECURITY BLOCK] Command: ${params.command}. Reason: ${staticRes.reason}`);
+                    return {
+                        success: false,
+                        output: `🛑 SECURITY VIOLATION: Execution blocked by user.\nReason: ${staticRes.reason}`
+                    };
+                }
+            }
         }
 
         // If invoking a script file in the workspace, validate & scan its content too
         const scriptMatch = params.command.match(/\b(?:python3?|node|bash|sh|pwsh|powershell)\s+([^\r\n;&|]+\.(?:py|js|mjs|cjs|ts|sh|ps1))\b/i);
-        if (scriptMatch) {
+        if (scriptMatch && !isFullAccess) {
             const scriptTarget = scriptMatch[1].trim().replace(/^['"]|['"]$/g, '');
             const pathCheck = AgentSecurityGuard.validateWorkspacePath(scriptTarget, env.workspaceRoot);
             if (!pathCheck.valid) {
@@ -62,10 +82,10 @@ export const executeCommandTool: ToolDefinition = {
                 try {
                     const bytes = await vscode.workspace.fs.readFile(resolved.uri);
                     const scriptScan = AgentSecurityGuard.analyzeScriptContent(Buffer.from(bytes).toString('utf8'), resolved.relativePath, secLevel, workspaceRoots);
-                    if (scriptScan.decision === 'block') {
+                    if (scriptScan.decision === 'block' && !isFullAccess) {
                         return { success: false, output: `🛑 SECURITY VIOLATION: ${scriptScan.reason}` };
                     }
-                    if (scriptScan.decision === 'confirm') {
+                    if (scriptScan.decision === 'confirm' && !isFullAccess) {
                         const approval = await env.agentManager.requestSecurityApproval(
                             `Confirm Script Execution: ${resolved.relativePath}`,
                             `${scriptScan.reason}`,

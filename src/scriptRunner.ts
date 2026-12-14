@@ -135,7 +135,10 @@ Translate the provided ${fromLang} script into a ${toLang} script for the user's
             : path.relative(workspaceRoot, tempFilePath).replace(/\\/g, '/');
         
         if (isWin) {
-            fullCommand = `"${pythonExecutable}" -u "${relTempPath}"`;
+            // CRITICAL: PowerShell treats a leading quoted string as a STRING
+            // literal, not a command invocation. The `&` call operator is
+            // required to actually execute a quoted interpreter path.
+            fullCommand = `& "${pythonExecutable}" -u "${relTempPath}"`;
             targetShell = 'powershell';
         } else {
             fullCommand = `"${pythonExecutable}" -u "${relTempPath}"`;
@@ -196,7 +199,11 @@ Translate the provided ${fromLang} script into a ${toLang} script for the user's
             : path.relative(workspaceRoot, tempFilePath).replace(/\\/g, '/');
         
         if (isWin) {
-            fullCommand = `powershell -ExecutionPolicy Bypass -File "${relPsPath}"`;
+            // We are already inside a PowerShell wrapper (see extensionState),
+            // so there is no need to spawn a nested powershell.exe. The `&`
+            // operator invokes the script directly and the wrapper's `exit
+            // $LASTEXITCODE` still propagates the real exit code.
+            fullCommand = `& '${relPsPath.replace(/'/g, "''")}'`;
             targetShell = 'powershell';
         } else {
             fullCommand = `pwsh -File "${relPsPath}"`;
@@ -211,7 +218,9 @@ Translate the provided ${fromLang} script into a ${toLang} script for the user's
         tempFilePath = `${tempFileBase}${fileExtension}`;
         fs.writeFileSync(tempFilePath, currentCode);
         const relBatPath = path.relative(workspaceRoot, tempFilePath); // CMD prefers backslashes or forwards, relative is fine
-        fullCommand = `"${relBatPath}"`;
+        // Quote inside single quotes so PowerShell's cmd wrapper is not confused
+        // by embedded spaces in the workspace path.
+        fullCommand = `cmd /c '${relBatPath.replace(/'/g, "''")}'`;
         targetShell = 'cmd';
         break;
       default:

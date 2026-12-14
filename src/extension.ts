@@ -37,6 +37,7 @@ import { SelectionDecorator, SelectionHoverProvider } from './ui/selectionDecora
 import { RLMDatabaseManager } from './rlmDatabaseManager';
 import { RLMDatabaseTreeProvider } from './commands/rlmDatabaseTreeProvider';
 import { InfoPanel } from './commands/infoPanel';
+import { PipelineManager } from './pipelineManager';
 
 import { LocalizationManager } from './utils/localizationManager';
 
@@ -155,6 +156,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<vscode
         toolManager,
         rlmDb,
         projectMemoryManager: projectMemoryManager, // MUST be here for uiCommands
+        pipelineManager: PipelineManager.getInstance(),
         treeProviders: {}
     };
 

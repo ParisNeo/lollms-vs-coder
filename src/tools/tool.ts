@@ -73,6 +73,8 @@ export interface ToolExecutionEnv {
     taskPersona?: string; 
     taskSkills?: string[]; 
     taskFiles?: string[]; 
+    /** True when the current discussion is running in Sparse Mode (KV-cache friendly). Used by read tools to guard against context bloat. */
+    sparseMode?: boolean;
 }
 
 /**

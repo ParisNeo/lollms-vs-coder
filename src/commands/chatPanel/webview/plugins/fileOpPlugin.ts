@@ -1,4 +1,4 @@
-import { TagPlugin, PluginContext } from '../pluginSystem';
+﻿import { TagPlugin, PluginContext } from '../pluginSystem';
 import { state } from '../dom.js';
 import { normalizeAiderContent, parseAiderHunks, parseFileTagAttributes, isValidFilePath } from '../utils.js';
 
@@ -239,6 +239,7 @@ export function extractFileBlocks(text: string): ExtractedFileBlock[] {
     let inAiderHunk = false;
     let inThinkingTag: string | null = null;
     let processingBlockDepth = 0;
+    let nestedDepth = 0;
     let openBlock: {
         start: number;
         bodyStart: number;
@@ -278,6 +279,7 @@ export function extractFileBlocks(text: string): ExtractedFileBlock[] {
     };
 
     const finalizeClosedBlock = (bodyEnd: number, closeEnd: number) => {
+        nestedDepth = 0;
         if (!openBlock) return;
         let end = closeEnd;
         if (openBlock.wrapperFence) {
@@ -509,6 +511,13 @@ export function extractFileBlocks(text: string): ExtractedFileBlock[] {
 
                 if (openBlock) {
                     const closeMatch = slice.match(closeFileSliceRegex);
+                    if (nestedDepth > 0) {
+                        // This </file> closes an embedded literal <file-tag> example: pop one level.
+                        nestedDepth--;
+                        col += closeMatch[0].length;
+                        seenNonWhitespace = true;
+                        continue;
+                    }
                     if (closeMatch) {
                         const closeLen = closeMatch[0].length;
                         const closeEnd = lineStart + col + closeLen;
@@ -527,24 +536,38 @@ export function extractFileBlocks(text: string): ExtractedFileBlock[] {
 
                     if (!seenNonWhitespace && !inAiderHunk) {
                         const nextOpenMatch = slice.match(/^<file\s+([^>\r\n]*?)>/i);
-                        if (nextOpenMatch && isValidOpenTag(nextOpenMatch[1] || '', true)) {
-                            finalizeClosedBlock(lineStart + col, lineStart + col);
-                            if (nextOpenMatch[1].trim().endsWith('/')) {
-                                col += nextOpenMatch[0].length;
-                                seenNonWhitespace = true;
-                                continue;
-                            }
-                            openBlock = {
-                                start: lineStart + col,
-                                bodyStart: lineStart + col + nextOpenMatch[0].length,
-                                attrStr: nextOpenMatch[1] || '',
-                                startedAtLineStart: true
-                            };
-                            inAiderHunk = false;
+                        const tailFromHere = targetText.slice(lineStart + col);
+                        const openAhead = (tailFromHere.match(/<file\b/gi) || []).length;
+                        const closeAhead = (tailFromHere.match(/<\/file>/gi) || []).length;
+                        const hasCloseAhead = closeAhead > openAhead;
+                        if (nextOpenMatch && isValidOpenTag(nextOpenMatch[1] || '', true) && hasCloseAhead) {
+                            // A literal <file-tag> example embedded inside this block's body:
+                            // treat it as raw content (do NOT spawn a nested operation).
+                            nestedDepth++;
                             col += nextOpenMatch[0].length;
                             seenNonWhitespace = true;
                             continue;
                         }
+                            if (nextOpenMatch && isValidOpenTag(nextOpenMatch[1] || '', true)) {
+                                // Genuine recovery: outer block was never closed and no </file> remains ahead.
+                                // Close it implicitly here, then start the new block.
+                                finalizeClosedBlock(lineStart + col, lineStart + col);
+                                if (nextOpenMatch[1].trim().endsWith('/')) {
+                                    col += nextOpenMatch[0].length;
+                                    seenNonWhitespace = true;
+                                    continue;
+                                }
+                                openBlock = {
+                                    start: lineStart + col,
+                                    bodyStart: lineStart + col + nextOpenMatch[0].length,
+                                    attrStr: nextOpenMatch[1] || '',
+                                    startedAtLineStart: true
+                                };
+                                inAiderHunk = false;
+                                col += nextOpenMatch[0].length;
+                                seenNonWhitespace = true;
+                                continue;
+                            }
                     }
                 } else {
                     const openMatch = slice.match(/^<file\s+([^>\r\n]*?)>/i);

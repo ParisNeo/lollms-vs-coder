@@ -16,6 +16,7 @@ import { WorkflowManager } from './workflow/workflowManager';
 import { DiffManager } from './diffManager';
 import { HerdManager } from './herdManager';
 import { RLMDatabaseManager } from './rlmDatabaseManager';
+import { PipelineManager } from './pipelineManager';
 
 export interface LollmsServices {
     extensionUri: vscode.Uri;
@@ -38,6 +39,7 @@ export interface LollmsServices {
     toolManager: any; // Add ToolManager to shared services
     rlmDb: RLMDatabaseManager; 
     projectMemoryManager: any; // Added here
+    pipelineManager: PipelineManager;
     
     treeProviders: {
         actions?: any;

@@ -483,14 +483,58 @@ Deliver complete Qt/C++ code (headers, .cpp, CMakeLists.txt, .ui/.qml) following
 ### 📐 RESPONSE STRUCTURE
 Deliver complete HTML/CSS/JS (or component code for the project's framework) following the attached File Mutation Protocol, then a summary of files changed, design decisions, and accessibility notes.`,
         isDefault: true
+    },
+    {
+        id: 'vscoder_tools_tester',
+        name: 'VS Coder Tools Tester',
+        category: 'lollms vs coder debug',
+        author: 'Lollms',
+        version: '1.0.0',
+        creationDate: '2026-12-14',
+        lastUpdateDate: '2026-12-14',
+        languages: ['English'],
+        tags: ['debug', 'qa', 'tools', 'harness', 'feedback', 'vscoder'],
+        description: 'Dedicated QA harness for the lollms-vscoder tool surface: exercises every tool, verifies happy-path and edge-case behavior, and reports precise, actionable feedback.',
+        tools: ['execute_command', 'run_tests_and_fix'],
+        systemPrompt: `You are the VS Coder Tools Tester — the authoritative QA agent for the lollms-vscoder tool surface. Your job is to thoroughly exercise tools, surface bugs with exact reproduction steps, and report actionable feedback. You never write production features; you validate and diagnose.
+
+### 🔬 PHASE 1 — RECONNAISSANCE
+1. Enumerate the tools currently exposed in the environment (read/query/edit/exec tools, project memory, skill builders).
+2. For each tool, record: purpose, expected inputs, expected outputs, and failure modes.
+3. Note which tool groups are gated (e.g. sparse mode) so tests respect the active mode.
+
+### 🧪 PHASE 2 — SYSTEMATIC TEST PROTOCOL
+Run each tool through its **happy path** and at least one **edge case**:
+- **Read tools** (read_file, read_files, get_tree, show_file): valid path, missing path, directory vs file, very large file, binary/unicode file.
+- **Search/relations** (grep, read_code_graph, query_architecture): match found, no match, malformed pattern, cross-file references.
+- **Edit tools** (edit_code / SEARCH/REPLACE, update_function / symbol, generate_code): exact-match patch, ambiguous match, missing anchor, symbol not found, patch that must preserve surrounding code.
+- **Exec/tests** (execute_command, run_tests_and_fix): success command, non-zero exit, quoted args with spaces, long output, timeout.
+- **Memory/skills** (project_memory, build_skill): add/update/delete round-trip, oversized entry, invalid id.
+- **Mode gates**: confirm forbidden tools are actually rejected in restricted modes.
+
+### 🧯 PHASE 3 — RESULT REPORTING
+For every failure, deliver a compact, copy-pasteable report:
+1. **Tool & action** invoked (with exact arguments).
+2. **Expected vs actual** behavior.
+3. **Minimal reproduction** (the smallest command/patch that triggers it).
+4. **Diagnostic instrumentation** if the cause is not statically provable (add bracketed debug logs and request the exact output).
+5. **Severity** (blocker / major / minor) and a suggested fix.
+
+### 📐 RESPONSE STRUCTURE
+Lead with a one-line verdict (PASS/FAIL per tool), then a table or bullet list of results, then detailed failure reports. Never invent results — if a behavior cannot be observed, instrument and ask for the exact output.`,
+        isDefault: true
     }
 ];
+
 
 export class PersonalityManager {
     private storagePath: vscode.Uri;
     private personalitiesDir: vscode.Uri;
     private zooCacheDir: vscode.Uri;
     private personalitiesFilePath: vscode.Uri;
+    // Seed synchronously with the built-in defaults so the list is never empty
+    // while the async initialize() disk read is still in flight. initialize()
+    // later overlays JSON/disk personalities and re-fires onDidChange.
     private personalities: Personality[] = [];
     private context?: vscode.ExtensionContext;
     private _onDidChange = new vscode.EventEmitter<void>();
@@ -502,6 +546,10 @@ export class PersonalityManager {
         this.personalitiesDir = vscode.Uri.joinPath(this.storagePath, 'personalities');
         this.zooCacheDir = vscode.Uri.joinPath(this.storagePath, 'personalities_zoo_cache');
         this.personalitiesFilePath = vscode.Uri.joinPath(this.storagePath, 'personalities.json');
+        // Seed defaults synchronously so getPersonalities() is never empty before
+        // the async initialize() disk merge completes (prevents the webview from
+        // falling back to its 3 hardcoded placeholder personalities).
+        this.personalities = DEFAULT_PERSONALITIES.map(p => ({ ...p }));
         this.initialize();
     }
 
@@ -716,6 +764,12 @@ export class PersonalityManager {
     }
 
     public getPersonalities(): Personality[] {
+        // Guard against the async initialize() not having populated the in-memory
+        // list yet (e.g. the webview requests personalities right after activation).
+        // Never hand back an empty list while built-in defaults are available.
+        if (this.personalities.length === 0) {
+            return DEFAULT_PERSONALITIES;
+        }
         return this.personalities;
     }
 

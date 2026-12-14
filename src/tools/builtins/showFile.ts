@@ -4,7 +4,61 @@ import { ToolDefinition, ToolExecutionEnv } from '../tool';
 import { extractSymbolFromDocument } from './showSymbol';
 import { resolveAuthorizedScoutPath } from '../../utils/authorizedScoutRoots';
 
-export type ShowFileMode = 'full' | 'symbols' | 'symbols_expanded';
+export type ShowFileMode = 'full' | 'symbols' | 'symbols_expanded' | 'window';
+
+/**
+ * Parse a 1-based inclusive line window from either an explicit `from`/`to` pair or a
+ * `lines` spec such as "10-50", "10:50", "10..50", or a single "42" (one line).
+ * Returns null when no window was requested (both ends unset).
+ */
+function parseLineWindow(fromRaw: unknown, toRaw: unknown, linesSpec: unknown): { start: number; end: number } | null {
+    const toPositiveInt = (v: unknown): number | null => {
+        if (v === undefined || v === null || v === '') return null;
+        const n = Math.floor(Number(String(v).trim()));
+        return Number.isFinite(n) && n > 0 ? n : null;
+    };
+
+    let start = toPositiveInt(fromRaw);
+    let end = toPositiveInt(toRaw);
+
+    if ((start === null || end === null) && linesSpec !== undefined && linesSpec !== null && String(linesSpec).trim() !== '') {
+        const m = String(linesSpec).trim().match(/^(\d+)\s*(?:[-:.]{1,2})?\s*(\d+)?$/);
+        if (m) {
+            const s = toPositiveInt(m[1]);
+            const e = toPositiveInt(m[2]);
+            if (s !== null) start = s;
+            if (e !== null) end = e;
+        }
+    }
+
+    if (start === null && end === null) return null;
+    const finalStart = start ?? 1;
+    const finalEnd = end ?? Number.MAX_SAFE_INTEGER;
+    return { start: Math.min(finalStart, finalEnd), end: Math.max(finalStart, finalEnd) };
+}
+
+/**
+ * Split text into logical lines with `str.splitlines()`-compatible semantics:
+ * a trailing newline is a line *terminator*, not the start of an extra empty line.
+ *   "a\nb\n" -> ["a","b"]  (2)   "a\nb" -> ["a","b"]  (2)
+ *   "a\n"    -> ["a"]      (1)   ""    -> []          (0)
+ *   "a\n\n"  -> ["a",""]   (2)
+ * This is the single source of truth for every reported line count in this tool,
+ * replacing the previous `text.split('\n')` which produced a phantom +1 line.
+ */
+function splitLogicalLines(text: string): string[] {
+    if (text.length === 0) {
+        return [];
+    }
+    // Normalize CRLF and lone CR terminators to LF so splitting is uniform and
+    // window/symbols output never carries stray carriage returns (str.splitlines parity).
+    const normalized = text.replace(/\r\n?/g, '\n');
+    const lines = normalized.split('\n');
+    if (normalized.charCodeAt(normalized.length - 1) === 10 && lines[lines.length - 1] === '') {
+        lines.pop();
+    }
+    return lines;
+}
 
 function wrapSafeCodeFence(content: string, lang: string): string {
     const matches = (content || '').match(/`{3,}/g) || [];
@@ -18,7 +72,7 @@ function wrapSafeCodeFence(content: string, lang: string): string {
 
 export const showFileTool: ToolDefinition = {
     name: 'show_file',
-    description: 'Reads a file and appends its content to the conversation context without altering preloaded context files (KV-cache friendly). Supports modes: "full" (complete file source), "symbols" (signatures & definitions only), or "symbols" with an expand/expanded_symbols list to include full implementations of specific symbols.',
+    description: 'Reads a file and appends its content to the conversation context without altering preloaded context files (KV-cache friendly). Supports modes: "full" (complete file source), "symbols" (signatures & definitions only), "symbols" with an expand/expanded_symbols list to include full implementations of specific symbols, or "window" for a specific line range (use from/to, start_line/end_line, or lines="10-50").',
     isAgentic: true,
     isDefault: true,
     permissionGroup: 'filesystem_read',
@@ -32,13 +86,55 @@ export const showFileTool: ToolDefinition = {
         {
             name: 'mode',
             type: 'string',
-            description: 'Display mode: "full" for complete file content, "symbols" for definitions/signatures only, or "symbols_expanded" (or "symbols" with expand/expanded_symbols) to include specific symbol implementations.',
+            description: 'Display mode: "full" for complete file content, "symbols" for definitions/signatures only, "symbols_expanded" (or "symbols" with expand/expanded_symbols) to include specific symbol implementations, or "window" for a specific line range (pair with from/to, start_line/end_line, or lines).',
             required: false
         },
         {
             name: 'expanded_symbols',
             type: 'array',
             description: 'List of symbol names (or comma-separated string) to expand with full implementation when using symbols mode (e.g. ["MyClass:myMethod", "helperFunc"]).',
+            required: false
+        },
+        {
+            name: 'from',
+            type: 'number',
+            description: 'Start line (1-based, inclusive) for window mode. When set (with optional "to"), only that line range is returned instead of the whole file.',
+            required: false
+        },
+        {
+            name: 'to',
+            type: 'number',
+            description: 'End line (1-based, inclusive) for window mode. Omit to read from "from" to end of file.',
+            required: false
+        },
+        {
+            name: 'lines',
+            type: 'string',
+            description: 'Alternative to from/to: a range spec like "10-50" (also accepts "10:50", "10..50") or a single line "42".',
+            required: false
+        },
+        {
+            name: 'start_line',
+            type: 'number',
+            description: 'Alias of "from": start line (1-based, inclusive) for window mode.',
+            required: false
+        },
+        {
+            name: 'end_line',
+            type: 'number',
+            description: 'Alias of "to": end line (1-based, inclusive) for window mode.',
+            required: false
+        },
+        {
+            name: 'line_count',
+            type: 'number',
+            description: 'Number of lines to return starting at start_line/from (window mode). Alternative to end_line: a bounded window of exactly N lines.',
+            required: false
+        },
+        {
+            name: 'count',
+            type: 'number',
+            description: 'Alias of "line_count": number of lines to return starting at start_line/from (window mode).',
             required: false
         },
         {
@@ -59,6 +155,20 @@ export const showFileTool: ToolDefinition = {
             expanded_symbols?: string | string[];
             symbols?: string | string[];
             force?: boolean | string;
+            from?: number | string;
+            to?: number | string;
+            lines?: string;
+            start_line?: number | string;
+            end_line?: number | string;
+            startLine?: number | string;
+            endLine?: number | string;
+            start?: number | string;
+            end?: number | string;
+            offset?: number | string;
+            limit?: number | string;
+            line_count?: number | string;
+            lineCount?: number | string;
+            count?: number | string;
         },
         env: ToolExecutionEnv,
         signal: AbortSignal
@@ -96,8 +206,39 @@ export const showFileTool: ToolDefinition = {
         addExpand(params?.symbols);
 
         const rawMode = (params?.mode || '').toLowerCase().trim();
+        // Accept common aliases for a 1-based line window so callers using
+        // start_line/end_line, start/end, or offset/limit hit window mode
+        // instead of silently falling back to a full (possibly guarded) load.
+        let rawStart: unknown = params?.from ?? params?.start_line ?? params?.startLine ?? params?.start;
+        let rawEnd: unknown = params?.to ?? params?.end_line ?? params?.endLine ?? params?.end;
+        if ((rawStart === undefined || rawStart === '') && params?.offset !== undefined && params?.offset !== '') {
+            const off = Math.floor(Number(params.offset));
+            if (Number.isFinite(off)) {
+                rawStart = off + 1; // accept 0-based offset
+                if (params?.limit !== undefined && params?.limit !== '') {
+                    const lim = Math.floor(Number(params.limit));
+                    if (Number.isFinite(lim) && lim > 0) rawEnd = off + lim;
+                }
+            }
+        }
+        // Honor a bounded window expressed as start_line + line_count/count
+        // (a start line plus a number of lines to return). Without this the
+        // window would silently run from start_line all the way to EOF.
+        if (rawEnd === undefined || rawEnd === '') {
+            const rawCount: unknown = params?.line_count ?? params?.lineCount ?? params?.count;
+            if (rawCount !== undefined && rawCount !== '') {
+                const cnt = Math.floor(Number(rawCount));
+                const startNum = Number.isFinite(Number(rawStart)) ? Math.floor(Number(rawStart)) : 1;
+                if (Number.isFinite(cnt) && cnt > 0) {
+                    rawEnd = Math.max(startNum, 1) + cnt - 1;
+                }
+            }
+        }
+        const lineWindow = parseLineWindow(rawStart, rawEnd, params?.lines);
         let effectiveMode: ShowFileMode = 'full';
-        if (expandList.length > 0) {
+        if (lineWindow || rawMode === 'window') {
+            effectiveMode = 'window';
+        } else if (expandList.length > 0) {
             effectiveMode = 'symbols_expanded';
         } else if (rawMode === 'symbols' || rawMode === 'structure' || rawMode === 'definitions') {
             effectiveMode = 'symbols';
@@ -135,6 +276,7 @@ export const showFileTool: ToolDefinition = {
         // steer it toward grepping, SPARQL/architecture queries, symbols mode, or peeking.
         const forceRequested = params?.force === true || String(params?.force).toLowerCase() === 'true';
         if (effectiveMode === 'full' && env.sparseMode === true && !forceRequested) {
+            // Note: a line window is handled by its own path below and never reaches here.
             const LARGE_FILE_TOKEN_THRESHOLD = 8000;
             const approxBytes = typeof stat.size === 'number' ? stat.size : 0;
             const approxTokens = approxBytes > 0 ? Math.max(1, Math.ceil(approxBytes / 3.5)) : 0;
@@ -161,7 +303,7 @@ export const showFileTool: ToolDefinition = {
             const openDoc = vscode.workspace.textDocuments.find(d => d.uri.fsPath.toLowerCase() === resolution.uri.fsPath.toLowerCase());
             if (openDoc) {
                 const text = openDoc.getText();
-                const linesCount = text.split('\n').length;
+                const linesCount = splitLogicalLines(text).length;
                 const estTokens = Math.max(1, Math.ceil(text.length / 3.5));
                 return {
                     success: true,
@@ -171,14 +313,23 @@ export const showFileTool: ToolDefinition = {
 
             const contentBlock = await env.contextManager.readSpecificFiles([displayPath]);
             if (contentBlock) {
-                const closeTag = '</' + 'file>';
-                const openTagEnd = contentBlock.indexOf('>\n');
-                const closeTagIdx = contentBlock.lastIndexOf(closeTag);
-                let plainText = contentBlock;
-                if (openTagEnd !== -1 && closeTagIdx > openTagEnd) {
-                    plainText = contentBlock.substring(openTagEnd + 2, closeTagIdx).replace(/\n$/, '');
+                // Strip a synthetic `<file path="...">` banner (if the context manager
+                // prepended one) so it is neither displayed nor counted as line 1.
+                // Only treat it as a banner when it is literally the first line.
+                let rawText = contentBlock;
+                const bannerMatch = new RegExp('^<' + 'file\\b[^>\\n]*>\\r?\\n').exec(contentBlock);
+                if (bannerMatch) {
+                    rawText = contentBlock.substring(bannerMatch[0].length);
                 }
-                const linesCount = plainText.split('\n').length;
+                const closeTag = '</' + 'file>';
+                const closeTagIdx = rawText.lastIndexOf(closeTag);
+                if (closeTagIdx !== -1) {
+                    rawText = rawText.substring(0, closeTagIdx);
+                }
+                const plainText = rawText.replace(/\r?\n$/, '');
+                // Count from the un-stripped rawText so a file ending in a blank line is
+                // not under-counted; the trailing-newline strip above only tidies the fence.
+                const linesCount = splitLogicalLines(rawText).length;
                 const estTokens = Math.max(1, Math.ceil(plainText.length / 3.5));
                 return {
                     success: true,
@@ -189,7 +340,7 @@ export const showFileTool: ToolDefinition = {
             try {
                 const bytes = await vscode.workspace.fs.readFile(resolution.uri);
                 const text = Buffer.from(bytes).toString('utf8');
-                const linesCount = text.split('\n').length;
+                const linesCount = splitLogicalLines(text).length;
                 const estTokens = Math.max(1, Math.ceil(text.length / 3.5));
                 return {
                     success: true,
@@ -200,12 +351,69 @@ export const showFileTool: ToolDefinition = {
             }
         }
 
+        if (effectiveMode === 'window') {
+            const totalFromDoc = await (async (): Promise<{ text: string } | null> => {
+                const openDoc = vscode.workspace.textDocuments.find(d => d.uri.fsPath.toLowerCase() === resolution.uri.fsPath.toLowerCase());
+                if (openDoc) return { text: openDoc.getText() };
+                const contentBlock = await env.contextManager.readSpecificFiles([displayPath]);
+                if (contentBlock) {
+                    // Strip a synthetic leading `<file path="...">` banner (if any) so its
+                    // line is never counted as line 1 of the real content.
+                    let inner = contentBlock;
+                    const bannerMatch = new RegExp('^<' + 'file\\b[^>\\n]*>\\r?\\n').exec(inner);
+                    if (bannerMatch) {
+                        inner = inner.substring(bannerMatch[0].length);
+                    }
+                    const closeTag = '</' + 'file>';
+                    const closeTagIdx = inner.lastIndexOf(closeTag);
+                    if (closeTagIdx !== -1) {
+                        // Do NOT strip the trailing newline: splitLogicalLines treats a
+                        // final newline as a terminator, so stripping first would collapse
+                        // a genuine trailing blank line (e.g. "a\n\n") and under-count by one.
+                        return { text: inner.substring(0, closeTagIdx) };
+                    }
+                    return { text: inner };
+                }
+                try {
+                    const bytes = await vscode.workspace.fs.readFile(resolution.uri);
+                    return { text: Buffer.from(bytes).toString('utf8') };
+                } catch {
+                    return null;
+                }
+            })();
+
+            if (!totalFromDoc) {
+                return { success: false, output: `❌ Failed to read '${displayPath}'.` };
+            }
+
+            const allLines = splitLogicalLines(totalFromDoc.text);
+            const totalLines = allLines.length;
+            const win = lineWindow ?? { start: 1, end: totalLines };
+            const startLine = Math.max(1, Math.min(win.start, totalLines));
+            const endLine = Math.max(startLine, Math.min(win.end, totalLines));
+            const slice = allLines.slice(startLine - 1, endLine);
+
+            // Prefix each line with its 1-based number so the window is self-locating.
+            const numbered = slice
+                .map((line, idx) => `${String(startLine + idx).padStart(5, ' ')}│ ${line}`)
+                .join('\n');
+            const shownCount = slice.length;
+            const estTokens = Math.max(1, Math.ceil(numbered.length / 3.5));
+            const rangeNote = `lines ${startLine}–${endLine} of ${totalLines}`;
+            return {
+                success: true,
+                output:
+                    `### 📄 FILE: \`${displayPath}\` (mode: window, ${rangeNote}, showing ${shownCount} line(s), ~${estTokens} tokens)\n` +
+                    wrapSafeCodeFence(numbered, ext)
+            };
+        }
+
         if (effectiveMode === 'symbols') {
             const definitions = await env.contextManager.extractDefinitions(resolution.uri);
             let totalLines = 0;
             try {
                 const doc = await vscode.workspace.openTextDocument(resolution.uri);
-                totalLines = doc.lineCount;
+                totalLines = splitLogicalLines(doc.getText()).length;
             } catch {}
 
             const noDefs = !definitions || definitions === '(No definitions found)' || definitions === '(No significant definitions found)';
@@ -257,7 +465,7 @@ export const showFileTool: ToolDefinition = {
 
         return {
             success: foundSymbols.length > 0 || missingSymbols.length === 0,
-            output: `### 🧩 FILE SYMBOLS + EXPANDED: \`${displayPath}\` (expanded: ${foundSymbols.join(', ') || 'none'}, ${document.lineCount} lines, ~${estTokens} tokens)\n${wrapSafeCodeFence(defsAndSymbols, ext)}${missingNote}`
+            output: `### 🧩 FILE SYMBOLS + EXPANDED: \`${displayPath}\` (expanded: ${foundSymbols.join(', ') || 'none'}, ${splitLogicalLines(document.getText()).length} lines, ~${estTokens} tokens)\n${wrapSafeCodeFence(defsAndSymbols, ext)}${missingNote}`
         };
     }
 };

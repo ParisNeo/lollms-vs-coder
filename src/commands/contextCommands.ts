@@ -5,6 +5,7 @@ import { Logger } from '../logger';
 import * as path from 'path';
 import { ChatPanel } from '../commands/chatPanel/chatPanel';
 import { AgentManager } from '../agentManager';
+import { ContextItem } from './contextStateProvider';
 
 export interface SavedContextSelection {
     version?: number;

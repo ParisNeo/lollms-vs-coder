@@ -24,6 +24,11 @@ export class SettingsPanel {
     modelName: '',
     ttiModelName: '',
     dreamModelName: '',
+    dreamMode: 'llm',
+    idleDreamMinutes: 30,
+    autoDream: false,
+    dreamSchedule: '01:00',
+    discussionDefaults: {} as any,
     architectModelName: '',
     judgeModelName: '',
     titlingModelName: '',
@@ -179,6 +184,12 @@ export class SettingsPanel {
     this._pendingConfig.modelName = config.get<string>('modelName') || '';
     this._pendingConfig.ttiModelName = config.get<string>('ttiModelName') || '';
     this._pendingConfig.dreamModelName = config.get<string>('dreamModelName') || '';
+    const memCfg = vscode.workspace.getConfiguration('lollmsVsCoder.memory');
+    this._pendingConfig.dreamMode = memCfg.get<string>('dreamMode') || 'llm';
+    this._pendingConfig.idleDreamMinutes = memCfg.get<number>('idleDreamMinutes') ?? 30;
+    this._pendingConfig.autoDream = memCfg.get<boolean>('autoDream') ?? false;
+    this._pendingConfig.dreamSchedule = memCfg.get<string>('dreamSchedule') || '01:00';
+    this._pendingConfig.discussionDefaults = config.get<any>('discussionDefaults') || {};
     this._pendingConfig.architectModelName = config.get<string>('architectModelName') || '';
     this._pendingConfig.judgeModelName = config.get<string>('judgeModelName') || '';
     this._pendingConfig.titlingModelName = config.get<string>('titlingModelName') || '';
@@ -639,6 +650,11 @@ export class SettingsPanel {
                   ['modelName', this._pendingConfig.modelName],
                   ['ttiModelName', this._pendingConfig.ttiModelName],
                   ['dreamModelName', this._pendingConfig.dreamModelName],
+                  ['memory.dreamMode', this._pendingConfig.dreamMode],
+                  ['memory.idleDreamMinutes', this._pendingConfig.idleDreamMinutes],
+                  ['memory.autoDream', this._pendingConfig.autoDream],
+                  ['memory.dreamSchedule', this._pendingConfig.dreamSchedule],
+                  ['discussionDefaults', this._pendingConfig.discussionDefaults],
                   ['architectModelName', this._pendingConfig.architectModelName],
                   ['judgeModelName', this._pendingConfig.judgeModelName],
                   ['titlingModelName', this._pendingConfig.titlingModelName],
@@ -907,6 +923,28 @@ export class SettingsPanel {
 
     const t = (key: string, def: string) => vscode.l10n.t({ message: def, key: key });
 
+    // Dream cycle template vars
+    const autoDream = config.autoDream ?? false;
+    const dreamMode = config.dreamMode || 'llm';
+    const dreamSchedule = config.dreamSchedule || '01:00';
+    const idleDreamMinutes = config.idleDreamMinutes ?? 30;
+    // Discussion defaults template vars
+    const dd = config.discussionDefaults || {};
+    const discProfileType = dd.profileType || 'vibe';
+    const discWorkerType = dd.workerType || 'worker';
+    const discLanguage = dd.language || 'english';
+    const discAutoApply = dd.autoApplyPatches ?? true;
+    const discAutoExecuteScouting = dd.autoExecuteScouting ?? true;
+    const discAutoExecuteCode = dd.autoExecuteCode ?? true;
+    const discRequireExplicitEndTag = dd.requireExplicitEndTag ?? true;
+    const discAutoMaxRounds = dd.autoMaxRounds ?? 12;
+    const discThinkingMode = dd.thinkingMode ?? false;
+    const discThinkingBudget = dd.thinkingBudget ?? 0;
+    const discFormatFullFile = dd.formatFullFile ?? true;
+    const discFormatInsert = dd.formatInsert ?? true;
+    const discFormatReplace = dd.formatReplace ?? true;
+    const discFormatDelete = dd.formatDelete ?? true;
+
     const stateData = {
       config: config,
       personalities: this._personalityManager.getPersonalities()
@@ -1088,6 +1126,8 @@ export class SettingsPanel {
               <button class="tab-link" onclick="openTab(event, 'TabGit')">🐙 Git</button>
               <button class="tab-link" onclick="openTab(event, 'TabPersonas')">🎭 Personas</button>
               <button class="tab-link" onclick="openTab(event, 'TabUi')">🎨 UI & Graph</button>
+              <button class="tab-link" onclick="openTab(event, 'TabDream')">💤 Dream Cycle</button>
+              <button class="tab-link" onclick="openTab(event, 'TabDiscussion')">💬 Discussion</button>
               <button class="tab-link" onclick="openTab(event, 'TabAdvanced')">⚙️ Advanced</button>
               <button class="tab-link" onclick="openTab(event, 'TabMaintenance')">🔧 Maintenance</button>
               <button class="tab-link" onclick="openTab(event, 'TabLog')">📋 Log</button>
@@ -1450,6 +1490,60 @@ export class SettingsPanel {
               <div class="checkbox-container"><input type="checkbox" id="showShells" ${showShells ? 'checked' : ''}><label for="showShells">Share Available Shells</label></div>
               <label for="systemCustomInfo">Additional Environment Context</label>
               <textarea id="systemCustomInfo" rows="3" placeholder="e.g. 'I am using Git Bash as my default terminal on Windows'">${systemCustomInfo}</textarea>
+            </div>
+
+            <div id="TabDream" class="tab-content">
+              <h2>💤 Dream Cycle</h2>
+              <p class="help-text">When the assistant is idle, it can "dream": consolidating memories, generating tags and related_to links between engrams. LLM-backed dreams use the Dream model to build semantic links; simple dreams only do graph maintenance (tags, pruning).</p>
+              <div class="checkbox-container">
+                <input type="checkbox" id="autoDream" ${autoDream ? 'checked' : ''}>
+                <label for="autoDream"><strong>Enable Automatic Dream Cycle:</strong> Run dream cycles automatically when the workspace is idle.</label>
+              </div>
+              <label for="dreamMode">Dream Mode</label>
+              <select id="dreamMode">
+                <option value="llm" ${dreamMode === 'llm' ? 'selected' : ''}>LLM-backed (semantic tags &amp; related_to links)</option>
+                <option value="simple" ${dreamMode === 'simple' ? 'selected' : ''}>Simple (graph maintenance only)</option>
+              </select>
+              <p class="help-text">LLM-backed dreams call the configured Dream model to infer semantic predicates and edges. Simple dreams are faster and only auto-tag / prune orphans.</p>
+              <label for="dreamSchedule">Scheduled Dream Time (HH:MM)</label>
+              <input type="text" id="dreamSchedule" value="${dreamSchedule}" placeholder="01:00" />
+              <p class="help-text">A daily dream at this 24h time. Leave autoDream on for this to fire.</p>
+              <label for="idleDreamMinutes">Idle Dream Interval (minutes)</label>
+              <input type="number" id="idleDreamMinutes" value="${idleDreamMinutes}" min="0" step="5" />
+              <p class="help-text">If the assistant has been idle (no activity) for this many minutes, an automatic dream is triggered. Set to 0 to disable idle-triggered dreams.</p>
+            </div>
+
+            <div id="TabDiscussion" class="tab-content">
+              <h2>💬 Discussion Defaults</h2>
+              <p class="help-text">These mirror the per-discussion settings. New discussions inherit these defaults. Existing discussions keep their own values unless changed in the discussion panel.</p>
+              <h3>Generation</h3>
+              <label for="discProfileType">Profile Type</label>
+              <select id="discProfileType">
+                <option value="vibe" ${discProfileType === 'vibe' ? 'selected' : ''}>Vibe Coding</option>
+                <option value="agentic" ${discProfileType === 'agentic' ? 'selected' : ''}>Agentic</option>
+              </select>
+              <label for="discWorkerType">Worker Type</label>
+              <select id="discWorkerType">
+                <option value="worker" ${discWorkerType === 'worker' ? 'selected' : ''}>Worker</option>
+                <option value="builder" ${discWorkerType === 'builder' ? 'selected' : ''}>Builder</option>
+              </select>
+              <label for="discLanguage">Language</label>
+              <input type="text" id="discLanguage" value="${discLanguage}" />
+              <div class="checkbox-container"><input type="checkbox" id="discAutoApply" ${discAutoApply ? 'checked' : ''}><label for="discAutoApply">Auto-Apply Patches</label></div>
+              <div class="checkbox-container"><input type="checkbox" id="discAutoExecuteScouting" ${discAutoExecuteScouting ? 'checked' : ''}><label for="discAutoExecuteScouting">Auto-Execute Scouting</label></div>
+              <div class="checkbox-container"><input type="checkbox" id="discAutoExecuteCode" ${discAutoExecuteCode ? 'checked' : ''}><label for="discAutoExecuteCode">Auto-Execute Code</label></div>
+              <div class="checkbox-container"><input type="checkbox" id="discRequireExplicitEndTag" ${discRequireExplicitEndTag ? 'checked' : ''}><label for="discRequireExplicitEndTag">Require Explicit End Tag</label></div>
+              <label for="discAutoMaxRounds">Auto-Mode Max Rounds</label>
+              <input type="number" id="discAutoMaxRounds" value="${discAutoMaxRounds}" min="1" max="100" />
+              <h3>Thinking</h3>
+              <div class="checkbox-container"><input type="checkbox" id="discThinkingMode" ${discThinkingMode ? 'checked' : ''}><label for="discThinkingMode">Thinking Mode</label></div>
+              <label for="discThinkingBudget">Thinking Budget (tokens)</label>
+              <input type="number" id="discThinkingBudget" value="${discThinkingBudget}" min="0" step="256" />
+              <h3>Formats</h3>
+              <div class="checkbox-container"><input type="checkbox" id="discFormatFullFile" ${discFormatFullFile ? 'checked' : ''}><label for="discFormatFullFile">Full File</label></div>
+              <div class="checkbox-container"><input type="checkbox" id="discFormatInsert" ${discFormatInsert ? 'checked' : ''}><label for="discFormatInsert">Insert</label></div>
+              <div class="checkbox-container"><input type="checkbox" id="discFormatReplace" ${discFormatReplace ? 'checked' : ''}><label for="discFormatReplace">Replace</label></div>
+              <div class="checkbox-container"><input type="checkbox" id="discFormatDelete" ${discFormatDelete ? 'checked' : ''}><label for="discFormatDelete">Delete</label></div>
             </div>
 
             <div id="TabAgent" class="tab-content">
@@ -2787,6 +2881,29 @@ export class SettingsPanel {
                     const el = document.getElementById(id);
                     if (el) values[key] = String(el.value).split(String.fromCharCode(10)).map(s => s.trim()).filter(Boolean);
                 });
+
+                // Dream cycle settings
+                const ad = document.getElementById('autoDream');
+                if (ad) values['autoDream'] = ad.checked;
+                const dm = document.getElementById('dreamMode');
+                if (dm) values['dreamMode'] = dm.value;
+                const ds = document.getElementById('dreamSchedule');
+                if (ds) values['dreamSchedule'] = ds.value;
+                const idm = document.getElementById('idleDreamMinutes');
+                if (idm) values['idleDreamMinutes'] = parseFloat(idm.value) || 0;
+
+                // Discussion defaults (mirror of per-discussion settings)
+                const pick = (id) => { const el = document.getElementById(id); return el ? el.value : undefined; };
+                const pickCb = (id) => { const el = document.getElementById(id); return el ? el.checked : undefined; };
+                const dd = {};
+                const strMap = { discProfileType: 'profileType', discWorkerType: 'workerType', discLanguage: 'language' };
+                Object.entries(strMap).forEach(([dom, key]) => { const v = pick(dom); if (v !== undefined) dd[key] = v; });
+                const cbMap = { discAutoApply: 'autoApplyPatches', discAutoExecuteScouting: 'autoExecuteScouting', discAutoExecuteCode: 'autoExecuteCode', discRequireExplicitEndTag: 'requireExplicitEndTag', discThinkingMode: 'thinkingMode', discFormatFullFile: 'formatFullFile', discFormatInsert: 'formatInsert', discFormatReplace: 'formatReplace', discFormatDelete: 'formatDelete' };
+                Object.entries(cbMap).forEach(([dom, key]) => { const v = pickCb(dom); if (v !== undefined) dd[key] = v; });
+                const amr = document.getElementById('discAutoMaxRounds'); if (amr) dd['autoMaxRounds'] = parseFloat(amr.value) || 0;
+                const tb = document.getElementById('discThinkingBudget'); if (tb) dd['thinkingBudget'] = parseFloat(tb.value) || 0;
+                values['discussionDefaults'] = dd;
+
                 return values;
             }
 

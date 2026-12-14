@@ -2374,23 +2374,7 @@ If you need to modify files, privilege using <unmute_files> to recover full cont
         });
 
         if (this._personalityManager) {
-            const allPersonalities = this._personalityManager.getPersonalities().map(p => ({
-                id: p.id,
-                name: p.name,
-                description: p.description,
-                icon: p.icon,
-                category: p.category,
-                author: p.author,
-                version: p.version,
-                tools: this._personalityManager?.getEffectiveTools(p.id) || [],
-                skills: this._personalityManager?.getEffectiveSkills(p.id) || []
-            }));
-
-            this._panel.webview.postMessage({
-                command: 'updatePersonalities',
-                personalities: allPersonalities,
-                currentPersonalityId: this._currentDiscussion.personalityId || 'default_coder'
-            });
+            this.postPersonalitiesUpdate();
         }
 
         this._panel.webview.postMessage({ 
@@ -2828,6 +2812,31 @@ private getPreviousTurnFiles(): Set<string> {
           return this._personalityManager.getPersonality(pId);
       }
       return null;
+  }
+
+  /**
+   * Pushes the current personality list to the webview selector. Extracted so
+   * the onDidChange subscription can re-push after the async disk load
+   * completes (otherwise the menu renders the empty-state fallback).
+   */
+  private postPersonalitiesUpdate(): void {
+      if (!this._personalityManager || !this._panel) return;
+      const allPersonalities = this._personalityManager.getPersonalities().map(p => ({
+          id: p.id,
+          name: p.name,
+          description: p.description,
+          icon: p.icon,
+          category: p.category,
+          author: p.author,
+          version: p.version,
+          tools: this._personalityManager?.getEffectiveTools(p.id) || [],
+          skills: this._personalityManager?.getEffectiveSkills(p.id) || []
+      }));
+      this._panel.webview.postMessage({
+          command: 'updatePersonalities',
+          personalities: allPersonalities,
+          currentPersonalityId: this._currentDiscussion?.personalityId || 'default_coder'
+      });
   }
 
   /**
@@ -6445,32 +6454,28 @@ The user has CONFIRMED and VALIDATED your plan.
             if (nativeToolCalls.length > 0) {
                 // Assign unique, strictly-ascending indices ABOVE any tag-derived index so
                 // multiple native calls never collide with each other or with parsed tags.
+                // Native calls arrive OUT-OF-BAND (callback), not as text tags in the stream,
+                // so they have NO byte offset in the turn text.
                 const baseIndex = (discoveredActions.length > 0)
                     ? Math.max(...discoveredActions.map(a => a.index)) + 1
                     : scannableTurn.length + 1;
-                const synthBlocks: string[] = [];
                 nativeToolCalls.forEach((tc, i) => {
-                    const payload = JSON.stringify({ name: tc.name, arguments: tc.arguments || {} });
+                    const safeName = String(tc.name || 'unknown_tool');
                     discoveredActions.push({
                         index: baseIndex + i,
                         tag: 'lollms_tool',
-                        params: payload,
-                        attrStr: ''
+                        params: JSON.stringify({ name: safeName, arguments: tc.arguments || {} }),
+                        // Carry `name="<tool>"` in attrStr so the pending spinner + the completed
+                        // card can display the REAL tool name (not the generic "lollms_tool"
+                        // wrapper). Without this every call looked identical and they appeared
+                        // to "collapse" into a single invocation.
+                        attrStr: `name="${safeName.replace(/"/g, '&quot;')}"`
                     });
-                    synthBlocks.push(`\n<lollms_tool>${payload}</lollms_tool>\n`);
                 });
-                // Make the REQUESTS visible: append synthesized blocks to the assistant buffer
-                // and push a sync so the renderer produces one card per native tool call.
-                if (synthBlocks.length > 0) {
-                    turnResponse += synthBlocks.join('');
-                    currentFullResponseBuffer = bufferBeforeTurn + turnResponse;
-                    fullResponse = currentFullResponseBuffer;
-                    this._panel.webview.postMessage({
-                        command: 'syncStreamBuffer',
-                        id: assistantMessageId,
-                        buffer: currentFullResponseBuffer
-                    });
-                }
+                // Visibility is delivered by the per-action pending→completed card that runs
+                // through the main execution loop (see the lollms_tool branch below). We do NOT
+                // inject synthesized <lollms_tool> tags here — that duplicated every call as a
+                // "request" card + a "completed" card, which read as one collapsed blob in the UI.
             }
 
             // -- Special-tag tool-call coercion ---------------------------------
@@ -6717,7 +6722,22 @@ The user has CONFIRMED and VALIDATED your plan.
                     // Inject a live "executing" card with a spinner BEFORE running the tool, then swap it
                     // for the completed (checkmark/cross) card once the tool returns.
                     const pendingBlockId = `pending-${aIdx}-${Math.random().toString(36).substring(7)}`;
-                    const pendingLabel = String(action.tag || 'tool').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' } as any)[c]);
+                    // For native tool calls the tag is the generic "lollms_tool" wrapper — surface the
+                    // REAL tool name parsed from attrStr (e.g. `name="grep_search"`), otherwise every
+                    // in-flight card looks identical and the calls appear to "collapse" into one.
+                    let pendingRawLabel = String(action.tag || 'tool');
+                    if (action.tag === 'lollms_tool') {
+                        const nameFromAttr = (action.attrStr || '').match(/\bname=["']([^"']+)["']/i)?.[1];
+                        if (nameFromAttr) {
+                            pendingRawLabel = nameFromAttr.trim();
+                        } else {
+                            try {
+                                const pj = JSON.parse(action.params || '{}');
+                                if (pj?.name) pendingRawLabel = String(pj.name);
+                            } catch { /* keep default */ }
+                        }
+                    }
+                    const pendingLabel = pendingRawLabel.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' } as any)[c]);
                     const pendingHtml = `\n\n<details open class="processing-block is-running" data-pending-id="${pendingBlockId}"><summary style="color:var(--vscode-charts-blue);"><span class="spinner" style="width:11px;height:11px;border-width:2px;margin-right:6px;border-color:currentColor;border-bottom-color:transparent;"></span> ${pendingLabel} �</summary><div class="processing-body" style="opacity:.6;">Executing�</div></details>\n\n`;
                     currentFullResponseBuffer += pendingHtml;
                     try { this._panel?.webview?.postMessage({ command: 'updateMessage', messageId: assistantMessageId, newContent: currentFullResponseBuffer, isFinal: false }); } catch {}
@@ -6766,11 +6786,33 @@ The user has CONFIRMED and VALIDATED your plan.
                                 currentPlan: (this.agentManager as any)?.currentPlan || null,
                                 sparseMode: this._discussionCapabilities?.sparseMode === true
                             };
+                            const rangeAttr = (names: string[]): string | undefined => {
+                                for (const n of names) {
+                                    const m = attrStr.match(new RegExp(`\\b${n}=["']([^"']+)["']`, 'i'));
+                                    if (m) return m[1].trim();
+                                }
+                                return undefined;
+                            };
+                            const fromVal = rangeAttr(['from', 'start_line', 'startLine', 'start']);
+                            const toVal = rangeAttr(['to', 'end_line', 'endLine', 'end']);
+                            const offsetVal = rangeAttr(['offset']);
+                            const limitVal = rangeAttr(['limit']);
+                            const linesVal = rangeAttr(['lines']);
+                            // `line_count`/`count` bound the window length; they were previously
+                            // dropped here, so window reads always ran start_line..EOF.
+                            const lineCountVal = rangeAttr(['line_count', 'lineCount', 'count']);
                             const sfRes = await showFileTool.execute({
                                 path: filePath,
                                 mode: modeVal,
                                 expanded_symbols: expandVal,
-                                force: forceVal
+                                force: forceVal,
+                                from: fromVal,
+                                to: toVal,
+                                offset: offsetVal,
+                                limit: limitVal,
+                                lines: linesVal,
+                                line_count: lineCountVal,
+                                count: lineCountVal
                             }, env as any, controller.signal);
                             toolResult = sfRes.output;
                             isSuccess = sfRes.success;
@@ -8044,8 +8086,45 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                             .replace(/<\/?(?:details|summary|svg|circle|path|div)\b[^>]*>/gi, '')
                             .trim();
                         blockWidgetHtml = `\n\n<details open class="processing-block"><summary style="${summaryColor}"><i class="codicon codicon-graph"></i> ${isSuccess ? 'Architecture Query (SPARQL)' : 'SPARQL Query Failed'}</summary><div class="processing-body">\`\`\`sparql\n${sparql}\n\`\`\`\n\n**Result:**\n${safeToolResult}\n</div></details>\n\n`;
-                    } else if (action.tag === 'run_tests') {
-                        blockWidgetHtml = `\n\n<details open class="processing-block"><summary style="${summaryColor}"><i class="codicon codicon-beaker"></i> ${isSuccess ? 'Tests Passed' : 'Tests Failed'}: ${toolDisplayName}</summary><div class="processing-body">\n${safeToolResult}\n</div></details>\n\n`;
+                    } else if (action.tag === 'lollms_tool') {
+                        // Rich rendering for native/tag generic tool invocations: show the CALL
+                        // (tool name + arguments) alongside the OUTPUT, so the user can see what
+                        // was actually invoked — previously only the raw output was rendered,
+                        // making the call itself invisible in the transcript.
+                        let callName = toolDisplayName || 'tool';
+                        let callArgs: Record<string, any> = {};
+                        try {
+                            const pj = JSON.parse(action.params || '{}');
+                            if (pj?.name) callName = String(pj.name);
+                            if (pj?.arguments && typeof pj.arguments === 'object') callArgs = pj.arguments;
+                            else if (typeof pj?.arguments === 'string') {
+                                try { callArgs = JSON.parse(pj.arguments); } catch { callArgs = { _raw: pj.arguments }; }
+                            }
+                        } catch {
+                            const nameFromAttr = (action.attrStr || '').match(/\bname=["']([^"']+)["']/i)?.[1];
+                            if (nameFromAttr) callName = nameFromAttr.trim();
+                        }
+                        const escArg = (v: any) => String(v ?? '')
+                            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+                        // Render arguments as a compact key/value list; truncate each value to avoid wall-of-text.
+                        const argEntries = Object.entries(callArgs);
+                        let argsHtml = '';
+                        if (argEntries.length > 0) {
+                            const rows = argEntries.slice(0, 12).map(([k, v]) => {
+                                let valStr: string;
+                                if (typeof v === 'string') valStr = v;
+                                else if (v === null || v === undefined) valStr = String(v);
+                                else {
+                                    try { valStr = JSON.stringify(v); } catch { valStr = String(v); }
+                                }
+                                if (valStr.length > 400) valStr = valStr.slice(0, 400) + '…';
+                                return `<div style="margin:2px 0;"><span style="color:var(--vscode-symbolIcon-propertyForeground,#75beff);font-weight:600;">${escArg(k)}</span><span style="opacity:.65;">:</span> <span style="font-family:var(--vscode-editor-font-family,monospace);white-space:pre-wrap;word-break:break-word;">${escArg(valStr)}</span></div>`;
+                            }).join('');
+                            const more = argEntries.length > 12 ? `<div style="margin-top:4px;opacity:.7;"><em>… and ${argEntries.length - 12} more argument(s)</em></div>` : '';
+                            argsHtml = `<div style="margin-bottom:8px;padding:8px 10px;border-left:3px solid var(--vscode-charts-blue);background:rgba(0,122,204,0.06);border-radius:4px;font-size:12px;">${rows}${more}</div>`;
+                        }
+                        const callIcon = isSuccess ? 'codicon-tools' : 'codicon-error';
+                        blockWidgetHtml = `\n\n<details open class="processing-block"><summary style="${summaryColor}"><i class="codicon ${callIcon}"></i> ${isSuccess ? 'Tool Call' : 'Tool Call Failed'}: <strong>${escSummary(callName)}</strong></summary><div class="processing-body">\n${argsHtml}<div style="margin-top:6px;"><span style="font-weight:600;opacity:.85;">Output:</span></div>\n${safeToolResult}\n</div></details>\n\n`;
                     } else {
                         blockWidgetHtml = `\n\n<details open class="processing-block"><summary style="${summaryColor}"><i class="codicon codicon-tools"></i> ${headerPrefix}: ${safeToolDisplayName}</summary><div class="processing-body">**Output:**\n${safeToolResult}\n</div></details>
 

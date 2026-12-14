@@ -6,7 +6,8 @@ import {
     setCalculatingTokens,
     showProjectLoader,
     hideProjectLoader,
-    updateLoaderStatus
+    updateLoaderStatus,
+    openRawCodeModal
 } from './ui.js';
 const sanitizer = typeof DOMPurify === 'function' ? (DOMPurify as any)(window) : DOMPurify;
 import { 

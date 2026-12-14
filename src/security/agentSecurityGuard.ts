@@ -506,6 +506,10 @@ export class AgentSecurityGuard {
         workspaceRoots?: string[],
         guardOptions?: ExecutionGuardOptions
     ): { decision: 'allow' | 'confirm' | 'block'; reason: string; matchedLines: string[]; families?: SecurityGuardFamily[] } {
+        // Full-access mode: bypass the entire static script/content scan.
+        if (guardOptions?.allowAll) {
+            return { decision: 'allow', reason: 'Full access mode: script sandbox bypassed.', matchedLines: [] };
+        }
         if (!content) {
             return { decision: 'allow', reason: 'Empty script.', matchedLines: [], families: [] };
         }

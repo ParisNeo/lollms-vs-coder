@@ -140,20 +140,63 @@ export class AgentManager {
         this.setupDreamScheduler();
     }
 
+    private _lastActivityAt: number = Date.now();
+    private _lastDreamAt: number = 0;
+    private _dreamInFlight: boolean = false;
+
+    /** Marks the agent as active so the idle-dream scheduler resets its idle clock. */
+    public touchActivity() {
+        this._lastActivityAt = Date.now();
+    }
+
+    private async runDreamByMode() {
+        if (!this.projectMemoryManager || this._dreamInFlight) return;
+        const config = vscode.workspace.getConfiguration('lollmsVsCoder.memory');
+        const mode = config.get<string>('dreamMode') || 'simple';
+        this._dreamInFlight = true;
+        try {
+            Logger.info(`Genie: Starting ${mode === 'llm' ? 'LLM-backed' : 'simple'} Dream Cycle (idle-triggered).`);
+            if (mode === 'llm') {
+                await this.projectMemoryManager.performDreamCycleWithLLM();
+            } else {
+                await this.projectMemoryManager.performDreamCycle();
+            }
+            this._lastDreamAt = Date.now();
+        } catch (e) {
+            Logger.error('Idle Dream Cycle failed', e);
+        } finally {
+            this._dreamInFlight = false;
+            this._lastActivityAt = Date.now();
+        }
+    }
+
     private setupDreamScheduler() {
         setInterval(async () => {
             const config = vscode.workspace.getConfiguration('lollmsVsCoder.memory');
-            if (!config.get<boolean>('autoDream')) return;
+            const now = Date.now();
 
-            const dreamTime = config.get<string>('dreamSchedule') || "01:00";
-            const now = new Date();
-            const currentTime = `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`;
-
-            if (currentTime === dreamTime && this.projectMemoryManager) {
-                Logger.info("Genie: Starting scheduled Dream Cycle...");
-                await this.projectMemoryManager.performDreamCycle();
+            // 1) Idle auto-dream: fire when the agent has been quiet for N minutes.
+            if (config.get<boolean>('idleDreamEnabled', true) && !this.isActive && !this._dreamInFlight) {
+                const idleMinutes = config.get<number>('idleDreamMinutes', 30);
+                const idleMs = now - this._lastActivityAt;
+                const sinceLastDreamMs = now - this._lastDreamAt;
+                // Require a full idle window AND at least one idle window since the last dream.
+                if (idleMs >= idleMinutes * 60000 && sinceLastDreamMs >= idleMinutes * 60000) {
+                    await this.runDreamByMode();
+                    return;
+                }
             }
-        }, 60000); 
+
+            // 2) Scheduled clock-based dream (legacy, opt-in via autoDream).
+            if (config.get<boolean>('autoDream')) {
+                const dreamTime = config.get<string>('dreamSchedule') || '01:00';
+                const d = new Date(now);
+                const currentTime = `${d.getHours().toString().padStart(2, '0')}:${d.getMinutes().toString().padStart(2, '0')}`;
+                if (currentTime === dreamTime && !this._dreamInFlight) {
+                    await this.runDreamByMode();
+                }
+            }
+        }, 60000);
     }
 
     private async condenseObservations(model: string, signal: AbortSignal) {
@@ -694,6 +737,7 @@ const isEquipped = allEquipped.has(t.name);
         workspaceFolder: vscode.WorkspaceFolder,
         permissions: UserPermissions = { canExecute: true, canRead: true }
     ) {
+        this.touchActivity();
         const isDebugActive = discussion.capabilities?.debugMode || false;
         if (!this.processManager && (this.ui as any).processManager) {
             this.processManager = (this.ui as any).processManager;
@@ -2286,6 +2330,12 @@ Please provide a clear, concise final response to the user summarizing the outco
             return { allowed: true };
         }
 
+        // FULL ACCESS: the user pre-authorized every operation for this discussion —
+        // the __none__ "sandbox-only" folder restriction must not block file access.
+        if ((this.currentDiscussion as any)?.capabilities?.agentAllowAll === true) {
+            return { allowed: true };
+        }
+
         if (this.currentDiscussion.capabilities.selectedFolders.includes('__none__')) {
             if (filePath.startsWith('.lollms/sandbox')) return { allowed: true };
             return { allowed: false, message: "Permission Denied: Discussion is in Sandbox mode. AI can only access .lollms/sandbox." };
@@ -2407,7 +2457,7 @@ Please provide a clear, concise final response to the user summarizing the outco
      * policy are actually honored by {@link AgentSecurityGuard.analyzeShellCommand}.
      */
     public buildGuardOptions(): ExecutionGuardOptions {
-        const caps: any = this.currentDiscussion?.capabilities || {};
+        const caps: any = this.resolveCapabilities();
         const authorizedFamilies = Array.isArray(caps.agentAuthorizedFamilies)
             ? caps.agentAuthorizedFamilies
             : [];
@@ -2422,7 +2472,40 @@ Please provide a clear, concise final response to the user summarizing the outco
 
     /** True when the user has granted FULL ACCESS (allow-all) for this discussion. */
     public isFullAccessMode(): boolean {
-        return (this.currentDiscussion?.capabilities as any)?.agentAllowAll === true;
+        return (this.resolveCapabilities() as any)?.agentAllowAll === true;
+    }
+
+    /**
+     * Returns the authoritative capabilities for the active discussion.
+     * The in-memory `currentDiscussion` can be stale right after the user toggles
+     * the "Full access" checkbox (the webview posts a partial update that is
+     * persisted, but `currentDiscussion.capabilities` may not yet reflect it).
+     * Fall back to the persisted discussion from the DiscussionManager so that
+     * FULL-ACCESS reliably disables the sandbox on the very next tool call.
+     */
+    private resolveCapabilities(): any {
+        const memCaps = (this.currentDiscussion?.capabilities as any) || {};
+        let persistedCaps: any = undefined;
+        try {
+            const dm: any = this.discussionManager;
+            const id = this.currentDiscussion?.id;
+            const persisted =
+                (id && (dm?.getDiscussion?.(id) || dm?.getById?.(id) || dm?.find?.(id))) ||
+                dm?.getCurrentDiscussion?.() ||
+                dm?.currentDiscussion;
+            if (persisted?.capabilities) persistedCaps = persisted.capabilities;
+        } catch {
+            /* ignore — fall back to in-memory caps */
+        }
+        if (!persistedCaps) return memCaps;
+
+        // FULL-ACCESS is a deliberate escalation: if EITHER the in-memory or the
+        // persisted caps grant it, honor it. This prevents a stale in-memory
+        // snapshot (taken before the user ticked the box) from re-disabling the
+        // sandbox on the next tool call.
+        const allowAll =
+            memCaps.agentAllowAll === true || persistedCaps.agentAllowAll === true;
+        return { ...persistedCaps, ...memCaps, agentAllowAll: allowAll };
     }
 
     public syncSecurityHudState(): void {
@@ -2629,11 +2712,22 @@ ${checkpointOpt}
     }
 
     private async checkGlobalPermission(tool: ToolDefinition, params?: any): Promise<{ allowed: boolean, message?: string }> {
+        // FULL ACCESS: complete sandbox bypass for every tool/permission group.
+        if (this.isFullAccessMode()) {
+            return { allowed: true };
+        }
         // FULL ACCESS: the user pre-authorized every execution for this discussion.
         // Bypass the entire sandbox for shell/code-execution tools (execute_command,
         // execute_python_script, run_file) — no settings gate, no boundary/path checks,
         // no confirmation prompt.
-        if (this.isFullAccessMode() && tool.permissionGroup === 'shell_execution') {
+        // FULL ACCESS: the user pre-authorized every operation for this discussion.
+        // Bypass the entire sandbox for execution AND filesystem mutation tools —
+        // no settings gate, no boundary/path checks, no confirmation prompt.
+        if (this.isFullAccessMode() &&
+            (tool.permissionGroup === 'shell_execution' ||
+             tool.permissionGroup === 'filesystem_write' ||
+             tool.permissionGroup === 'filesystem_read' ||
+             ['run_file', 'execute_python_script', 'run_tests', 'delete_file', 'move_file', 'edit_code', 'generate_code', 'update_function'].includes(tool.name))) {
             return { allowed: true };
         }
         const pathCandidates: string[] = [];
@@ -3076,7 +3170,9 @@ ${checkpointOpt}
             const rq = isWin ? requestedRoot.toLowerCase() : requestedRoot;
             return rq === rr || rq.startsWith(rr + path.sep);
         });
-        if (!isWithinWorkspace) {
+        // Full access: the user pre-authorized every execution — never block on the
+        // workspace boundary. The sandbox is fully disabled in this mode.
+        if (!isWithinWorkspace && !this.isFullAccessMode()) {
             return { success: false, output: `🛑 SECURITY VIOLATION: Command working directory '${requestedRoot}' is outside the workspace.` };
         }
 

@@ -2525,7 +2525,7 @@ export const readFullFilePlugin: TagPlugin = {
 
 export const executeCodePlugin: TagPlugin = {
     id: 'execute_code',
-    tagPattern: /<execute_code\b([^>]*?)>([\s\S]*?)(?:<\/execute_code>|(?=<details\b[^>]*class=["'][^"']*processing-block)|$)/gi,
+    tagPattern: /<(?:execute_code|execute_python_script)\b([^>]*?)>([\s\S]*?)(?:<\/execute_code>|<\/execute_python_script>|(?=<details\b[^>]*class=["'][^"']*processing-block)|$)/gi,
     render: (match, context) => {
         const attrStr = match[1] || '';
         const codeBody = (match[2] || '').trim();

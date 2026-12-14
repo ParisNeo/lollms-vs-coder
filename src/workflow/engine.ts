@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { Workflow, WorkflowNode, NodeExecutionContext } from './types';
 import { NODE_REGISTRY } from './nodes';
 import { LollmsAPI } from '../lollmsAPI';
+import { ChatMessage } from '../lollmsAPI';
 
 export class WorkflowEngine {
     constructor(private lollms: LollmsAPI) {}

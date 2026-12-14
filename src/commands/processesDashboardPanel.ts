@@ -5,8 +5,9 @@ import * as path from 'path';
 import { ProcessManager } from '../processManager';
 import { ChatPanel } from './chatPanel/chatPanel';
 import { getNonce } from './chatPanel/getNonce';
-import { PipelineManager, PipelineTask, SubAgentInfo } from '../pipelineManager';
-import { LollmsServices } from '../lollmsContext';
+import { PipelineManager } from '../pipelineManager';
+import type { PipelineTask, SubAgentInfo } from '../pipelineManager';
+import type { LollmsServices } from '../lollmsContext';
 import { Logger } from '../logger';
 
 /** How long a finished/inactive process stays visible so it can be resumed without re-discovery. */
@@ -204,7 +205,7 @@ export class ProcessesDashboardPanel {
         );
 
         // Active first, then attention, then queued work, then most-recently-active.
-        const priority = (a: SerializedAgent) =>
+        const priority = (a: SerializedAgent): number =>
             a.isGenerating ? 3 :
             a.needsAttention ? 2 :
             a.tasks.some(t => t.status === 'running' || t.status === 'pending') ? 1 : 0;
@@ -376,6 +377,7 @@ export class ProcessesDashboardPanel {
         }
     }
 
+
     private _getHtmlForWebview(): string {
         const nonce = getNonce();
         const htmlPath = path.join(this._extensionUri.fsPath, 'out', 'webview', 'processesMonitor.html');
@@ -390,6 +392,7 @@ export class ProcessesDashboardPanel {
             .replace(/\{\{cspSource\}\}/g, this._panel.webview.cspSource)
             .replace(/\{\{nonce\}\}/g, nonce);
     }
+
 
     private _buildFallbackHtml(): string {
         return [

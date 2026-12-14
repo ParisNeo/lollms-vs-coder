@@ -2219,15 +2219,25 @@ export class BadgesBinder {
         const menu = wrapper.querySelector('#personality-menu') as HTMLElement;
         if (!badge || !menu) return;
 
-        const effectivePersonalities = (personalities && personalities.length > 0)
-            ? personalities
-            : [
-                { id: 'default_coder', name: 'Lollms Coder (Default)', category: 'Software Engineering', description: 'Elite Software Engineer & Architect' },
-                { id: 'senior_architect', name: 'Senior Architect', category: 'Architecture & Design', description: 'Focuses on system design and modularity' },
-                { id: 'minimalist_coder', name: 'Minimalist Coder', category: 'Software Engineering', description: 'Code-first solutions with minimal prose' }
-              ];
+        const FALLBACK_PERSONALITIES = [
+            { id: 'default_coder', name: 'Lollms Coder (Default)', category: 'Software Engineering', description: 'Elite Software Engineer & Architect' },
+            { id: 'senior_architect', name: 'Senior Architect', category: 'Architecture & Design', description: 'Focuses on system design and modularity' },
+            { id: 'minimalist_coder', name: 'Minimalist Coder', category: 'Software Engineering', description: 'Code-first solutions with minimal prose' }
+        ];
+
+        // Resolve the persona list LIVE at render time. The badge may bind BEFORE the
+        // 'updatePersonalities' message arrives; capturing the list once would freeze the
+        // fallback entries and permanently hide every personality loaded from disk.
+        const resolvePersonalities = (): any[] => {
+            const live = (state as any).personalities;
+            if (Array.isArray(live) && live.length > 0) return live;
+            if (personalities && personalities.length > 0) return personalities;
+            return FALLBACK_PERSONALITIES;
+        };
 
         const renderMenu = (filter: string = '') => {
+            const liveCurrentId = (state as any).currentPersonalityId || currentId;
+            const effectivePersonalities = resolvePersonalities();
             const cleanFilter = filter.toLowerCase().trim();
             const filtered = cleanFilter
                 ? effectivePersonalities.filter(p => (p.name || '').toLowerCase().includes(cleanFilter) || (p.category || '').toLowerCase().includes(cleanFilter) || (p.description || '').toLowerCase().includes(cleanFilter))
@@ -2254,7 +2264,7 @@ export class BadgesBinder {
                 categories.forEach((list, catName) => {
                     itemsHtml += `<div style="padding: 6px 12px 3px 12px; font-size: 9.5px; font-weight: 800; text-transform: uppercase; color: var(--vscode-charts-orange); opacity: 0.85; background: rgba(0,0,0,0.15); display: flex; justify-content: space-between;"><span>${catName}</span><span style="opacity:0.6;">${list.length}</span></div>`;
                     list.forEach(p => {
-                        const isSel = p.id === currentId;
+                        const isSel = p.id === liveCurrentId;
                         const iconHtml = (p.icon && p.icon.startsWith('data:image/'))
                             ? `<img src="${p.icon}" style="width: 14px; height: 14px; border-radius: 2px; object-fit: contain; flex-shrink: 0;" />`
                             : `<span class="codicon ${isSel ? 'codicon-check' : 'codicon-account'}" style="color: ${isSel ? 'var(--vscode-charts-green)' : 'var(--vscode-charts-orange)'}; flex-shrink: 0;"></span>`;

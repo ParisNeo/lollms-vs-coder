@@ -1,7 +1,7 @@
 import { dom, vscode, state } from './dom.js';
 import { performSearch, navigateSearch, clearSearch } from './search.js';
 import { insertNewMessageEditor } from './messageRenderer.js';
-import { setGeneratingState, updateBadges, openImageEditor, renderPendingImages, renderWorkspaceMatrix, openRawCodeModal, setCalculatingTokens } from './ui.js';
+import { setGeneratingState, updateBadges, openImageEditor, renderPendingImages, renderWorkspaceMatrix, openRawCodeModal, setCalculatingTokens, renderWizardMatrix, openSovereignZoom, closeSovereignZoom } from './ui.js';
 import { isScrolledToBottom, scrollMessagesToBottom, parseAiderHunks, createFilePatternMatcher } from "./utils.js";
 
 export function initEventHandlers() {

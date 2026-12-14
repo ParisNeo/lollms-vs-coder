@@ -1,5 +1,8 @@
 
+import * as vscode from 'vscode';
 import * as path from 'path';
+import { ProjectMemoryManager } from '../projectMemoryManager';
+import { Logger } from '../logger';
 
 export class ProjectMemoryPanel {
     public static currentPanel: ProjectMemoryPanel | undefined;

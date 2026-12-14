@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import * as path from 'path';
 import { LollmsServices } from '../lollmsContext';
 import { SettingsPanel } from '../commands/configView';
 import { HelpPanel } from '../commands/helpPanel';

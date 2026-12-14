@@ -1,7 +1,10 @@
 import * as vscode from 'vscode';
+import * as path from 'path';
 import { LollmsServices } from '../lollmsContext';
 import { SkillEditorPanel } from '../commands/skillEditorPanel';
 import { Skill } from '../skillsManager';
+import { ChatPanel } from '../commands/chatPanel/chatPanel';
+import { SkillsManagerPanel } from '../commands/skillsManagerPanel';
 
 export function registerSkillsCommands(context: vscode.ExtensionContext, services: LollmsServices) {
     

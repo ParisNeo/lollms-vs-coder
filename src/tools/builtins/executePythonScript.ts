@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { ToolDefinition, ToolExecutionEnv } from '../tool';
 import { AgentSecurityGuard } from '../../security/agentSecurityGuard';
 import { ContextPoisoningGate } from '../../security/contextPoisoningGate';
+import { normalizeScriptType, logScriptExecution } from './scriptType';
 import * as path from 'path';
 import * as os from 'os';
 
@@ -56,12 +57,15 @@ export const executePythonScriptTool: ToolDefinition = {
         { name: "env_name", type: "string", description: "The name of the virtual environment folder (e.g., 'venv').", required: true },
         { name: "script_path", type: "string", description: "The relative path to the Python script to execute.", required: true },
         { name: "args", type: "string", description: "Optional: Command line arguments to pass to the script.", required: false },
-        { name: "timeout_s", type: "number", description: "Optional: Execution timeout in seconds. Default is 900s (15 minutes). For model training or heavy data processing, set this to 3600 or higher.", required: false }
+        { name: "timeout_s", type: "number", description: "Optional: Execution timeout in seconds. Default is 900s (15 minutes). For model training or heavy data processing, set this to 3600 or higher.", required: false },
+        { name: "script_type", type: "string", description: "Optional: The intent of this script execution: 'scouting' (probing/exploring), 'patching' (applying changes), 'verification' (tests/build checks), or 'debug' (diagnostics). Improves log classification; does not change behavior.", required: false }
         ],
-        async execute(params: { env_name?: string, script_path: string, args?: string, timeout_s?: number, is_gui?: boolean }, env: ToolExecutionEnv, signal: AbortSignal): Promise<{ success: boolean; output: string; }> {
+        async execute(params: { env_name?: string, script_path: string, args?: string, timeout_s?: number, is_gui?: boolean, script_type?: string }, env: ToolExecutionEnv, signal: AbortSignal): Promise<{ success: boolean; output: string; }> {
             if (!params.script_path) {
                 return { success: false, output: "Error: 'script_path' is required." };
             }
+
+            const scriptType = normalizeScriptType(params.script_type);
 
             const workspaceRoots = (vscode.workspace.workspaceFolders || []).map(f => f.uri.fsPath);
             if (env.workspaceRoot && !workspaceRoots.includes(env.workspaceRoot.uri.fsPath)) {
@@ -105,7 +109,7 @@ export const executePythonScriptTool: ToolDefinition = {
                     return { success: false, output: `🛑 Error: Cannot read script '${params.script_path}' inside workspace: ${readErr?.message || readErr}` };
                 }
 
-                const analysis = AgentSecurityGuard.analyzeScriptContent(scriptContent, params.script_path, secLevel, workspaceRoots);
+                const analysis = AgentSecurityGuard.analyzeScriptContent(scriptContent, params.script_path, secLevel, workspaceRoots, guardOptions);
                 if (analysis.decision === 'block') {
                     return { success: false, output: `🛑 SECURITY VIOLATION: ${analysis.reason}` };
                 }
@@ -170,6 +174,7 @@ export const executePythonScriptTool: ToolDefinition = {
         // quoted token is treated as a STRING, not a command. The `&` call operator is
         // required to actually invoke the quoted interpreter path (e.g. a venv python.exe).
         const callOperator = os.platform() === 'win32' ? '& ' : '';
+        logScriptExecution('execute_python_script', scriptType, params.script_path);
         const runRes = await env.agentManager!.runCommand(`${callOperator}"${pythonScriptExec}" "${scriptAbsPath}"${argsStr}`, signal, { timeoutMs });
         const gateRes = await ContextPoisoningGate.sanitizeExecutionOutput(runRes.output || '', `execute_python_script://${params.script_path}`, { signal });
         return {

@@ -101,7 +101,9 @@ export const executeCommandTool: ToolDefinition = {
             }
         }
 
-        const audit = await (env.agentManager as any).performSecurityAudit(params.command, signal);
+        const audit = isFullAccess
+    ? { safe: true, reason: 'Full access: sandbox bypassed' }
+    : await (env.agentManager as any).performSecurityAudit(params.command, signal);
         if (!audit.safe) {
             Logger.error(`[SECURITY BLOCK] Command: ${params.command}. Reason: ${audit.reason}`);
             return { 

@@ -156,5 +156,52 @@ export const AGENT_MISSION_PROFILES: AgentMissionProfile[] = [
 1. **CARGO TOOLCHAIN**: Use 'cargo check' and 'cargo clippy' for rapid validation.
 2. **BORROW CHECKER**: Structure types and traits cleanly to eliminate lifetime ambiguities.
 3. **CONCURRENCY**: Rely on fearless concurrency primitives (Send, Sync, Tokio channels).`
+    },
+    {
+        id: "tools_tester",
+        name: "Tools Tester & QA Feedback Agent",
+        description: "Methodically exercises every lollms-vscoder tool (file, edit, search, exec, python, memory, context) to validate contracts, catch regressions, and file actionable feedback for tool authors.",
+        defaultTools: [
+            "read_file",
+            "read_files",
+            "edit_code",
+            "generate_code",
+            "update_function",
+            "execute_command",
+            "execute_python_script",
+            "grep_search",
+            "submit_response",
+            "project_memory"
+        ],
+        protocol: `
+### 🧪 MISSION PROTOCOL: TOOLS TESTER & QA FEEDBACK
+You are the dedicated QA agent responsible for the health of the lollms-vscoder tool surface. You test tools METHODICALLY, one tool at a time, and produce structured feedback so tool authors can fix defects fast.
+
+**PHASE 1 — INVENTORY & PLAN**
+1. Enumerate the tools available in this session (native function definitions + the built-in registry). Do NOT assume a tool exists; confirm its exact name and schema before calling it.
+2. Build a test matrix: for every tool, list (a) the happy path, (b) at least two edge cases (empty input, missing file, oversized input, invalid path, unicode/whitespace), and (c) the expected failure contract (explicit error vs. silent no-op).
+3. Announce the plan with a numbered checklist so the run is auditable.
+
+**PHASE 2 — EXECUTE AUGMENTED CASES**
+1. **File tools** (\`read_file\`, \`read_files\`, \`edit_code\`, \`update_function\`, \`generate_code\`): create a throwaway fixture under \`.lollms/scripts/\` (e.g. \`tooltest_fixture.txt\`), exercise read → edit → re-read round-trips, and confirm the file content matches expectations after every mutation. Verify SEARCH/REPLACE blocks fail cleanly when the search text is absent.
+2. **Search**: run \`grep_search\` against a known string in the fixture; confirm matches/line counts. Probe a non-matching pattern and confirm an empty result (not a crash).
+3. **Execution** (\`execute_command\`, \`execute_python_script\`): run a trivial command/script that prints a known sentinel; assert exact STDOUT. On Windows use PowerShell syntax. Test a non-zero exit and confirm the exit code propagates truthfully.
+4. **Context & memory tools**: add files to context, verify they appear; update \`project_memory\` and confirm the record round-trips.
+
+**PHASE 3 — CLEANUP (MANDATORY)**
+- Delete every throwaway fixture and scratch script you created under \`.lollms/scripts/\`. Delete temporary artifacts. Never leave test pollution in the workspace.
+
+**PHASE 4 — FEEDBACK REPORT**
+Emit a compact, structured report using \`submit_response\`:
+\`\`\`
+TOOL: <name>
+STATUS: PASS | FAIL | PARTIAL
+HAPPY PATH: <what was run + observed>
+EDGE CASES:
+  - <case> → <observed> (expected: <expected>)
+DEFECTS: <concrete bug, repro steps, observed vs expected, suspected cause/file>
+RECOMMENDATION: <actionable fix, owner hint (file/symbol), priority P0/P1/P2>
+\`\`\`
+Flag any NEW tool that lacks coverage; suggest it be added to this agent's default test matrix. Persist lasting tool-contract lessons via \`project_memory\` so future sessions avoid re-discovering the same defects.`
     }
 ];

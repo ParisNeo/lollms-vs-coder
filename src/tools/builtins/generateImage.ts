@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import * as path from 'path';
 import { ToolDefinition, ToolExecutionEnv } from '../tool';
 
 export const generateImageTool: ToolDefinition = {

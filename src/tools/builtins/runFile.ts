@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { ToolDefinition, ToolExecutionEnv } from '../tool';
 import { AgentSecurityGuard } from '../../security/agentSecurityGuard';
 import { ContextPoisoningGate } from '../../security/contextPoisoningGate';
+import { normalizeScriptType, logScriptExecution } from './scriptType';
 import * as path from 'path';
 
 export const runFileTool: ToolDefinition = {
@@ -13,9 +14,11 @@ export const runFileTool: ToolDefinition = {
     parameters:[
         { name: "file_path", type: "string", description: "Relative path to the file to execute.", required: true },
         { name: "args", type: "string", description: "Optional command line arguments to pass to the script.", required: false },
-        { name: "timeout_s", type: "number", description: "Optional: Execution timeout in seconds. Default is 900s (15 minutes). For training scripts, set to 3600+.", required: false }
+        { name: "timeout_s", type: "number", description: "Optional: Execution timeout in seconds. Default is 900s (15 minutes). For training scripts, set to 3600+.", required: false },
+        { name: "script_type", type: "string", description: "Optional: The intent of this execution: 'scouting' (probing/exploring), 'patching' (applying changes), 'verification' (tests/build checks), or 'debug' (diagnostics). Improves log classification; does not change behavior.", required: false }
         ],
-        async execute(params: { file_path: string, args?: string, timeout_s?: number }, env: ToolExecutionEnv, signal: AbortSignal): Promise<{ success: boolean; output: string; }> {
+        async execute(params: { file_path: string, args?: string, timeout_s?: number, script_type?: string }, env: ToolExecutionEnv, signal: AbortSignal): Promise<{ success: boolean; output: string; }> {
+        const scriptType = normalizeScriptType(params.script_type);
         if (!env.workspaceRoot) {
             return { success: false, output: "Error: No active workspace folder." };
         }
@@ -132,6 +135,7 @@ export const runFileTool: ToolDefinition = {
                 break;
         }
         const timeoutMs = params.timeout_s ? params.timeout_s * 1000 : 900000; // 15 minute default
+        logScriptExecution('run_file', scriptType, filePath);
         const runRes = await env.agentManager.runCommand(command, signal, { timeoutMs });
         const gateRes = await ContextPoisoningGate.sanitizeExecutionOutput(runRes.output || '', `run_file://${filePath}`, { signal });
         return {

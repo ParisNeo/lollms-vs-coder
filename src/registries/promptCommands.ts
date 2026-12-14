@@ -8,6 +8,7 @@ import { CustomActionModal } from '../commands/customActionModal';
 import { stripThinkingTags, getProcessedSystemPrompt, applySearchReplace } from '../utils';
 import { Logger } from '../logger';
 import { AgentManager } from '../agentManager';
+import { ChatMessage } from '../lollmsAPI';
 
 export function registerPromptCommands(context: vscode.ExtensionContext, services: LollmsServices) {
     context.subscriptions.push(vscode.commands.registerCommand('lollms-vs-coder.saveMessageAsPrompt', async (content: string) => {

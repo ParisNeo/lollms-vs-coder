@@ -4,530 +4,962 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src {{cspSource}} 'unsafe-inline'; script-src 'nonce-{{nonce}}'; img-src {{cspSource}} data:;">
-<title>Sovereign Processes Monitor</title>
+<title>Processes Monitor</title>
 <style>
-:root {
-  --agent-sky: #4aa3ff;
-  --agent-green: #4ccb6f;
-  --agent-orange: #e08a2e;
-  --agent-red: #e05252;
-  --agent-purple: #b57bff;
-  --agent-pending: #6b7280;
-}
-body {
-  font-family: var(--vscode-font-family, sans-serif);
-  background: radial-gradient(circle at 20% 0%, rgba(74,163,255,0.08), transparent 45%),
-              radial-gradient(circle at 80% 100%, rgba(181,123,255,0.06), transparent 45%),
-              var(--vscode-editor-background);
-  color: var(--vscode-editor-foreground);
-  margin: 0; padding: 0; min-height: 100vh; overflow: hidden;
-}
-header {
-  display: flex; align-items: center; justify-content: space-between;
-  padding: 12px 22px; border-bottom: 1px solid var(--vscode-widget-border);
-  background: linear-gradient(90deg, rgba(74,163,255,0.06), transparent);
-}
-header h1 { margin: 0; font-size: 15px; font-weight: 800; letter-spacing: 0.4px; display: flex; align-items: center; gap: 10px; }
-header .subtitle { font-size: 11px; opacity: 0.65; font-weight: 400; margin-left: 10px; }
-header .toolbar { display: flex; gap: 8px; align-items: center; }
-button {
-  background: var(--vscode-button-background); color: var(--vscode-button-foreground);
-  border: none; border-radius: 5px; padding: 5px 12px; font-size: 11px; font-weight: 600; cursor: pointer;
-}
-button:hover { background: var(--vscode-button-hoverBackground); }
-button.secondary { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); }
+  :root {
+    --bg: #14121a;
+    --bg-elev: #1c1922;
+    --node-bg: #221e2c;
+    --node-border: #3a3348;
+    --text: #e8e3f0;
+    --text-dim: #a49bb8;
+    --accent: #8b7be8;
+    --green: #4ec9a0;
+    --red: #e06c75;
+    --amber: #e5c07b;
+    --blue: #61afef;
+    --font: var(--vscode-font-family, "Segoe UI", system-ui, sans-serif);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font);
+    overflow: hidden;
+    height: 100vh;
+    width: 100vw;
+  }
+  #toolbar {
+    position: fixed;
+    top: 12px;
+    left: 12px;
+    right: 12px;
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    z-index: 20;
+    pointer-events: none;
+  }
+  #toolbar button {
+    pointer-events: auto;
+    background: rgba(40, 34, 52, 0.9);
+    border: 1px solid var(--node-border);
+    color: var(--text);
+    padding: 7px 13px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 12px;
+    font-family: var(--font);
+    transition: background 0.15s, border-color 0.15s;
+    backdrop-filter: blur(6px);
+  }
+  #toolbar button:hover {
+    background: rgba(60, 52, 78, 0.95);
+    border-color: var(--accent);
+  }
+  #toolbar .spacer { flex: 1; }
+  #stage {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    cursor: grab;
+    background:
+      radial-gradient(circle at 50% 50%, rgba(139,123,232,0.05), transparent 70%),
+      linear-gradient(0deg, rgba(255,255,255,0.015) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255,255,255,0.015) 1px, transparent 1px);
+    background-size: auto, 40px 40px, 40px 40px;
+    background-position: 0 0, 0 0, 0 0;
+  }
+  #stage.panning { cursor: grabbing; }
+  #canvas {
+    position: absolute;
+    top: 0;
+    left: 0;
+    transform-origin: 0 0;
+    will-change: transform;
+  }
+  #empty-state {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-dim);
+    gap: 10px;
+    pointer-events: none;
+    transition: opacity 0.3s;
+  }
+  #empty-state.hidden { opacity: 0; }
+  #empty-state .big { font-size: 42px; opacity: 0.5; }
+  #empty-state .msg { font-size: 14px; }
 
-#stage {
-  position: relative; width: 100%; height: calc(100vh - 52px);
-  overflow: auto; padding: 22px; box-sizing: border-box;
-}
-#agent-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 18px; }
+  /* ---------- Agent node ---------- */
+  .agent-node {
+    position: absolute;
+    width: 76px;
+    height: 76px;
+    border-radius: 50%;
+    background: var(--node-bg);
+    border: 2px solid var(--node-border);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: box-shadow 0.25s, border-color 0.25s, transform 0.15s;
+    user-select: none;
+    box-shadow: 0 4px 18px rgba(0,0,0,0.45);
+  }
+  .agent-node:hover { transform: scale(1.08); z-index: 5; }
+  .agent-node .icon {
+    width: 34px;
+    height: 34px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #fff;
+  }
+  .agent-node .icon svg { width: 34px; height: 34px; }
+  .agent-node .label {
+    position: absolute;
+    top: calc(100% + 8px);
+    left: 50%;
+    transform: translateX(-50%);
+    white-space: nowrap;
+    font-size: 11px;
+    color: var(--text);
+    text-align: center;
+    max-width: 150px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    pointer-events: none;
+  }
+  .agent-node .status-dot {
+    position: absolute;
+    bottom: 4px;
+    right: 4px;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    border: 2px solid var(--bg);
+  }
+  .agent-node .badge {
+    position: absolute;
+    top: -4px;
+    right: -4px;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 4px;
+    border-radius: 9px;
+    background: var(--accent);
+    color: #fff;
+    font-size: 10px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 2px solid var(--bg);
+  }
+  /* Ring pulse for generating */
+  .agent-node.state-generating { border-color: var(--green); }
+  .agent-node.state-generating::before {
+    content: "";
+    position: absolute;
+    inset: -4px;
+    border-radius: 50%;
+    border: 2px solid var(--green);
+    animation: ringPulse 1.6s ease-out infinite;
+    opacity: 0;
+  }
+  @keyframes ringPulse {
+    0% { transform: scale(1); opacity: 0.8; }
+    100% { transform: scale(1.5); opacity: 0; }
+  }
+  .agent-node.state-generating .icon { animation: bob 2s ease-in-out infinite; }
+  @keyframes bob {
+    0%, 100% { transform: translateY(0); }
+    50% { transform: translateY(-3px); }
+  }
+  .agent-node.state-attention { border-color: var(--amber); }
+  .agent-node.state-attention::before {
+    content: "";
+    position: absolute;
+    inset: -4px;
+    border-radius: 50%;
+    border: 2px solid var(--amber);
+    animation: ringPulse 1.2s ease-out infinite;
+    opacity: 0;
+  }
+  .agent-node.state-pending { border-color: var(--blue); }
+  .agent-node.state-idle { border-color: var(--node-border); opacity: 0.85; }
+  .agent-node.state-error { border-color: var(--red); }
 
-/* ─── AGENT CARD ─────────────────────────────────────────── */
-.agent-card {
-  position: relative;
-  background: linear-gradient(135deg, rgba(255,255,255,0.02), transparent 60%),
-              var(--vscode-editorWidget-background);
-  border: 1px solid var(--vscode-widget-border);
-  border-radius: 14px; padding: 16px; cursor: pointer;
-  transition: transform 0.15s ease, border-color 0.2s ease, box-shadow 0.25s ease;
-  user-select: none;
-}
-.agent-card:hover {
-  border-color: var(--agent-sky); transform: translateY(-2px);
-  box-shadow: 0 8px 30px rgba(0,0,0,0.35), 0 0 0 1px rgba(74,163,255,0.25);
-}
-.agent-card.expanded { grid-column: span 2; }
-.agent-header { display: flex; align-items: center; gap: 14px; }
+  /* ---------- Edge ---------- */
+  .edge {
+    position: absolute;
+    height: 2px;
+    background: linear-gradient(90deg, rgba(139,123,232,0.15), rgba(139,123,232,0.55), rgba(139,123,232,0.15));
+    transform-origin: 0 50%;
+    pointer-events: none;
+  }
+  .edge.flowing::after {
+    content: "";
+    position: absolute;
+    top: -2px;
+    left: 0;
+    width: 8px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 8px var(--accent);
+    animation: flowDash 2.2s linear infinite;
+  }
+  @keyframes flowDash {
+    0% { left: 0; opacity: 0; }
+    15% { opacity: 1; }
+    85% { opacity: 1; }
+    100% { left: 100%; opacity: 0; }
+  }
 
-/* ─── ANIMATED SVG AGENT BLOB ───────────────────────────── */
-.agent-blob { width: 56px; height: 56px; flex-shrink: 0; position: relative; }
-.agent-blob svg { width: 100%; height: 100%; overflow: visible; }
-.agent-blob .blob-core { transform-origin: center; animation: breathe 2.6s ease-in-out infinite; }
-.agent-blob.idle .blob-core { animation: breathe-slow 5s ease-in-out infinite; }
-.agent-blob .ring { fill: none; stroke: currentColor; stroke-width: 1.4; opacity: 0.35; transform-origin: center; animation: pulse-ring 2.6s ease-out infinite; }
-.agent-blob .ring2 { animation-delay: 1.3s; }
-.agent-blob .particle { transform-origin: center; animation: orbit 6s linear infinite; }
-@keyframes breathe { 0%,100% { transform: scale(0.94); } 50% { transform: scale(1.06); } }
-@keyframes breathe-slow { 0%,100% { transform: scale(0.97); opacity: 0.85; } 50% { transform: scale(1.03); opacity: 1; } }
-@keyframes pulse-ring { 0% { transform: scale(0.8); opacity: 0.5; } 100% { transform: scale(1.6); opacity: 0; } }
-@keyframes orbit { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+  /* ---------- Legend ---------- */
+  #legend {
+    position: fixed;
+    bottom: 14px;
+    left: 14px;
+    display: flex;
+    gap: 14px;
+    background: rgba(28, 25, 34, 0.85);
+    border: 1px solid var(--node-border);
+    border-radius: 10px;
+    padding: 8px 14px;
+    font-size: 11px;
+    color: var(--text-dim);
+    z-index: 20;
+    backdrop-filter: blur(6px);
+    pointer-events: none;
+  }
+  #legend span { display: flex; align-items: center; gap: 5px; }
+  #legend i { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+  #zoom-readout {
+    position: fixed;
+    bottom: 14px;
+    right: 14px;
+    background: rgba(28, 25, 34, 0.85);
+    border: 1px solid var(--node-border);
+    border-radius: 8px;
+    padding: 6px 12px;
+    font-size: 11px;
+    color: var(--text-dim);
+    z-index: 20;
+    backdrop-filter: blur(6px);
+    pointer-events: none;
+  }
 
-.agent-info { flex: 1; min-width: 0; }
-.agent-title { font-weight: 700; font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.agent-status-line {
-  font-size: 11px; opacity: 0.75; margin-top: 4px;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  display: flex; align-items: center; gap: 6px;
-}
-.agent-status-dot {
-  width: 7px; height: 7px; border-radius: 50%; background: var(--agent-green);
-  box-shadow: 0 0 6px var(--agent-green); flex-shrink: 0;
-  animation: dot-pulse 1.2s ease-in-out infinite;
-}
-.agent-status-dot.error { background: var(--agent-red); box-shadow: 0 0 6px var(--agent-red); animation: none; }
-.agent-status-dot.idle { background: var(--agent-pending); box-shadow: none; animation: none; }
-@keyframes dot-pulse { 0%,100% { opacity: 0.5; } 50% { opacity: 1; } }
+  /* ---------- Context menu ---------- */
+  #context-menu {
+    position: fixed;
+    display: none;
+    background: var(--bg-elev);
+    border: 1px solid var(--node-border);
+    border-radius: 10px;
+    padding: 6px;
+    min-width: 210px;
+    z-index: 100;
+    box-shadow: 0 8px 28px rgba(0,0,0,0.6);
+  }
+  #context-menu.open { display: block; }
+  #context-menu .cm-title {
+    padding: 6px 10px;
+    font-size: 11px;
+    color: var(--text-dim);
+    border-bottom: 1px solid var(--node-border);
+    margin-bottom: 4px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  #context-menu button {
+    display: block;
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    border: none;
+    color: var(--text);
+    padding: 8px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    font size: 12px;
+    font-family: var(--font);
+  }
+  #context-menu button:hover { background: rgba(139,123,232,0.18); }
+  #ctx-append-row {
+    display: flex;
+    gap: 6px;
+    padding: 6px;
+    border-top: 1px solid var(--node-border);
+    margin-top: 4px;
+  }
+  #ctx-append-input {
+    flex: 1;
+    background: var(--bg);
+    border: 1px solid var(--node-border);
+    color: var(--text);
+    border-radius: 6px;
+    padding: 6px 8px;
+    font-size: 12px;
+    font-family: var(--font);
+  }
 
-.agent-meta { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
-.pill { padding: 2px 8px; border-radius: 10px; font-size: 9.5px; font-weight: 700; letter-spacing: 0.3px; display: inline-flex; align-items: center; gap: 4px; }
-.pill.live { background: rgba(76,203,111,0.15); color: var(--agent-green); border: 1px solid rgba(76,203,111,0.35); }
-.pill.queued { background: rgba(107,114,128,0.18); color: #aab0bb; border: 1px solid rgba(107,114,128,0.35); }
-.pill.subagents { background: rgba(181,123,255,0.15); color: var(--agent-purple); border: 1px solid rgba(181,123,255,0.35); }
-
-/* ─── EXPANDED TIMELINE ─────────────────────────────────── */
-.timeline-wrap { margin-top: 18px; display: none; }
-.agent-card.expanded .timeline-wrap { display: block; }
-.timeline-header { font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.6px; opacity: 0.6; margin-bottom: 10px; }
-.timeline-scroll { display: flex; gap: 0; overflow-x: auto; padding: 8px 4px 18px 4px; position: relative; scrollbar-width: thin; }
-.timeline-track {
-  position: absolute; left: 0; right: 0; top: 28px; height: 2px;
-  background: linear-gradient(90deg, rgba(107,114,128,0.45), rgba(107,114,128,0.15)); z-index: 0;
-}
-.timeline-node {
-  position: relative; z-index: 1; min-width: 200px; margin-right: 20px;
-  padding: 22px 10px 10px 10px; border-radius: 10px;
-  border: 1px solid var(--vscode-widget-border);
-  background: var(--vscode-editor-background); transition: all 0.2s ease;
-}
-.timeline-node:last-child { margin-right: 4px; }
-.timeline-node .node-dot {
-  position: absolute; top: 15px; left: 14px; width: 12px; height: 12px; border-radius: 50%;
-  border: 2px solid var(--agent-pending); background: var(--vscode-editor-background);
-}
-.timeline-node.done { border-color: rgba(76,203,111,0.4); background: rgba(76,203,111,0.05); }
-.timeline-node.done .node-dot { background: var(--agent-green); border-color: var(--agent-green); }
-.timeline-node.running { border-color: var(--agent-sky); box-shadow: 0 0 0 1px rgba(74,163,255,0.35); }
-.timeline-node.running .node-dot { background: var(--agent-sky); border-color: var(--agent-sky); animation: dot-pulse 1s ease-in-out infinite; }
-.timeline-node.pending .node-dot { border-color: var(--agent-pending); }
-.timeline-node.error { border-color: rgba(224,82,82,0.5); background: rgba(224,82,82,0.06); }
-.timeline-node.error .node-dot { background: var(--agent-red); border-color: var(--agent-red); }
-.node-label { font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.5px; opacity: 0.7; margin-left: 22px; margin-bottom: 6px; }
-.node-prompt { font-size: 11px; line-height: 1.4; opacity: 0.9; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
-.node-time { font-size: 9px; opacity: 0.5; margin-top: 6px; font-family: var(--vscode-editor-font-family); }
-
-/* ─── SUB-AGENT RIBBON ───────────────────────────────────── */
-.subagents-wrap { margin-top: 16px; display: flex; flex-direction: column; gap: 8px; }
-.subagent-row {
-  display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 8px;
-  background: rgba(181,123,255,0.06); border: 1px solid rgba(181,123,255,0.25);
-  position: relative; overflow: hidden;
-}
-.subagent-flow {
-  position: absolute; left: 0; top: 0; bottom: 0; width: 3px;
-  background: linear-gradient(180deg, var(--agent-purple), transparent);
-  animation: flow-slide 1.4s linear infinite;
-}
-@keyframes flow-slide { 0% { transform: translateY(-100%); } 100% { transform: translateY(100%); } }
-.subagent-role { font-size: 9.5px; font-weight: 800; text-transform: uppercase; color: var(--agent-purple); letter-spacing: 0.4px; }
-.subagent-name { font-size: 11.5px; font-weight: 700; }
-.subagent-rounds { font-size: 10px; opacity: 0.6; margin-left: auto; font-family: var(--vscode-editor-font-family); }
-.subagent-mini-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--agent-purple); box-shadow: 0 0 6px var(--agent-purple); flex-shrink: 0; animation: dot-pulse 1s ease-in-out infinite; }
-
-/* ─── CONTEXT MENU ──────────────────────────────────────── */
-.context-menu {
-  position: fixed; z-index: 100000; min-width: 210px; padding: 5px;
-  background: var(--vscode-menu-background, #252526);
-  border: 1px solid var(--vscode-menu-border, #454545); border-radius: 8px;
-  box-shadow: 0 8px 30px rgba(0,0,0,0.5); display: none; flex-direction: column; gap: 1px;
-}
-.context-menu.visible { display: flex; }
-.menu-item {
-  padding: 7px 12px; border-radius: 5px; font-size: 12px;
-  display: flex; align-items: center; gap: 9px; cursor: pointer; user-select: none;
-  background: none; border: none; text-align: left; color: var(--vscode-menu-foreground, #ccc);
-  width: 100%; box-sizing: border-box;
-}
-.menu-item:hover { background: var(--vscode-menu-selectionBackground, #094771); color: var(--vscode-menu-selectionForeground, #fff); }
-.menu-item.danger:hover { background: rgba(224,82,82,0.4); }
-.menu-separator { height: 1px; background: var(--vscode-menu-separatorBackground, #454545); margin: 4px 6px; }
-.menu-input-row { padding: 4px 6px; display: flex; flex-direction: column; gap: 5px; }
-.menu-input-row input {
-  width: 100%; box-sizing: border-box; padding: 5px 8px; border-radius: 5px; font-size: 11.5px;
-  background: var(--vscode-input-background); color: var(--vscode-input-foreground);
-  border: 1px solid var(--vscode-input-border, #444); outline: none;
-}
-.menu-input-row button { padding: 5px 10px; font-size: 11px; }
-
-.empty-state { padding: 60px 20px; text-align: center; opacity: 0.6; font-style: italic; font-size: 12.5px; border: 1px dashed var(--vscode-widget-border); border-radius: 12px; max-width: 460px; margin: 40px auto; }
-.empty-state .empty-icon { font-size: 34px; opacity: 0.5; margin-bottom: 10px; display: block; }
-
-.primary { background: var(--vscode-button-background) !important; }
-.modal-backdrop { position: fixed; inset: 0; z-index: 200000; background: rgba(0,0,0,0.5); display: none; align-items: center; justify-content: center; }
-.modal-backdrop.visible { display: flex; }
-.modal { width: 440px; max-width: 92vw; background: var(--vscode-editorWidget-background, #252526); border: 1px solid var(--vscode-widget-border, #454545); border-radius: 12px; box-shadow: 0 20px 60px rgba(0,0,0,0.6); overflow: hidden; }
-.modal-header { display: flex; align-items: center; justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid var(--vscode-widget-border, #454545); }
-.modal-title { font-size: 14px; font-weight: 800; }
-.modal-close { background: none; border: none; color: inherit; font-size: 20px; cursor: pointer; opacity: 0.7; padding: 0 4px; }
-.modal-close:hover { opacity: 1; }
-.modal-body { padding: 16px 18px; display: flex; flex-direction: column; gap: 4px; }
-.modal-footer { padding: 12px 18px; display: flex; justify-content: flex-end; gap: 8px; border-top: 1px solid var(--vscode-widget-border, #454545); }
-.field-label { font-size: 11px; font-weight: 700; opacity: 0.8; margin-top: 8px; }
-.field-label .req { color: var(--agent-red); }
-.text-input, .select-input { width: 100%; box-sizing: border-box; padding: 6px 9px; border-radius: 6px; font-size: 12px; font-family: inherit; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, #444); outline: none; }
-.field-hint { font-size: 10.5px; opacity: 0.6; line-height: 1.4; margin: 8px 0 0 0; }
-.agent-actions { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
-.agent-actions button { padding: 3px 10px; font-size: 10.5px; }
-.btn-run { background: var(--agent-green) !important; color: #06210f !important; font-weight: 800 !important; }
-.btn-resume { background: var(--agent-sky) !important; color: #04223f !important; font-weight: 800 !important; }
-.btn-attention { background: var(--agent-orange) !important; color: #221200 !important; font-weight: 800 !important; animation: attention-blink 1.4s ease-in-out infinite; }
-@keyframes attention-blink { 0%,100% { box-shadow: 0 0 0 0 rgba(224,138,46,0.0); } 50% { box-shadow: 0 0 0 4px rgba(224,138,46,0.35); } }
+  /* ---------- New agent modal ---------- */
+  #new-agent-modal {
+    position: fixed;
+    inset: 0;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    background: rgba(0,0,0,0.55);
+    z-index: 200;
+    backdrop-filter: blur(3px);
+  }
+  #new-agent-modal.open { display: flex; }
+  .modal-card {
+    background: var(--bg-elev);
+    border: 1px solid var(--node-border);
+    border-radius: 14px;
+    width: 420px;
+    max-width: 90vw;
+    padding: 22px;
+    box-shadow: 0 20px 60px rgba(0,0,0,0.7);
+  }
+  .modal-card h2 {
+    margin: 0 0 16px;
+    font-size: 16px;
+    font-weight: 600;
+  }
+  .modal-card label {
+    display: block;
+    font-size: 12px;
+    color: var(--text-dim);
+    margin: 12px 0 5px;
+  }
+  .modal-card input, .modal-card textarea, .modal-card select {
+    width: 100%;
+    background: var(--bg);
+    border: 1px solid var(--node-border);
+    color: var(--text);
+    border-radius: 8px;
+    padding: 9px 11px;
+    font-size: 13px;
+    font-family: var(--font);
+    resize: vertical;
+  }
+  .modal-card textarea { min-height: 80px; }
+  .modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 10px;
+    margin-top: 20px;
+  }
+  .modal-actions button {
+    padding: 9px 18px;
+    border-radius: 8px;
+    border: 1px solid var(--node-border);
+    background: transparent;
+    color: var(--text);
+    cursor: pointer;
+    font-family: var(--font);
+    font-size: 13px;
+  }
+  .modal-actions button.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+    font-weight: 600;
+  }
+  .modal-actions button:hover { filter: brightness(1.12); }
 </style>
 </head>
 <body>
-<header>
-  <h1>
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--agent-sky)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><circle cx="4" cy="6" r="2"/><circle cx="20" cy="6" r="2"/><circle cx="4" cy="18" r="2"/><circle cx="20" cy="18" r="2"/><path d="M6 7.5l4 3M18 7.5l-4 3M6 16.5l4-3M18 16.5l-4-3"/></svg>
-    Sovereign Processes Monitor
-    <span class="subtitle">Live agents, pipelines &amp; sub-agent flows</span>
-  </h1>
-  <div class="toolbar">
-    <button class="primary" id="new-agent-btn">
-      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" style="vertical-align:-2px;margin-right:5px;"><path d="M12 5v14M5 12h14"/></svg>New Agent
-    </button>
-    <button class="secondary" id="refresh-btn">Refresh</button>
+  <div id="toolbar">
+    <button id="new-agent-btn">+ New Agent</button>
+    <button id="refresh-btn">⟳ Refresh</button>
+    <button id="fit-btn">⤢ Fit</button>
+    <div class="spacer"></div>
+    <button id="zoom-in-btn">＋</button>
+    <button id="zoom-out-btn">－</button>
+    <button id="reset-zoom-btn">100%</button>
   </div>
-</header>
 
-<div id="stage">
-  <div id="empty-state" class="empty-state" style="display:none;">
-    <span class="empty-icon">
-      <svg width="52" height="52" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" opacity="0.55"><circle cx="12" cy="12" r="3"/><circle cx="4" cy="6" r="2"/><circle cx="20" cy="6" r="2"/><circle cx="4" cy="18" r="2"/><circle cx="20" cy="18" r="2"/><path d="M6 7.5l4 3M18 7.5l-4 3M6 16.5l4-3M18 16.5l-4-3"/></svg>
-    </span>
-    No agents are currently running.<br/>
-    Pipelines queued in any discussion will appear here.
+  <div id="stage">
+    <div id="canvas"></div>
   </div>
-  <div id="agent-grid"></div>
-</div>
 
-<div id="context-menu" class="context-menu"></div>
+  <div id="empty-state">
+    <div class="big">🛰️</div>
+    <div class="msg">No active agents. Spawn one or resume from history.</div>
+  </div>
 
-<div id="new-agent-modal" class="modal-backdrop">
-  <div class="modal">
-    <div class="modal-header">
-      <div class="modal-title">Spawn a Background Agent</div>
-      <button class="modal-close" id="na-close">&times;</button>
-    </div>
-    <div class="modal-body">
-      <label class="field-label">Agent name <span class="req">*</span></label>
-      <input id="na-title" class="text-input" type="text" placeholder="e.g. Repo Auditor" />
+  <div id="legend">
+    <span><i style="background: var(--green)"></i>Generating</span>
+    <span><i style="background: var(--amber)"></i>Attention</span>
+    <span><i style="background: var(--blue)"></i>Queued</span>
+    <span><i style="background: var(--node-border)"></i>Idle</span>
+    <span><i style="background: var(--red)"></i>Error</span>
+  </div>
+  <div id="zoom-readout">100%</div>
 
-      <label class="field-label">Personality</label>
-      <select id="na-personality" class="select-input"></select>
+  <div id="context-menu"></div>
 
-      <label class="field-label">Model</label>
-      <select id="na-model" class="select-input"></select>
-
-      <label class="field-label">First task (optional)</label>
-      <textarea id="na-task" class="text-input" rows="3" placeholder="Describe the first task; you can add more after spawning."></textarea>
-      <p class="field-hint">The agent runs in the background as a real discussion — openable from the Discussions view. It auto-runs queued tasks after each clean turn, and surfaces a form button when it needs input.</p>
-    </div>
-    <div class="modal-footer">
-      <button class="secondary" id="na-cancel">Cancel</button>
-      <button class="primary" id="na-create">Create Agent</button>
+  <div id="new-agent-modal">
+    <div class="modal-card">
+      <h2 id="na-title">Spawn a New Agent</h2>
+      <label for="na-personality">Personality</label>
+      <select id="na-personality"></select>
+      <label for="na-model">Model (optional)</label>
+      <input id="na-model" type="text" placeholder="Leave empty for default" />
+      <label for="na-task">Task</label>
+      <textarea id="na-task" placeholder="What should this agent do?…"></textarea>
+      <div class="modal-actions">
+        <button id="na-cancel">Cancel</button>
+        <button id="na-create" class="primary">Create</button>
+      </div>
     </div>
   </div>
-</div>
 
-<script nonce="{{nonce}}">
-const vscode = acquireVsCodeApi();
-let currentAgents = [];
-let activeMenuDiscussionId = null;
-let initOptions = { personalities: [], models: [] };
+<script>
+  const vscode = acquireVsCodeApi();
 
-window.addEventListener('message', (event) => {
-  const msg = event.data;
-  if (!msg) return;
-  if (msg.command === 'updateAgents') {
-    currentAgents = msg.agents || [];
-    renderAgents();
-  } else if (msg.command === 'initOptions') {
-    initOptions = { personalities: msg.personalities || [], models: msg.models || [] };
-    populateAgentOptions();
+  /* ============================================================
+   *  STATE
+   * ============================================================ */
+  const state = {
+    agents: [],          // from host: list of agent descriptors
+    personalities: [],   // from host: { id, name }
+    nodes: new Map(),    // agentId -> { el, x, y, ... }
+    view: { x: 0, y: 0, scale: 1 },   // pan/zoom transform
+    dragging: null,
+    panning: false,
+    panStart: null,
+    menuAgent: null,
+  };
+
+  const NODE_RADIUS = 38;        // half of 76px
+  const LAYOUT_RADIUS = 220;     // base ring radius
+  const LAYOUT_STEP = 60;        // extra ring spacing per overflow
+
+  /* ============================================================
+   *  UTILITIES
+   * ============================================================ */
+  function escapeHtml(text) {
+    return String(text == null ? "" : text)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   }
-});
-vscode.postMessage({ command: 'ready' });
 
-document.getElementById('refresh-btn').onclick = () => vscode.postMessage({ command: 'refresh' });
-
-document.addEventListener('click', (e) => {
-  const menu = document.getElementById('context-menu');
-  if (menu.classList.contains('visible') && !menu.contains(e.target)) {
-    menu.classList.remove('visible');
-    activeMenuDiscussionId = null;
+  function colorFor(agent) {
+    const palette = ["#8b7be8", "#4ec9a0", "#61afef", "#e5c07b", "#e06c75", "#c678dd"];
+    let hash = 0;
+    const key = (agent.personality || agent.title || agent.id || "").toString();
+    for (let i = 0; i < key.length; i++) hash = (hash * 31 + key.charCodeAt(i)) >>> 0;
+    return palette[hash % palette.length];
   }
-});
 
-function escapeHtml(text) {
-  return String(text == null ? '' : text).replace(/[&<>"']/g, chr =>
-    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[chr]));
-}
+  function agentIconSvg(agent) {
+    const color = colorFor(agent);
+    // simple robot head glyph
+    return `<svg viewBox="0 0 24 24" fill="none" stroke="${color}" stroke-width="1.8"
+      stroke-linecap="round" stroke-linejoin="round">
+      <rect x="4" y="8" width="16" height="12" rx="3"></rect>
+      <circle cx="9" cy="14" r="1.3" fill="${color}" stroke="none"></circle>
+      <circle cx="15" cy="14" r="1.3" fill="${color}" stroke="none"></circle>
+      <path d="M12 8V4"></path>
+      <circle cx="12" cy="3" r="1.4" fill="${color}" stroke="none"></circle>
+    </svg>`;
+  }
 
-function colorFor(agent) {
-  if (agent.isGenerating) return 'var(--agent-sky)';
-  if (agent.tasks.some(t => t.status === 'error')) return 'var(--agent-red)';
-  if (agent.tasks.some(t => t.status === 'done')) return 'var(--agent-green)';
-  return 'var(--agent-pending)';
-}
+  function statusLabel(agent) {
+    if (agent.attentionReason) return "Needs your input";
+    if (agent.generating) return "Generating…";
+    if (agent.pending) return "Queued";
+    if (agent.error) return "Error";
+    return "Idle";
+  }
 
-function agentBlobSvg(agent) {
-  const color = colorFor(agent);
-  const idle = agent.isGenerating ? '' : 'idle';
-  const subCount = agent.subAgents.length;
-  const particles = subCount > 0
-    ? '<circle class="particle" cx="28" cy="4" r="1.8" fill="var(--agent-purple)"/>' +
-      '<circle class="particle" cx="28" cy="4" r="1.8" fill="var(--agent-purple)" style="animation-delay:-3s;"/>'
-    : '<circle class="particle" cx="28" cy="4" r="1.4" fill="' + color + '" opacity="0.7"/>';
-  return '<div class="agent-blob ' + idle + '" style="color:' + color + ';">' +
-    '<svg viewBox="0 0 56 56">' +
-      '<circle class="ring" cx="28" cy="28" r="20" stroke="' + color + '"/>' +
-      '<circle class="ring ring2" cx="28" cy="28" r="20" stroke="' + color + '"/>' +
-      '<circle class="blob-core" cx="28" cy="28" r="13" fill="' + color + '" opacity="0.16"/>' +
-      '<circle class="blob-core" cx="28" cy="28" r="7" fill="' + color + '" opacity="0.9"/>' +
-      particles +
-    '</svg></div>';
-}
+  function nodeStateClass(agent) {
+    if (agent.error) return "state-error";
+    if (agent.attentionReason) return "state-attention";
+    if (agent.generating) return "state-generating";
+    if (agent.pending) return "state-pending";
+    return "state-idle";
+  }
 
-function statusLabel(agent) {
-  if (agent.isGenerating && agent.currentDescription) return escapeHtml(agent.currentDescription);
-  if (agent.isGenerating) return 'Working...';
-  const pendingCount = agent.tasks.filter(t => t.status === 'pending').length;
-  const runningCount = agent.tasks.filter(t => t.status === 'running').length;
-  if (runningCount > 0) return 'Pipeline task executing...';
-  if (pendingCount > 0) return pendingCount + ' task' + (pendingCount > 1 ? 's' : '') + ' queued';
-  if (agent.needsAttention) return 'LLM is waiting for you';
-  if (agent.canResume) return 'Finished — resumable';
-  return 'Idle';
-}
-
-function renderAgents() {
-  const grid = document.getElementById('agent-grid');
-  const empty = document.getElementById('empty-state');
-  grid.innerHTML = '';
-  if (!currentAgents || currentAgents.length === 0) { empty.style.display = 'block'; return; }
-  empty.style.display = 'none';
-
-  for (const agent of currentAgents) {
-    const card = document.createElement('div');
-    card.className = 'agent-card';
-    card.dataset.discussionId = agent.discussionId;
-
-    const subCount = agent.subAgents.length;
-    const doneCount = agent.tasks.filter(t => t.status === 'done').length;
-    const totalTasks = agent.tasks.length;
-
-    card.innerHTML =
-      '<div class="agent-header">' +
-        agentBlobSvg(agent) +
-        '<div class="agent-info">' +
-          '<div class="agent-title" title="' + escapeHtml(agent.discussionId) + '">' + escapeHtml(agent.title) + '</div>' +
-          '<div class="agent-status-line">' +
-            '<span class="agent-status-dot ' + (agent.isGenerating ? '' : 'idle') + '"></span>' +
-            '<span>' + statusLabel(agent) + '</span>' +
-          '</div>' +
-          '<div class="agent-meta">' +
-            (agent.isGenerating ? '<span class="pill live">LIVE</span>' : '') +
-            (totalTasks > 0 ? '<span class="pill queued">' + doneCount + '/' + totalTasks + ' tasks</span>' : '') +
-            (subCount > 0 ? '<span class="pill subagents">' + subCount + ' sub-agent' + (subCount > 1 ? 's' : '') + '</span>' : '') +
-          '</div>' +
-        '</div>' +
-      '</div>' +
-      '<div class="agent-actions">' + renderAgentActions(agent) + '</div>' +
-      '<div class="timeline-wrap">' + renderTimeline(agent) + renderSubAgents(agent) + '</div>';
-
-    card.addEventListener('click', (e) => {
-      if (e.target.closest('.menu-item') || e.target.closest('input') || e.target.closest('button')) return;
-      card.classList.toggle('expanded');
-    });
-    card.addEventListener('contextmenu', (e) => {
-      e.preventDefault();
-      openContextMenu(e.clientX, e.clientY, agent);
-    });
-    card.querySelectorAll('.agent-actions button[data-act]').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const act = btn.dataset.act;
-        if (act === 'run') vscode.postMessage({ command: 'runAgent', discussionId: agent.discussionId });
-        else if (act === 'resume') vscode.postMessage({ command: 'resumeAgent', discussionId: agent.discussionId });
-        else if (act === 'attention') vscode.postMessage({ command: 'openAttention', discussionId: agent.discussionId });
+  /* ============================================================
+   *  LAYOUT — ring distribution around central orchestrator
+   * ============================================================ */
+  function layoutAgents(agents) {
+    const positions = new Map();
+    const count = agents.length;
+    if (count === 0) return positions;
+    if (count === 1) {
+      positions.set(agents[0].id, { x: 0, y: 0 });
+      return positions;
+    }
+    // central hub at 0,0; satellites in concentric ring(s)
+    agents.forEach((agent, i) => {
+      const ring = Math.floor(i / 8);
+      const inRing = i % 8;
+      const ringCount = Math.min(8, count - ring * 8);
+      const ringRadius = LAYOUT_RADIUS + ring * LAYOUT_STEP;
+      const angle = (inRing / ringCount) * Math.PI * 2 - Math.PI / 2;
+      positions.set(agent.id, {
+        x: Math.cos(angle) * ringRadius,
+        y: Math.sin(angle) * ringRadius,
       });
     });
-    grid.appendChild(card);
+    return positions;
   }
-}
 
-function renderAgentActions(agent) {
-  let out = '';
-  if (agent.needsAttention) {
-    out += '<button class="btn-attention" data-act="attention">LLM is waiting — Open form</button>';
+  /* ============================================================
+   *  VIEW / TRANSFORM
+   * ============================================================ */
+  function applyTransform() {
+    const { x, y, scale } = state.view;
+    const canvas = document.getElementById("canvas");
+    canvas.style.transform = `translate(${x}px, ${y}px) scale(${scale})`;
+    const stage = document.getElementById("stage");
+    stage.style.backgroundPosition =
+      `${x}px ${y}px, ${x}px ${y}px, ${x}px ${y}px`;
+    stage.style.backgroundSize =
+      `auto, ${40 * scale}px ${40 * scale}px, ${40 * scale}px ${40 * scale}px`;
+    document.getElementById("zoom-readout").textContent = Math.round(scale * 100) + "%";
   }
-  const hasPending = agent.tasks.some(t => t.status === 'pending');
-  if (hasPending && !agent.isGenerating) {
-    out += '<button class="btn-run" data-act="run">Run queued task</button>';
+
+  function resetView() {
+    state.view.x = window.innerWidth / 2;
+    state.view.y = window.innerHeight / 2;
+    state.view.scale = 1;
+    applyTransform();
   }
-  if (!agent.isGenerating && !agent.needsAttention && !hasPending && agent.canResume) {
-    out += '<button class="btn-resume" data-act="resume">Resume</button>';
+
+  function fitToContent() {
+    const nodes = [...state.nodes.values()];
+    if (nodes.length === 0) { resetView(); return; }
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const n of nodes) {
+      minX = Math.min(minX, n.x - NODE_RADIUS);
+      minY = Math.min(minY, n.y - NODE_RADIUS);
+      maxX = Math.max(maxX, n.x + NODE_RADIUS);
+      maxY = Math.max(maxY, n.y + NODE_RADIUS);
+    }
+    const pad = 90;
+    const w = maxX - minX + pad * 2;
+    const h = maxY - minY + pad * 2;
+    const scale = Math.min(window.innerWidth / w, window.innerHeight / h, 1.4);
+    state.view.scale = scale;
+    state.view.x = window.innerWidth / 2 - ((minX + maxX) / 2) * scale;
+    state.view.y = window.innerHeight / 2 - ((minY + maxY) / 2) * scale;
+    applyTransform();
   }
-  return out;
-}
 
-function renderTimeline(agent) {
-  if (!agent.tasks || agent.tasks.length === 0) {
-    return '<div class="timeline-header">Pipeline Timeline</div><div style="font-size:11px; opacity:0.55; padding: 8px;">No tasks in this pipeline yet.</div>';
+  function zoomAt(factor, cx, cy) {
+    const v = state.view;
+    const newScale = Math.max(0.25, Math.min(2.5, v.scale * factor));
+    const k = newScale / v.scale;
+    // keep point (cx, cy) fixed in screen space
+    v.x = cx - (cx - v.x) * k;
+    v.y = cy - (cy - v.y) * k;
+    v.scale = newScale;
+    applyTransform();
   }
-  const nodes = agent.tasks.map((t) => {
-    const cls = t.status === 'done' ? 'done' : t.status === 'running' ? 'running' : t.status === 'error' ? 'error' : 'pending';
-    const label = t.status === 'done' ? 'DONE' : t.status === 'running' ? 'RUNNING' : t.status === 'error' ? 'ERROR' : 'PENDING';
-    const timeStr = t.startTime ? new Date(t.startTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '';
-    const errNote = t.error ? '<div style="font-size:9.5px; color:var(--agent-red); margin-top:4px;">' + escapeHtml(t.error) + '</div>' : '';
-    return '<div class="timeline-node ' + cls + '" title="' + escapeHtml(t.prompt) + '">' +
-        '<span class="node-dot"></span>' +
-        '<div class="node-label">' + label + '</div>' +
-        '<div class="node-prompt">' + escapeHtml(t.prompt) + '</div>' +
-        errNote +
-        (timeStr ? '<div class="node-time">' + timeStr + '</div>' : '') +
-      '</div>';
-  }).join('');
-  return '<div class="timeline-header">Pipeline Timeline · ' + agent.tasks.length + ' task' + (agent.tasks.length > 1 ? 's' : '') + '</div>' +
-    '<div class="timeline-scroll"><div class="timeline-track"></div>' + nodes + '</div>';
-}
 
-function renderSubAgents(agent) {
-  if (!agent.subAgents || agent.subAgents.length === 0) return '';
-  const rows = agent.subAgents.map(sa =>
-    '<div class="subagent-row">' +
-      '<div class="subagent-flow"></div>' +
-      '<span class="subagent-mini-dot"></span>' +
-      '<span class="subagent-role">' + escapeHtml(sa.role) + '</span>' +
-      '<span class="subagent-name">' + escapeHtml(sa.label) + '</span>' +
-      '<span class="subagent-rounds">Round ' + sa.round + '/' + sa.maxRounds + '</span>' +
-    '</div>').join('');
-  return '<div class="timeline-header" style="margin-top:16px;">Sub-Agent Flow</div><div class="subagents-wrap">' + rows + '</div>';
-}
+  /* ============================================================
+   *  RENDER — nodes + edges
+   * ============================================================ */
+  function renderAgents() {
+    const canvas = document.getElementById("canvas");
+    const emptyState = document.getElementById("empty-state");
+    const agents = state.agents || [];
 
-function openContextMenu(x, y, agent) {
-  const menu = document.getElementById('context-menu');
-  activeMenuDiscussionId = agent.discussionId;
-  const isGenerating = agent.isGenerating;
-  const hasPending = agent.tasks.some(t => t.status === 'pending');
+    emptyState.classList.toggle("hidden", agents.length > 0);
 
-  menu.innerHTML =
-    '<button class="menu-item" data-action="focus">' +
-      '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 8v8M8 12h8"/></svg>' +
-      'Open Discussion' +
-    '</button>' +
-    '<div class="menu-input-row">' +
-      '<input id="ctx-append-input" type="text" placeholder="Append a next task..." />' +
-      '<button id="ctx-append-btn">Queue Task</button>' +
-    '</div>' +
-    '<div class="menu-separator"></div>' +
-    (isGenerating
-      ? '<button class="menu-item" data-action="skip" ' + (hasPending ? '' : 'style="opacity:0.45; pointer-events:none;"') + '>' +
-          '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>' +
-          'Skip Current Task' +
-        '</button>' +
-        '<button class="menu-item danger" data-action="stop">' +
-          '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="6" width="12" height="12" rx="1"/></svg>' +
-          'Stop Agent' +
-        '</button>'
-      : '<button class="menu-item" data-action="focus">' +
-          '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20V10M6 16l6 6 6-6"/></svg>' +
-          'Resume in Chat' +
-        '</button>');
+    const positions = layoutAgents(agents);
+    const seen = new Set();
 
-  menu.style.left = '0px'; menu.style.top = '0px';
-  menu.classList.add('visible');
-  const rect = menu.getBoundingClientRect();
-  menu.style.left = Math.min(x, window.innerWidth - rect.width - 8) + 'px';
-  menu.style.top = Math.min(y, window.innerHeight - rect.height - 8) + 'px';
+    // Remove stale nodes
+    for (const [id, node] of state.nodes) {
+      if (!positions.has(id)) {
+        node.el.remove();
+        state.nodes.delete(id);
+      }
+    }
 
-  menu.querySelectorAll('.menu-item[data-action]').forEach(btn => {
-    btn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const action = btn.dataset.action;
-      if (action === 'focus') vscode.postMessage({ command: 'focusDiscussion', discussionId: agent.discussionId });
-      else if (action === 'stop') vscode.postMessage({ command: 'stopAgent', discussionId: agent.discussionId });
-      else if (action === 'skip') vscode.postMessage({ command: 'skipTask', discussionId: agent.discussionId });
-      menu.classList.remove('visible');
+    // Create / update nodes
+    for (const agent of agents) {
+      seen.add(agent.id);
+      const pos = positions.get(agent.id);
+      let entry = state.nodes.get(agent.id);
+
+      if (!entry) {
+        const el = document.createElement("div");
+        el.className = "agent-node";
+        el.innerHTML = `
+          <div class="icon">${agentIconSvg(agent)}</div>
+          <div class="badge" style="display:none"></div>
+          <div class="status-dot"></div>
+          <div class="label"></div>
+        `;
+        el.addEventListener("mousedown", (ev) => onNodeMouseDown(ev, agent));
+        el.addEventListener("contextmenu", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          openContextMenu(ev.clientX, ev.clientY, agent);
+        });
+        canvas.appendChild(el);
+        entry = { el, x: pos.x, y: pos.y, agent };
+        state.nodes.set(agent.id, entry);
+      }
+
+      const { el } = entry;
+      entry.agent = agent;
+      entry.x = pos.x;
+      entry.y = pos.y;
+      el.style.left = (pos.x - NODE_RADIUS) + "px";
+      el.style.top = (pos.y - NODE_RADIUS) + "px";
+
+      el.classList.remove(
+        "state-generating", "state-attention", "state-pending", "state-idle", "state-error"
+      );
+      const stateClass = nodeStateClass(agent);
+      el.classList.add(stateClass);
+
+      const dot = el.querySelector(".status-dot");
+      const dotColor = {
+        "state-generating": "var(--green)",
+        "state-attention": "var(--amber)",
+        "state-pending": "var(--blue)",
+        "state-idle": "var(--node-border)",
+        "state-error": "var(--red)",
+      }[stateClass];
+      dot.style.background = dotColor;
+
+      const badge = el.querySelector(".badge");
+      const pending = Number(agent.pendingTasks || 0);
+      if (pending > 0) { badge.style.display = "flex"; badge.textContent = pending; }
+      else badge.style.display = "none";
+
+      const label = el.querySelector(".label");
+      label.textContent = agent.title || agent.personality || "Agent";
+      el.title = `${agent.title || agent.id}\n${statusLabel(agent)}`;
+    }
+
+    // Central orchestrator hub (visual anchor) when >=2 agents
+    updateEdges(agents, positions);
+    applyTransform();
+  }
+
+  function updateEdges(agents, positions) {
+    const canvas = document.getElementById("canvas");
+    document.querySelectorAll(".edge").forEach((e) => e.remove());
+    if (agents.length < 2) return;
+    const center = { x: 0, y: 0 };
+    for (const agent of agents) {
+      const p = positions.get(agent.id);
+      if (!p) continue;
+      const dx = p.x - center.x;
+      const dy = p.y - center.y;
+      const len = Math.hypot(dx, dy) - NODE_RADIUS;
+      if (len <= 0) continue;
+      const angle = Math.atan2(dy, dx);
+      const edge = document.createElement("div");
+      edge.className = "edge" + (agent.generating ? " flowing" : "");
+      edge.style.left = (center.x + Math.cos(angle) * NODE_RADIUS) + "px";
+      edge.style.top = (center.y + Math.sin(angle) * NODE_RADIUS - 1) + "px";
+      edge.style.width = len + "px";
+      edge.style.transform = `rotate(${angle}rad)`;
+      canvas.appendChild(edge);
+    }
+  }
+
+  /* ============================================================
+   *  DRAG / PAN / ZOOM
+   * ============================================================ */
+  function onNodeMouseDown(ev, agent) {
+    if (ev.button !== 0) return;
+    ev.stopPropagation();
+    const entry = state.nodes.get(agent.id);
+    if (!entry) return;
+    state.dragging = {
+      agentId: agent.id,
+      startX: ev.clientX,
+      startY: ev.clientY,
+      origX: entry.x,
+      origY: entry.y,
+      moved: false,
+    };
+  }
+
+  function onStageMouseDown(ev) {
+    if (ev.button === 0) {
+      state.panning = true;
+      state.panStart = { x: ev.clientX - state.view.x, y: ev.clientY - state.view.y };
+      document.getElementById("stage").classList.add("panning");
+      closeContextMenu();
+    }
+  }
+
+  function onWindowMouseMove(ev) {
+    if (state.dragging) {
+      const d = state.dragging;
+      const scale = state.view.scale;
+      const dx = (ev.clientX - d.startX) / scale;
+      const dy = (ev.clientY - d.startY) / scale;
+      if (Math.abs(ev.clientX - d.startX) > 3 || Math.abs(ev.clientY - d.startY) > 3) d.moved = true;
+      const entry = state.nodes.get(d.agentId);
+      if (entry) {
+        entry.x = d.origX + dx;
+        entry.y = d.origY + dy;
+        entry.el.style.left = (entry.x - NODE_RADIUS) + "px";
+        entry.el.style.top = (entry.y - NODE_RADIUS) + "px";
+        redrawEdgesFromPositions();
+      }
+      return;
+    }
+    if (state.panning && state.panStart) {
+      state.view.x = ev.clientX - state.panStart.x;
+      state.view.y = ev.clientY - state.panStart.y;
+      applyTransform();
+    }
+  }
+
+  function redrawEdgesFromPositions() {
+    const positions = new Map();
+    for (const [id, n] of state.nodes) positions.set(id, { x: n.x, y: n.y });
+    updateEdges(state.agents, positions);
+  }
+
+  function onWindowMouseUp() {
+    if (state.dragging) {
+      const d = state.dragging;
+      const entry = state.nodes.get(d.agentId);
+      // If it was a click (no drag), fire node activation
+      if (!d.moved && entry) {
+        vscode.postMessage({ type: "focusChatAndScrollToLast", agentId: d.agentId, canResume: !!entry.agent.canResume, pending: !!entry.agent.pending });
+      }
+      state.dragging = null;
+    }
+    if (state.panning) {
+      state.panning = false;
+      state.panStart = null;
+      document.getElementById("stage").classList.remove("panning");
+    }
+  }
+
+  function onWheel(ev) {
+    ev.preventDefault();
+    const factor = ev.deltaY < 0 ? 1.12 : 1 / 1.12;
+    zoomAt(factor, ev.clientX, ev.clientY);
+  }
+
+  /* ============================================================
+   *  CONTEXT MENU
+   * ============================================================ */
+  function openContextMenu(x, y, agent) {
+    state.menuAgent = agent;
+    const menu = document.getElementById("context-menu");
+    const canResume = !!agent.canResume;
+    const pending = !!agent.pending;
+    let actions = "";
+    if (canResume) {
+      actions += `<button data-act="resume">↩ Resume turn</button>`;
+    }
+    if (pending) {
+      actions += `<button data-act="run">▶ Run queued task</button>`;
+    }
+    actions += `<button data-act="open">🏠 Open discussion</button>`;
+    if (agent.generating) {
+      actions += `<button data-act="stop">■ Stop</button>`;
+    }
+    if (agent.attentionReason) {
+      actions += `<button data-act="form">📝 Open form</button>`;
+    }
+    actions += `<button data-act="append">✏ Append task</button>`;
+    menu.innerHTML = `
+      <div class="cm-title">${escapeHtml(agent.title || agent.id)}</div>
+      ${actions}
+      <div id="ctx-append-row" style="display:none">
+        <input id="ctx-append-input" placeholder="Append a task…" />
+        <button id="ctx-append-btn">Send</button>
+      </div>
+    `;
+    menu.classList.add("open");
+    // position, clamped to viewport
+    const rect = menu.getBoundingClientRect();
+    menu.style.left = Math.min(x, window.innerWidth - rect.width - 8) + "px";
+    menu.style.top = Math.min(y, window.innerHeight - rect.height - 8) + "px";
+
+    menu.querySelectorAll("button[data-act]").forEach((btn) => {
+      btn.addEventListener("click", () => handleMenuAction(btn.dataset.act));
     });
+    const appendBtn = document.getElementById("ctx-append-btn");
+    appendBtn.addEventListener("click", () => doAppend());
+    const appendInput = document.getElementById("ctx-append-input");
+    appendInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") doAppend();
+    });
+  }
+
+  function closeContextMenu() {
+    document.getElementById("context-menu").classList.remove("open");
+    state.menuAgent = null;
+  }
+
+  function handleMenuAction(act) {
+    const agent = state.menuAgent;
+    if (!agent) return;
+    switch (act) {
+      case "resume":
+        vscode.postMessage({
+          type: "focusChatAndScrollToLast",
+          agentId: agent.id, canResume: true,
+        });
+        break;
+      case "run":
+        vscode.postMessage({ type: "resumeAgent", agentId: agent.id });
+        break;
+      case "open":
+        vscode.postMessage({ type: "openDiscussion", agentId: agent.id });
+        break;
+      case "stop":
+        vscode.postMessage({ type: "stopAgent", agentId: agent.id });
+        break;
+      case "form":
+        vscode.postMessage({ type: "focusChatAndScrollToLast", agentId: agent.id });
+        break;
+      case "append":
+        document.getElementById("ctx-append-row").style.display = "flex";
+        document.getElementById("ctx-append-input").focus();
+        return; // don't close yet
+    }
+    closeContextMenu();
+  }
+
+  function doAppend() {
+    const agent = state.menuAgent;
+    const input = document.getElementById("ctx-append-input");
+    if (!agent || !input) return;
+    const value = input.value.trim();
+    if (!value) return;
+    vscode.postMessage({ type: "appendTask", agentId: agent.id, text: value });
+    input.value = "";
+    closeContextMenu();
+  }
+
+  /* ============================================================
+   *  NEW AGENT MODAL
+   * ============================================================ */
+  function populateAgentOptions() {
+    const sel = document.getElementById("na-personality");
+    sel.innerHTML = "";
+    (state.personalities || []).forEach((p) => {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = p.name || p.id;
+      sel.appendChild(opt);
+    });
+  }
+
+  function openNewAgentModal() {
+    populateAgentOptions();
+    document.getElementById("new-agent-modal").classList.add("open");
+    document.getElementById("na-task").focus();
+  }
+
+  function closeNewAgentModal() {
+    document.getElementById("new-agent-modal").classList.remove("open");
+  }
+
+  function createNewAgent() {
+    const personality = document.getElementById("na-personality").value;
+    const model = document.getElementById("na-model").value.trim();
+    const task = document.getElementById("na-task").value.trim();
+    if (!task) {
+      document.getElementById("na-task").focus();
+      return;
+    }
+    vscode.postMessage({ type: "createAgent", personality, model, task });
+    document.getElementById("na-task").value = "";
+    document.getElementById("na-model").value = "";
+    closeNewAgentModal();
+  }
+
+  /* ============================================================
+   *  WIRING
+   * ============================================================ */
+  function wireEvents() {
+    const stage = document.getElementById("stage");
+    stage.addEventListener("mousedown", onStageMouseDown);
+    stage.addEventListener("wheel", onWheel, { passive: false });
+    window.addEventListener("mousemove", onWindowMouseMove);
+    window.addEventListener("mouseup", onWindowMouseUp);
+    window.addEventListener("resize", applyTransform);
+
+    document.getElementById("new-agent-btn").addEventListener("click", openNewAgentModal);
+    document.getElementById("refresh-btn").addEventListener("click", () => {
+      vscode.postMessage({ type: "refresh" });
+    });
+    document.getElementById("fit-btn").addEventListener("click", fitToContent);
+    document.getElementById("zoom-in-btn").addEventListener("click", () => {
+      zoomAt(1.2, window.innerWidth / 2, window.innerHeight / 2);
+    });
+    document.getElementById("zoom-out-btn").addEventListener("click", () => {
+      zoomAt(1 / 1.2, window.innerWidth / 2, window.innerHeight / 2);
+    });
+    document.getElementById("reset-zoom-btn").addEventListener("click", () => {
+      state.view.scale = 1;
+      applyTransform();
+    });
+
+    document.getElementById("na-cancel").addEventListener("click", closeNewAgentModal);
+    document.getElementById("na-create").addEventListener("click", createNewAgent);
+    document.getElementById("new-agent-modal").addEventListener("click", (ev) => {
+      if (ev.target.id === "new-agent-modal") closeNewAgentModal();
+    });
+
+    document.addEventListener("click", (ev) => {
+      if (!ev.target.closest("#context-menu")) closeContextMenu();
+    });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") { closeContextMenu(); closeNewAgentModal(); }
+    });
+  }
+
+  /* ============================================================
+   *  HOST MESSAGES
+   * ============================================================ */
+  window.addEventListener("message", (event) => {
+    const msg = event.data || {};
+    switch (msg.type) {
+      case "agents":
+        state.agents = msg.agents || [];
+        state.personalities = msg.personalities || state.personalities;
+        renderAgents();
+        break;
+      case "personalities":
+        state.personalities = msg.personalities || [];
+        break;
+    }
   });
 
-  const input = menu.querySelector('#ctx-append-input');
-  const appendBtn = menu.querySelector('#ctx-append-btn');
-  const doAppend = () => {
-    const prompt = (input.value || '').trim();
-    if (!prompt) return;
-    vscode.postMessage({ command: 'appendTask', discussionId: agent.discussionId, prompt });
-    menu.classList.remove('visible');
-  };
-  if (appendBtn) appendBtn.addEventListener('click', (e) => { e.stopPropagation(); doAppend(); });
-  if (input) {
-    input.addEventListener('click', (e) => e.stopPropagation());
-    input.addEventListener('keydown', (e) => {
-      e.stopPropagation();
-      if (e.key === 'Enter') doAppend();
-      else if (e.key === 'Escape') menu.classList.remove('visible');
-    });
-  }
-}
-
-// ─── New Agent modal ───────────────────────────────────────
-function populateAgentOptions() {
-  const pSel = document.getElementById('na-personality');
-  const mSel = document.getElementById('na-model');
-  if (pSel) {
-    pSel.innerHTML = '<option value="">(default personality)</option>' +
-      initOptions.personalities.map(p => '<option value="' + escapeHtml(p.id) + '">' + escapeHtml(p.name) + '</option>').join('');
-  }
-  if (mSel) {
-    mSel.innerHTML = '<option value="">(default model)</option>' +
-      initOptions.models.map(m => '<option value="' + escapeHtml(m.id) + '">' + escapeHtml(m.name) + '</option>').join('');
-  }
-}
-function openNewAgentModal() {
-  document.getElementById('na-title').value = '';
-  document.getElementById('na-task').value = '';
-  document.getElementById('new-agent-modal').classList.add('visible');
-}
-function closeNewAgentModal() {
-  document.getElementById('new-agent-modal').classList.remove('visible');
-}
-document.getElementById('new-agent-btn').addEventListener('click', openNewAgentModal);
-document.getElementById('na-close').addEventListener('click', closeNewAgentModal);
-document.getElementById('na-cancel').addEventListener('click', closeNewAgentModal);
-document.getElementById('new-agent-modal').addEventListener('click', (e) => {
-  if (e.target.id === 'new-agent-modal') closeNewAgentModal();
-});
-document.getElementById('na-create').addEventListener('click', () => {
-  const title = document.getElementById('na-title').value.trim();
-  if (!title) { document.getElementById('na-title').focus(); return; }
-  const personalityId = document.getElementById('na-personality').value || undefined;
-  const model = document.getElementById('na-model').value || undefined;
-  const firstTask = document.getElementById('na-task').value.trim();
-  vscode.postMessage({ command: 'createAgent', title, personalityId, model, firstTask });
-  closeNewAgentModal();
-});
+  /* ============================================================
+   *  INIT
+   * ============================================================ */
+  (function init() {
+    wireEvents();
+    resetView();
+    vscode.postMessage({ type: "ready" });
+  })();
 </script>
 </body>
 </html>

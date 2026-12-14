@@ -7,6 +7,28 @@ import { getAvailableShells } from './utils';
 import { AgentSecurityGuard } from './security/agentSecurityGuard';
 import { ContextPoisoningGate } from './security/contextPoisoningGate';
 
+/**
+ * Detects a language from a leading `#!` shebang line, returning a value that
+ * matches the `runScript` switch cases (e.g. 'python', 'bash', 'node'), or null.
+ * Used to fix the trap where a body without an explicit `lang` defaults to
+ * PowerShell and fails to parse.
+ */
+function detectShebangLanguage(code: string): string | null {
+    const firstLine = code.split(/\r?\n/, 1)[0]?.trim() ?? '';
+    if (!firstLine.startsWith('#!')) return null;
+
+    const lower = firstLine.toLowerCase();
+    if (lower.includes('python')) return 'python';
+    if (lower.includes('node')) return 'javascript';
+    if (lower.includes('pwsh') || lower.includes('powershell')) return 'powershell';
+    if (/\b(bash|sh|zsh|fish)\b/.test(lower)) {
+        if (lower.includes('zsh')) return 'zsh';
+        if (lower.includes('fish')) return 'fish';
+        return 'bash';
+    }
+    return null;
+}
+
 export class ScriptRunner {
   private pythonExtApi: any;
 
@@ -56,6 +78,14 @@ Translate the provided ${fromLang} script into a ${toLang} script for the user's
 
     let currentCode = code;
     let currentLang = language.toLowerCase();
+
+    // Honor a shebang if the caller's language is missing/ambiguous. This fixes the
+    // trap where a Python-looking body with no `lang` is emitted as a `.ps1` and
+    // fails to parse. An explicit, recognized non-default `lang` always wins.
+    const shebangLang = detectShebangLanguage(currentCode);
+    if (shebangLang && (!currentLang || currentLang === 'shell' || currentLang === 'powershell' || currentLang === 'pwsh')) {
+        currentLang = shebangLang;
+    }
 
     const workspaceRoots = (vscode.workspace.workspaceFolders || []).map(f => f.uri.fsPath);
     const secLevel = panel.agentManager?.getSecurityLevel?.() || 'guarded';
@@ -108,6 +138,35 @@ Translate the provided ${fromLang} script into a ${toLang} script for the user's
     const tempDir = path.join(workspaceRoot, '.lollms', 'scripts');
     if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir, { recursive: true });
     
+    // Writes a temp script with the CORRECT on-disk encoding for its interpreter.
+    // - Windows PowerShell (5.1 `powershell.exe`) decodes .ps1 as the system ANSI
+    //   codepage (CP1252/Latin-1) unless a UTF-8 BOM is present, which silently
+    //   mojibakes non-ASCII source. `pwsh` also accepts the BOM. So: UTF-8 + BOM.
+    // - cmd.exe does NOT accept a BOM, so .bat/.cmd are written as BOM-less UTF-8.
+    // - Python / Node / bash all read BOM-less UTF-8 correctly, and a BOM would
+    //   break `#!/usr/bin/env` shebangs, so those stay BOM-less UTF-8.
+    const writeScriptFile = (filePath: string, content: string): void => {
+        const isPs1 = isWin && filePath.toLowerCase().endsWith('.ps1');
+        if (isPs1) {
+            // Windows PowerShell (5.1 `powershell.exe`) has TWO encoding traps:
+            // 1) INPUT: it decodes a BOM-less .ps1 as the system ANSI codepage, so
+            //    non-ASCII source is silently mojibaked. A UTF-8 BOM fixes decoding.
+            // 2) OUTPUT: even with the BOM, its legacy console host re-encodes
+            //    stdout/stderr to the OEM codepage, turning valid Unicode into
+            //    '??'. Forcing [Console]::OutputEncoding to UTF-8 (BOM-less, so the
+            //    downstream decoder reads raw UTF-8 bytes) is what actually makes
+            //    non-ASCII survive end-to-end. The preamble is prepended (not the
+            //    user's code) so the user's own output is what gets captured.
+            const preamble =
+                "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n" +
+                "$OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n";
+            fs.writeFileSync(filePath, '\uFEFF' + preamble + content, { encoding: 'utf8' });
+            return;
+        }
+        // cmd.exe rejects a BOM; Python/Node/bash read BOM-less UTF-8 natively.
+        fs.writeFileSync(filePath, content, { encoding: 'utf8' });
+    };
+
     let fullCommand: string;
     let fileExtension: string;
     let targetShell: 'powershell' | 'cmd' | 'bash' | 'zsh' | 'fish' = isWin ? 'powershell' : 'bash';
@@ -121,7 +180,7 @@ Translate the provided ${fromLang} script into a ${toLang} script for the user's
       case 'python': {
         fileExtension = '.py';
         tempFilePath = `${tempFileBase}${fileExtension}`;
-        fs.writeFileSync(tempFilePath, currentCode);
+        writeScriptFile(tempFilePath, currentCode);
         let pythonExecutable = 'python'; 
         if (this.pythonExtApi) {
             try {
@@ -138,7 +197,9 @@ Translate the provided ${fromLang} script into a ${toLang} script for the user's
             // CRITICAL: PowerShell treats a leading quoted string as a STRING
             // literal, not a command invocation. The `&` call operator is
             // required to actually execute a quoted interpreter path.
-            fullCommand = `& "${pythonExecutable}" -u "${relTempPath}"`;
+            // Force Python's own streams to UTF-8 so it never falls back to the
+            // console codepage (the other half of the '??' output corruption).
+            fullCommand = `$env:PYTHONUTF8='1'; $env:PYTHONIOENCODING='utf-8'; & "${pythonExecutable}" -u "${relTempPath}"`;
             targetShell = 'powershell';
         } else {
             fullCommand = `"${pythonExecutable}" -u "${relTempPath}"`;
@@ -150,7 +211,7 @@ Translate the provided ${fromLang} script into a ${toLang} script for the user's
       case 'js':
         fileExtension = '.js';
         tempFilePath = `${tempFileBase}${fileExtension}`;
-        fs.writeFileSync(tempFilePath, currentCode);
+        writeScriptFile(tempFilePath, currentCode);
         const relJsPath = isWin
             ? path.relative(workspaceRoot, tempFilePath)
             : path.relative(workspaceRoot, tempFilePath).replace(/\\/g, '/');
@@ -160,7 +221,7 @@ Translate the provided ${fromLang} script into a ${toLang} script for the user's
       case 'ts':
         fileExtension = '.ts';
         tempFilePath = `${tempFileBase}${fileExtension}`;
-        fs.writeFileSync(tempFilePath, currentCode);
+        writeScriptFile(tempFilePath, currentCode);
         const relTsPath = isWin
             ? path.relative(workspaceRoot, tempFilePath)
             : path.relative(workspaceRoot, tempFilePath).replace(/\\/g, '/');
@@ -173,7 +234,7 @@ Translate the provided ${fromLang} script into a ${toLang} script for the user's
       case 'fish':
         fileExtension = '.sh';
         tempFilePath = `${tempFileBase}${fileExtension}`;
-        fs.writeFileSync(tempFilePath, currentCode);
+        writeScriptFile(tempFilePath, currentCode);
         const relShPath = isWin
             ? path.relative(workspaceRoot, tempFilePath)
             : path.relative(workspaceRoot, tempFilePath).replace(/\\/g, '/');
@@ -193,7 +254,7 @@ Translate the provided ${fromLang} script into a ${toLang} script for the user's
       case 'pwsh':
         fileExtension = '.ps1';
         tempFilePath = `${tempFileBase}${fileExtension}`;
-        fs.writeFileSync(tempFilePath, currentCode);
+        writeScriptFile(tempFilePath, currentCode);
         const relPsPath = isWin
             ? path.relative(workspaceRoot, tempFilePath)
             : path.relative(workspaceRoot, tempFilePath).replace(/\\/g, '/');
@@ -216,7 +277,7 @@ Translate the provided ${fromLang} script into a ${toLang} script for the user's
       case 'bat':
         fileExtension = '.bat';
         tempFilePath = `${tempFileBase}${fileExtension}`;
-        fs.writeFileSync(tempFilePath, currentCode);
+        writeScriptFile(tempFilePath, currentCode);
         const relBatPath = path.relative(workspaceRoot, tempFilePath); // CMD prefers backslashes or forwards, relative is fine
         // Quote inside single quotes so PowerShell's cmd wrapper is not confused
         // by embedded spaces in the workspace path.

@@ -10,9 +10,11 @@ export const readFileTool: ToolDefinition = {
     isDefault: true,
     permissionGroup: 'filesystem_read',
     parameters: [
-        { name: "path", type: "string", description: "The relative path to the file to be read.", required: true }
+        { name: "path", type: "string", description: "The relative path to the file to be read.", required: true },
+        { name: "offset", type: "number", description: "Optional: 0-based line offset to start reading from. Use together with 'limit' to read a large file in parts (e.g. a spilled grep result).", required: false },
+        { name: "limit", type: "number", description: "Optional: maximum number of lines to return starting at 'offset'. If omitted, the rest of the file is returned.", required: false }
     ],
-    async execute(params: { path: string }, env: ToolExecutionEnv, signal: AbortSignal): Promise<{ success: boolean; output: string; }> {
+    async execute(params: { path: string; offset?: number; limit?: number }, env: ToolExecutionEnv, signal: AbortSignal): Promise<{ success: boolean; output: string; }> {
         const rawPath = params.path || (params as any).file_path || (params as any).filePath || (params as any).file || "";
         if (!rawPath) {
             return { success: false, output: "Error: 'path' parameter is required." };
@@ -61,6 +63,23 @@ export const readFileTool: ToolDefinition = {
                     outputText = await env.contextManager.processFile(filePath, Buffer.from(fileContent).toString('base64'));
                 } else {
                     outputText = Buffer.from(fileContent).toString('utf8');
+                }
+
+                // Optional line-range slicing so the agent can read a file in parts
+                // (e.g. paging through a spilled .lollms/grep_result.md without bloating context).
+                const offsetNum = Number(params.offset);
+                const limitNum = Number(params.limit);
+                const hasOffset = Number.isFinite(offsetNum);
+                const hasLimit = Number.isFinite(limitNum);
+                if (hasOffset || hasLimit) {
+                    const allLines = outputText.split('\n');
+                    const totalLines = allLines.length;
+                    const start = hasOffset ? Math.max(0, Math.min(totalLines, Math.floor(offsetNum))) : 0;
+                    const end = hasLimit ? Math.min(totalLines, start + Math.max(0, Math.floor(limitNum))) : totalLines;
+                    const slice = allLines.slice(start, end).join('\n');
+                    const more = end < totalLines ? `; pass offset=${end} to continue` : '';
+                    const header = `[lines ${start + 1}-${end} of ${totalLines}${more}]\n`;
+                    return { success: true, output: header + slice };
                 }
 
                 return { success: true, output: outputText };

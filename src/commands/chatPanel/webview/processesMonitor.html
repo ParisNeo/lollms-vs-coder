@@ -190,6 +190,7 @@ button.secondary { background: var(--vscode-button-secondaryBackground); color: 
 .agent-actions { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
 .agent-actions button { padding: 3px 10px; font-size: 10.5px; }
 .btn-run { background: var(--agent-green) !important; color: #06210f !important; font-weight: 800 !important; }
+.btn-resume { background: var(--agent-sky) !important; color: #04223f !important; font-weight: 800 !important; }
 .btn-attention { background: var(--agent-orange) !important; color: #221200 !important; font-weight: 800 !important; animation: attention-blink 1.4s ease-in-out infinite; }
 @keyframes attention-blink { 0%,100% { box-shadow: 0 0 0 0 rgba(224,138,46,0.0); } 50% { box-shadow: 0 0 0 4px rgba(224,138,46,0.35); } }
 </style>
@@ -315,6 +316,8 @@ function statusLabel(agent) {
   const runningCount = agent.tasks.filter(t => t.status === 'running').length;
   if (runningCount > 0) return 'Pipeline task executing...';
   if (pendingCount > 0) return pendingCount + ' task' + (pendingCount > 1 ? 's' : '') + ' queued';
+  if (agent.needsAttention) return 'LLM is waiting for you';
+  if (agent.canResume) return 'Finished — resumable';
   return 'Idle';
 }
 
@@ -366,6 +369,7 @@ function renderAgents() {
         e.stopPropagation();
         const act = btn.dataset.act;
         if (act === 'run') vscode.postMessage({ command: 'runAgent', discussionId: agent.discussionId });
+        else if (act === 'resume') vscode.postMessage({ command: 'resumeAgent', discussionId: agent.discussionId });
         else if (act === 'attention') vscode.postMessage({ command: 'openAttention', discussionId: agent.discussionId });
       });
     });
@@ -381,6 +385,9 @@ function renderAgentActions(agent) {
   const hasPending = agent.tasks.some(t => t.status === 'pending');
   if (hasPending && !agent.isGenerating) {
     out += '<button class="btn-run" data-act="run">Run queued task</button>';
+  }
+  if (!agent.isGenerating && !agent.needsAttention && !hasPending && agent.canResume) {
+    out += '<button class="btn-resume" data-act="resume">Resume</button>';
   }
   return out;
 }

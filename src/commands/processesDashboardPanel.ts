@@ -9,6 +9,11 @@ import { PipelineManager, PipelineTask, SubAgentInfo } from '../pipelineManager'
 import { LollmsServices } from '../lollmsContext';
 import { Logger } from '../logger';
 
+/** How long a finished/inactive process stays visible so it can be resumed without re-discovery. */
+const RECENT_WINDOW_MS = 30 * 60 * 1000; // 30 minutes
+/** Upper bound on cards rendered at once (active + recent), oldest recency dropped first. */
+const MAX_VISIBLE_AGENTS = 12;
+
 interface SerializedAgent {
     discussionId: string;
     title: string;
@@ -19,6 +24,8 @@ interface SerializedAgent {
     needsAttention: boolean;
     attentionReason?: string;
     hasPipelineEntry: boolean;
+    /** True when the process is not currently generating but can be resumed/relaunched by the user. */
+    canResume: boolean;
 }
 
 /**
@@ -27,6 +34,10 @@ interface SerializedAgent {
  * "what is happening right now" description. Clicking an agent expands an
  * interactive horizontal pipeline timeline; sub-agents branch off with animated
  * information-flow pathways. Right-click opens a context menu (append / stop / skip).
+ *
+ * Processes are never silently hidden: a process that finished recently stays on
+ * the board (within {@link RECENT_WINDOW_MS}) with a Resume button so the user can
+ * append more tasks, relaunch the pipeline, or answer an outstanding LLM call.
  *
  * The monitor can also spawn brand-new background agents (real discussions with a
  * personality + model + optional skills), attach tasks to them, and run them — while
@@ -42,6 +53,8 @@ export class ProcessesDashboardPanel {
     private _disposables: vscode.Disposable[] = [];
     private _isDisposed = false;
     private _pollInterval: NodeJS.Timeout | undefined;
+    /** Tracks the last time each discussion was observed active, so finished ones remain resumable. */
+    private readonly _lastActivity = new Map<string, number>();
 
     public static createOrShow(extensionUri: vscode.Uri, processManager: ProcessManager, services: LollmsServices) {
         const column = vscode.window.activeTextEditor ? vscode.window.activeTextEditor.viewColumn : undefined;
@@ -90,78 +103,118 @@ export class ProcessesDashboardPanel {
         if (this._isDisposed) return;
 
         try {
-            const discussionMap = new Map<string, SerializedAgent>();
-
-            const ensureAgent = (discussionId: string): SerializedAgent => {
-                let a = discussionMap.get(discussionId);
-                if (!a) {
-                    const pl = this._pipelineManager.getPipeline(discussionId);
-                    a = {
-                        discussionId,
-                        title: pl?.title || `Discussion ${discussionId.slice(0, 6)}`,
-                        isGenerating: false,
-                        currentDescription: '',
-                        tasks: pl?.tasks ? [...pl.tasks] : [],
-                        subAgents: pl?.subAgents ? Array.from(pl.subAgents.values()) : [],
-                        needsAttention: false,
-                        attentionReason: this._pipelineManager.getAttentionReason(discussionId),
-                        hasPipelineEntry: !!pl
-                    };
-                    a.needsAttention = !!a.attentionReason;
-                    discussionMap.set(discussionId, a);
-                }
-                return a;
-            };
-
-            // 1) Discussions with an active logical process
-            for (const p of this._processManager.getAll()) {
-                const a = ensureAgent(p.discussionId);
-                const desc = (p.description || '').toLowerCase();
-                if (!desc.includes('title') && !desc.includes('counting')) {
-                    a.isGenerating = true;
-                    a.currentDescription = p.description || 'Working...';
-                }
-            }
-
-            // 2) Discussions tracked by the pipeline manager (queued / running / spawned agents)
-            for (const pl of this._pipelineManager.getAll()) {
-                const a = ensureAgent(pl.discussionId);
-                a.tasks = [...pl.tasks];
-                a.subAgents = Array.from(pl.subAgents.values());
-                a.hasPipelineEntry = true;
-                a.attentionReason = this._pipelineManager.getAttentionReason(pl.discussionId);
-                a.needsAttention = !!a.attentionReason;
-                const running = pl.tasks.find(t => t.status === 'running');
-                if (running && !a.isGenerating) {
-                    a.isGenerating = true;
-                    a.currentDescription = a.currentDescription || 'Executing pipelined task...';
-                }
-            }
-
-            // 3) Discussion title enrichment from live chat panels
-            try {
-                ChatPanel.panels.forEach((panel, discId) => {
-                    const disc = panel.getCurrentDiscussion();
-                    if (disc && disc.title) {
-                        const a = discussionMap.get(discId);
-                        if (a) a.title = disc.title;
-                    }
-                });
-            } catch { /* non-fatal */ }
-
-            // Show agents that are generating, have any queued/running task, need attention,
-            // or were explicitly spawned as a background agent (has a pipeline entry).
-            const agents = Array.from(discussionMap.values()).filter(a =>
-                a.isGenerating ||
-                a.needsAttention ||
-                a.tasks.some(t => t.status === 'running' || t.status === 'pending') ||
-                (a.hasPipelineEntry && a.tasks.length > 0)
-            );
-
+            const agents = this.collectAgentsPayload();
             this._panel.webview.postMessage({ command: 'updateAgents', agents });
         } catch (e: any) {
             Logger.error(`Failed to collect process agents: ${e?.message || e}`);
         }
+    }
+
+    private collectAgentsPayload(): SerializedAgent[] {
+        const now = Date.now();
+
+        // Drop recency entries that aged out of the window so they stop keeping cards alive.
+        for (const [id, ts] of this._lastActivity) {
+            if (now - ts > RECENT_WINDOW_MS) this._lastActivity.delete(id);
+        }
+
+        const discussionMap = new Map<string, SerializedAgent>();
+
+        const ensureAgent = (discussionId: string): SerializedAgent => {
+            let a = discussionMap.get(discussionId);
+            if (!a) {
+                const pl = this._pipelineManager.getPipeline(discussionId);
+                a = {
+                    discussionId,
+                    title: pl?.title || `Discussion ${discussionId.slice(0, 6)}`,
+                    isGenerating: false,
+                    currentDescription: '',
+                    tasks: pl?.tasks ? [...pl.tasks] : [],
+                    subAgents: pl?.subAgents ? Array.from(pl.subAgents.values()) : [],
+                    needsAttention: false,
+                    attentionReason: this._pipelineManager.getAttentionReason(discussionId),
+                    hasPipelineEntry: !!pl,
+                    canResume: false
+                };
+                a.needsAttention = !!a.attentionReason;
+                discussionMap.set(discussionId, a);
+            }
+            return a;
+        };
+
+        // 1) Discussions with an active logical process
+        for (const p of this._processManager.getAll()) {
+            const a = ensureAgent(p.discussionId);
+            const desc = (p.description || '').toLowerCase();
+            if (!desc.includes('title') && !desc.includes('counting')) {
+                a.isGenerating = true;
+                a.currentDescription = p.description || 'Working...';
+                this._lastActivity.set(p.discussionId, now);
+            }
+        }
+
+        // 2) Discussions tracked by the pipeline manager (queued / running / spawned agents)
+        for (const pl of this._pipelineManager.getAll()) {
+            const a = ensureAgent(pl.discussionId);
+            a.tasks = [...pl.tasks];
+            a.subAgents = Array.from(pl.subAgents.values());
+            a.hasPipelineEntry = true;
+            a.attentionReason = this._pipelineManager.getAttentionReason(pl.discussionId);
+            a.needsAttention = !!a.attentionReason;
+            const running = pl.tasks.find(t => t.status === 'running');
+            if (running && !a.isGenerating) {
+                a.isGenerating = true;
+                a.currentDescription = a.currentDescription || 'Executing pipelined task...';
+            }
+            if (a.isGenerating || a.needsAttention || pl.tasks.some(t => t.status === 'running' || t.status === 'pending')) {
+                this._lastActivity.set(pl.discussionId, now);
+            }
+        }
+
+        // 3) Keep recently-active discussions on the board even after they finished,
+        //    so the user can append, relaunch, or resume them.
+        for (const id of this._lastActivity.keys()) {
+            ensureAgent(id);
+        }
+
+        // 4) Discussion title enrichment from live chat panels
+        try {
+            ChatPanel.panels.forEach((panel, discId) => {
+                const disc = panel.getCurrentDiscussion();
+                if (disc && disc.title) {
+                    const a = discussionMap.get(discId);
+                    if (a) a.title = disc.title;
+                }
+            });
+        } catch { /* non-fatal */ }
+
+        const all = Array.from(discussionMap.values());
+        for (const a of all) {
+            const hasPendingWork = a.tasks.some(t => t.status === 'pending' || t.status === 'running');
+            const recentlyActive = this._lastActivity.has(a.discussionId);
+            a.canResume = !a.isGenerating && !a.needsAttention && (hasPendingWork || recentlyActive);
+        }
+
+        const visible = all.filter(a =>
+            a.isGenerating ||
+            a.needsAttention ||
+            a.tasks.some(t => t.status === 'running' || t.status === 'pending') ||
+            (a.hasPipelineEntry && a.tasks.length > 0) ||
+            a.canResume
+        );
+
+        // Active first, then attention, then queued work, then most-recently-active.
+        const priority = (a: SerializedAgent) =>
+            a.isGenerating ? 3 :
+            a.needsAttention ? 2 :
+            a.tasks.some(t => t.status === 'running' || t.status === 'pending') ? 1 : 0;
+
+        visible.sort((x, y) =>
+            priority(y) - priority(x) ||
+            (this._lastActivity.get(y.discussionId) || 0) - (this._lastActivity.get(x.discussionId) || 0)
+        );
+
+        return visible.slice(0, MAX_VISIBLE_AGENTS);
     }
 
     private async _sendInitOptions() {
@@ -220,8 +273,29 @@ export class ProcessesDashboardPanel {
                     const panel = ChatPanel.panels.get(discId);
                     if (panel) {
                         panel.runNextPipelineTask();
+                        this._lastActivity.set(discId, Date.now());
                     } else {
                         vscode.window.showWarningMessage('This agent has no open panel. Open its discussion first.');
+                    }
+                    this.refresh();
+                    break;
+                }
+                case 'resumeAgent': {
+                    const discId = msg.discussionId as string;
+                    if (!discId) break;
+                    this._lastActivity.set(discId, Date.now());
+                    const pl = this._pipelineManager.getPipeline(discId);
+                    const hasPending = !!pl?.tasks?.some(t => t.status === 'pending');
+                    const panel = ChatPanel.panels.get(discId);
+                    if (panel) {
+                        // Surface the discussion so the user lands on the last round / continue button.
+                        try { panel._panel.reveal(undefined, false); } catch { /* ignore */ }
+                        try { panel._panel.webview.postMessage({ command: 'focusChatAndScrollToLast' }); } catch { /* ignore */ }
+                        if (hasPending) {
+                            try { panel.runNextPipelineTask(); } catch { /* ignore */ }
+                        }
+                    } else {
+                        vscode.commands.executeCommand('lollms-vs-coder.switchDiscussion', discId);
                     }
                     this.refresh();
                     break;
@@ -260,6 +334,7 @@ export class ProcessesDashboardPanel {
                     if (!discId || !prompt) break;
                     // Queue only — the user explicitly presses Run to start the agent.
                     this._pipelineManager.appendTask(discId, prompt);
+                    this._lastActivity.set(discId, Date.now());
                     vscode.window.setStatusBarMessage(`Task queued for ${discId.slice(0, 8)}. Press Run to start.`, 3000);
                     this.refresh();
                     break;

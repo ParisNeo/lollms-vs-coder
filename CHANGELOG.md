@@ -4,6 +4,10 @@ Of course! Here is the updated changelog for version **0.3.7**, incorporating th
 
 All notable changes to the "Lollms VS Coder" extension will be documented in this file.
 
+## [2026-12-14 09:58]
+
+- fix: version bump for lollms-vs-coder to v1.1.46
+
 ## [2026-12-14 09:02]
 
 - Update chat UI and tool plugin components, improve script execution flow, refine memory management in project panels

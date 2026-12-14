@@ -975,9 +975,17 @@ export async function handleExtensionMessage(event: MessageEvent) {
                 }
                 break;
             }
+            case 'compressionProgress':
+                import('./compressionProgress.js')
+                    .then(m => m.handleCompressionProgress(message.step))
+                    .catch(() => { /* HUD is best-effort and must never break the handler */ });
+                break;
             case 'setGeneratingState':
                 // If we are stopping, explicitly ensure overlays are hidden and finalize any pending streams
                 if (!message.isGenerating) {
+                    import('./compressionProgress.js')
+                        .then(m => m.clearCompressionProgress())
+                        .catch(() => { /* HUD is best-effort */ });
                     const roundBar = document.getElementById('round-progress-bar-container');
                     if (roundBar) roundBar.style.display = 'none';
                     document.querySelectorAll('.try-fix-failed-btn[data-requesting="true"]').forEach((b: any) => {

@@ -246,7 +246,14 @@ If you need to modify this file, write and execute a script (e.g., Python with o
                             });
                             return {
                                 success: false,
-                                output: `🛑 USER REJECTED DIFF: ${writeValidation.reason || 'User rejected the proposed edit after reviewing the diff.'}`
+                                output:
+                                    `🚫 USER REJECTED DIFF: ${writeValidation.reason || 'User rejected the proposed edit after reviewing the diff.'}\n` +
+                                    `The user rejected this change. If you attempted a large rewrite or shrink of the file, that is the likely cause — it risks losing existing code.\n` +
+                                    `DO NOT resend the whole file. Instead:\n` +
+                                    `  1. Use the \`patch\` action with short SEARCH/REPLACE blocks (1-5 lines of context) to change only what is needed, OR\n` +
+                                    `  2. Use \`update_symbol\` to replace a single already-loaded function/class/method, OR\n` +
+                                    `  3. Use \`delete_code\` to remove specific stale lines.\n` +
+                                    `Keep the existing, working code intact.`
                             };
                         }
                         env.agentManager?.securityGuard?.recordAudit?.({

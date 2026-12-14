@@ -167,7 +167,17 @@ ${params.instructions}
                         target: params.file_path,
                         reason: validation.reason || 'User rejected risky overwrite after reviewing diff.'
                     });
-                    return { success: false, output: `🛑 SECURITY BLOCK: User rejected overwrite after diff review (${validation.reason}).` };
+                    return {
+                        success: false,
+                        output:
+                            `🚫 USER REJECTED FULL-FILE REWRITE (${validation.reason || 'risky overwrite'}).\n` +
+                            `The user rejected this change. This usually means you tried to OVERWRITE the whole file instead of making a surgical edit, and that risked losing existing code.\n` +
+                            `DO NOT resend the entire file with generate_code. Instead:\n` +
+                            `  1. Use the \`patch\` action with short SEARCH/REPLACE blocks (1-5 lines of context) to change only what is needed, OR\n` +
+                            `  2. Use \`update_symbol\` to replace a single already-loaded function/class/method, OR\n` +
+                            `  3. Use \`delete_code\` to remove specific stale lines.\n` +
+                            `Keep the existing, working code intact.`
+                    };
                 }
                 env.agentManager?.securityGuard?.recordAudit?.({
                     verdict: 'confirmed',

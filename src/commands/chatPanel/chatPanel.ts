@@ -6715,7 +6715,28 @@ The user has CONFIRMED and VALIDATED your plan.
                     let toolDisplayName = action.tag;
 
                     // Per-action duplicate guard (catches identical repeated calls within a batch and across rounds).
-                    const actionFingerprint = `${action.tag}:${(action.attrStr || '').trim()}:${(action.params || '').trim()}`;
+                    // For native tool calls (generic `lollms_tool` wrapper) the real identity lives in the
+                    // JSON `arguments`; two calls with DIFFERENT arguments (e.g. distinct show_file windows)
+                    // must NOT collide, so canonicalize the arguments with sorted keys instead of using the
+                    // raw wrapper attrStr/params (which are identical across every native call of the same tool).
+                    let actionFingerprint: string;
+                    if (action.tag === 'lollms_tool') {
+                        let nativeName = '';
+                        let nativeArgsKey = '';
+                        try {
+                            const pj = JSON.parse(action.params || '{}');
+                            nativeName = String(pj?.name || '');
+                            const args = pj?.arguments ?? {};
+                            const sortedArgs: Record<string, any> = {};
+                            for (const k of Object.keys(args).sort()) sortedArgs[k] = args[k];
+                            nativeArgsKey = JSON.stringify(sortedArgs);
+                        } catch {
+                            nativeArgsKey = (action.params || '').trim();
+                        }
+                        actionFingerprint = `lollms_tool:${nativeName}:${nativeArgsKey}`;
+                    } else {
+                        actionFingerprint = `${action.tag}:${(action.attrStr || '').trim()}:${(action.params || '').trim()}`;
+                    }
                     const isDuplicateAction = executedActionFingerprints.has(actionFingerprint) && !isDuplicateRepetition;
                     if (!isDuplicateAction) executedActionFingerprints.add(actionFingerprint);
 
@@ -6745,8 +6766,8 @@ The user has CONFIRMED and VALIDATED your plan.
                     try {
                         if (isDuplicateRepetition || isDuplicateAction) {
                             isSuccess = false;
-                            toolResult = `Error: REPETITIVE CALL DETECTED. You already executed this exact action (${action.tag}) with identical parameters. Do NOT repeat it � use a different tool, different arguments, or proceed to your final answer.`;
-                            completedDynamicActions.push(`Attempted duplicate action ${action.tag} (BLOCKED).`);
+                            toolResult = `Error: REPETITIVE CALL DETECTED. You already executed this exact action (${pendingRawLabel}) with identical parameters. Do NOT repeat it use a different tool, different arguments, or proceed to your final answer.`;
+                            completedDynamicActions.push(`Attempted duplicate action ${pendingRawLabel} (BLOCKED).`);
                         } else if (action.tag === 'get_tree') {
                             const attrStr = action.attrStr || '';
                             const pathM = attrStr.match(/(?:path|dir|folder)=["']([^"']+)["']/i);
@@ -7566,7 +7587,9 @@ The user has CONFIRMED and VALIDATED your plan.
                         } else if (action.tag === 'execute_code') {
                             const attrStr = action.attrStr || '';
                             const langMatch = attrStr.match(/\blang=["']?([\w\-\+#.]+)["']?/i);
-                            const lang = (langMatch ? langMatch[1] : 'bash').toLowerCase();
+                            const rawLang = (langMatch ? langMatch[1] : 'bash').trim().toLowerCase();
+                            const langResolution = resolveExecuteCodeLang(rawLang);
+                            const lang = langResolution.ok ? langResolution.lang : rawLang;
                             const isBackground = /\bbackground=["']?true["']?/i.test(attrStr);
                             const waitSMatch = attrStr.match(/\bwait_s=["']?(\d+)["']?/i);
                             const timeoutSMatch = attrStr.match(/\btimeout_s=["']?(\d+)["']?/i);
@@ -7578,7 +7601,11 @@ The user has CONFIRMED and VALIDATED your plan.
                             const codeBody = stripToolCallWrapperArtifacts(action.params).trim();
                             toolDisplayName = isBackground ? `${lang} (bg)` : (scriptNameMatch ? `${lang}:${scriptNameMatch[1]}` : lang);
 
-                            if (!codeBody) {
+                            if (!langResolution.ok) {
+                                toolResult = `Error: Unsupported \`lang="${rawLang}"\` for &lt;execute_code>. ${langResolution.error} Nothing was executed.`;
+                                isSuccess = false;
+                                completedDynamicActions.push(`Rejected unsupported lang "${rawLang}"`);
+                            } else if (!codeBody) {
                                 toolResult = "Error: Empty <execute_code> body � nothing to execute.";
                                 isSuccess = false;
                             } else if (!folders || folders.length === 0) {
@@ -7725,6 +7752,18 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                                                 fsMod.writeFileSync(scriptPath, codeBody, 'utf8');
                                                 cmd = 'node';
                                                 cmdArgs = [scriptPath];
+                                            } else if (lang === 'bash') {
+                                                scriptPath = pathMod.join(tempDir, `lollms_exec_${stamp}.sh`);
+                                                fsMod.writeFileSync(scriptPath, codeBody, 'utf8');
+                                                cmd = process.platform === 'win32' ? 'bash' : 'bash';
+                                                cmdArgs = [scriptPath];
+                                            } else if (lang === 'cmd') {
+                                                scriptPath = pathMod.join(tempDir, `lollms_exec_${stamp}.cmd`);
+                                                fsMod.writeFileSync(scriptPath, codeBody, 'utf8');
+                                                cmd = process.platform === 'win32' ? 'cmd' : 'sh';
+                                                cmdArgs = process.platform === 'win32'
+                                                    ? ['/d', '/c', scriptPath]
+                                                    : [scriptPath];
                                             } else {
                                                 cmd = process.platform === 'win32' ? 'powershell' : 'bash';
                                                 if (process.platform === 'win32') {
@@ -18776,4 +18815,45 @@ ${langGuidance}
         await FileRepairStudioPanel.createOrShowWorkspaceRepair(this._extensionUri, this._services);
     }
 
+}
+
+/**
+ * Canonical form a user/LLM may pass as `lang` for <execute_code> mapped to the
+ * interpreter that will actually run it. Keeps validation and dispatch in sync.
+ */
+const EXECUTE_CODE_LANG_ALIASES: Readonly<Record<string, string>> = {
+    // Python family
+    python: 'python', python3: 'python', py: 'python',
+    // JavaScript family (both are run through Node)
+    node: 'node', nodejs: 'node', javascript: 'node', js: 'node', mjs: 'node', cjs: 'node',
+    // POSIX shells
+    bash: 'bash', sh: 'bash', shell: 'bash', zsh: 'bash', fish: 'bash',
+    // PowerShell
+    powershell: 'powershell', pwsh: 'powershell', ps1: 'powershell',
+    // Windows CMD
+    cmd: 'cmd', bat: 'cmd', batch: 'cmd',
+};
+
+const SUPPORTED_EXECUTE_CODE_LANGS: readonly string[] = [
+    'python', 'node', 'bash', 'powershell', 'cmd'
+];
+
+/**
+ * Validates and normalizes the `<execute_code lang="...">` attribute BEFORE dispatch.
+ * Unsupported values are rejected outright — they MUST NOT fall through to a default
+ * shell (silent command execution under an unintended interpreter is a security risk).
+ */
+function resolveExecuteCodeLang(rawLang: string): { ok: true; lang: string } | { ok: false; error: string } {
+    const normalized = (rawLang || '').trim().toLowerCase();
+    if (!normalized) {
+        return { ok: false, error: `A non-empty lang is required. Supported: ${SUPPORTED_EXECUTE_CODE_LANGS.join(', ')}.` };
+    }
+    const resolved = EXECUTE_CODE_LANG_ALIASES[normalized];
+    if (!resolved) {
+        return {
+            ok: false,
+            error: `Unsupported language '${normalized}'. Supported: ${SUPPORTED_EXECUTE_CODE_LANGS.join(', ')} (aliases like py, js, pwsh, sh are accepted).`
+        };
+    }
+    return { ok: true, lang: resolved };
 }

@@ -124,9 +124,15 @@ export const executeCommandTool: ToolDefinition = {
         }
 
         const gateRes = await ContextPoisoningGate.sanitizeExecutionOutput(result.output || '', 'execute_command', { signal });
+        // Non-empty guarantee + command echo: empty output must be explicit, never blank.
+        const rawOutput = (gateRes.sanitizedOutput || '').trim();
+        const cmdPreview = params.command.length > 120 ? params.command.slice(0, 120) + '…' : params.command;
+        const finalOutput = rawOutput.length > 0
+            ? gateRes.sanitizedOutput
+            : `[LOLLMS_EXEC] CMD: ${cmdPreview}\nexited rc=${result.success ? 0 : 1} | stdout EMPTY | stderr EMPTY`;
         return {
             success: result.success && !gateRes.blocked,
-            output: gateRes.sanitizedOutput
+            output: finalOutput
         };
         }
 };

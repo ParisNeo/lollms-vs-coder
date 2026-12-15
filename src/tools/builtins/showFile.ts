@@ -7,6 +7,42 @@ import { resolveAuthorizedScoutPath } from '../../utils/authorizedScoutRoots';
 export type ShowFileMode = 'full' | 'symbols' | 'symbols_expanded' | 'window';
 
 /**
+ * Strip the synthetic decoration emitted by `contextManager.readSpecificFiles` around
+ * inline file content. That wrapper produces up to TWO leading decoration lines:
+ *
+ *   <!-- START FILE: <path> (<n> lines)[ <notice>]  -->
+ *   <file path="<path>"[ attrs]>
+ *   <real file content...>
+ *   <!-- END FILE: <path>  -->
+ *
+ * Left unstripped, those lines inflate the displayed line numbers and the header total
+ * by a constant offset. We remove both leading lines and both trailing lines so the
+ * returned text contains ONLY the real file content.
+ */
+function stripFileBanner(raw: string): string {
+    const lines = raw.replace(/\r\n/g, '\n').split('\n');
+    while (lines.length > 0) {
+        const first = lines[0].trim();
+        if (/^<!--\s*START FILE:/.test(first)) { lines.shift(); continue; }
+        if (new RegExp('^' + String.fromCharCode(60) + 'file\\s').test(first)) { lines.shift(); continue; }
+        break;
+    }
+    while (lines.length > 0) {
+        const last = lines[lines.length - 1].trim();
+        if (/^<!--\s*END FILE:/.test(last)) { lines.pop(); continue; }
+        if (/^<\/file>$/.test(last)) { lines.pop(); continue; }
+        if (/<\/file>\s*(<!--\s*END FILE:.*)?$/.test(last)) {
+            const cleaned = lines[lines.length - 1].replace(/<\/file>\s*(<!--\s*END FILE:.*)?$/, '').trimEnd();
+            if (cleaned === '') { lines.pop(); } else { lines[lines.length - 1] = cleaned; }
+            break;
+        }
+        break;
+    }
+    return lines.join('\n');
+}
+
+
+/**
  * Parse a 1-based inclusive line window from either an explicit `from`/`to` pair or a
  * `lines` spec such as "10-50", "10:50", "10..50", or a single "42" (one line).
  * Returns null when no window was requested (both ends unset).
@@ -316,16 +352,7 @@ export const showFileTool: ToolDefinition = {
                 // Strip a synthetic `<file path="...">` banner (if the context manager
                 // prepended one) so it is neither displayed nor counted as line 1.
                 // Only treat it as a banner when it is literally the first line.
-                let rawText = contentBlock;
-                const bannerMatch = new RegExp('^<' + 'file\\b[^>\\n]*>\\r?\\n').exec(contentBlock);
-                if (bannerMatch) {
-                    rawText = contentBlock.substring(bannerMatch[0].length);
-                }
-                const closeTag = '</' + 'file>';
-                const closeTagIdx = rawText.lastIndexOf(closeTag);
-                if (closeTagIdx !== -1) {
-                    rawText = rawText.substring(0, closeTagIdx);
-                }
+                const rawText = stripFileBanner(contentBlock);
                 const plainText = rawText.replace(/\r?\n$/, '');
                 // Count from the un-stripped rawText so a file ending in a blank line is
                 // not under-counted; the trailing-newline strip above only tidies the fence.
@@ -357,22 +384,9 @@ export const showFileTool: ToolDefinition = {
                 if (openDoc) return { text: openDoc.getText() };
                 const contentBlock = await env.contextManager.readSpecificFiles([displayPath]);
                 if (contentBlock) {
-                    // Strip a synthetic leading `<file path="...">` banner (if any) so its
-                    // line is never counted as line 1 of the real content.
-                    let inner = contentBlock;
-                    const bannerMatch = new RegExp('^<' + 'file\\b[^>\\n]*>\\r?\\n').exec(inner);
-                    if (bannerMatch) {
-                        inner = inner.substring(bannerMatch[0].length);
-                    }
-                    const closeTag = '</' + 'file>';
-                    const closeTagIdx = inner.lastIndexOf(closeTag);
-                    if (closeTagIdx !== -1) {
-                        // Do NOT strip the trailing newline: splitLogicalLines treats a
-                        // final newline as a terminator, so stripping first would collapse
-                        // a genuine trailing blank line (e.g. "a\n\n") and under-count by one.
-                        return { text: inner.substring(0, closeTagIdx) };
-                    }
-                    return { text: inner };
+                    // Strip the synthetic START FILE / <file> banner (if any) so its
+                    // decoration lines are never counted as line 1 of the real content.
+                    return { text: stripFileBanner(contentBlock) };
                 }
                 try {
                     const bytes = await vscode.workspace.fs.readFile(resolution.uri);

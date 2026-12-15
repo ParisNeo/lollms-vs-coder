@@ -93,7 +93,7 @@ export class FailureMemory {
         Your current hypothesis involving \`${lastTool}\` has failed multiple times. 
         STRICT DEBUGGING PROTOCOL:
         1. **SKEPTICISM**: Your current understanding of the internal state is WRONG.
-        2. **INSTRUMENTATION**: Before proposing another fix, you MUST use \`edit_code\` to add print statements/logs to the failing area.
+        2. **INSTRUMENTATION**: Before proposing another fix, you MUST add print statements/logs to the failing area using the standard \`<file>\` tag to edit the target file.
         3. **EMPIRICAL DATA**: Run the code, observe the NEW logs, and only then proceed. Do not guess again.`,
 
             `### 🚨 REPETITION CIRCUIT BREAKER
@@ -116,7 +116,7 @@ export class FailureMemory {
             `### 🐚 SHELL HYGIENE VIOLATION
             Your last command failed because you tried to run complex logic inside 'execute_command' on a Windows host.
             The error "is not recognized as an internal or external command" proves that your quoting or newlines broke the shell.
-            MANDATORY: You are now FORBIDDEN from using Python one-liners. You MUST use 'generate_code' to create a script file in '.lollms/scripts/' and then run it.`,
+            MANDATORY: You are FORBIDDEN from using Python one-liners. You MUST create a script file in '.lollms/scripts/' using the standard \`<file>\` tag (action="write") and then run it.`,
 
             `### 🛠️ TOOL IMPLEMENTATION ALERT
             The error output indicates a crash in the tool's source code (e.g., TypeError, undefined reference).

@@ -227,7 +227,17 @@ export class ProcessesDashboardPanel {
                 const raw = await this._services.lollmsAPI.getModels();
                 models = raw.map((m: any) => ({ id: m.id, name: m.name || m.id }));
             } catch { /* offline: leave empty, user can type */ }
-            this._panel.webview.postMessage({ command: 'initOptions', personalities, models });
+            const protocols = [
+                { key: 'debugMode', label: 'Debug mode', default: false },
+                { key: 'verifierMode', label: 'Verifier mode', default: false },
+                { key: 'testMode', label: 'Test mode', default: false },
+                { key: 'documentationMode', label: 'Documentation mode', default: false },
+                { key: 'gitAutoWorkflow', label: 'Git auto-workflow', default: true },
+                { key: 'multiAgentMode', label: 'Multi-agent mode', default: true },
+                { key: 'nativeToolCalling', label: 'Native tool calling', default: true },
+                { key: 'enableImages', label: 'Enable images', default: false }
+            ];
+            this._panel.webview.postMessage({ command: 'initOptions', personalities, models, protocols });
         } catch (e: any) {
             Logger.error(`Failed to send init options: ${e?.message || e}`);
         }
@@ -235,7 +245,7 @@ export class ProcessesDashboardPanel {
 
     private _setWebviewMessageListener(webview: vscode.Webview) {
         webview.onDidReceiveMessage(async (msg) => {
-            switch (msg.command) {
+            switch (msg.command || msg.type) {
                 case 'ready':
                     await this._sendInitOptions();
                     this.refresh();
@@ -246,13 +256,19 @@ export class ProcessesDashboardPanel {
                 case 'createAgent': {
                     const opts = {
                         title: String(msg.title || '').trim() || 'Background Agent',
-                        personalityId: msg.personalityId ? String(msg.personalityId) : undefined,
+                        personalityId: (msg.personalityId || msg.personality) ? String(msg.personalityId || msg.personality) : undefined,
                         model: msg.model ? String(msg.model) : undefined,
-                        importedSkills: Array.isArray(msg.importedSkills) ? msg.importedSkills.map(String) : []
+                        importedSkills: Array.isArray(msg.importedSkills) ? msg.importedSkills.map(String) : [],
+                        protocols: msg.protocols && typeof msg.protocols === 'object' ? msg.protocols : undefined
                     };
                     try {
                         const { discussion, panel } = await ChatPanel.createBackgroundAgent(this._services, opts);
                         this._pipelineManager.setTitle(discussion.id, discussion.title);
+                        // Keep the freshly-spawned agent visible on the board even before it starts
+                        // generating: seed the recency window so the visibility filter (which otherwise
+                        // requires isGenerating/attention/pending-task/pipeline) does not drop it, and so
+                        // it is offered as a resumable card in the "recently active" tail.
+                        this._lastActivity.set(discussion.id, Date.now());
                         const firstTask = String(msg.firstTask || '').trim();
                         if (firstTask) {
                             this._pipelineManager.appendTask(discussion.id, firstTask);

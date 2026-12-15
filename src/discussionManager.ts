@@ -207,7 +207,7 @@ export class DiscussionManager {
             disableProjectContext: false,
             projectMemoryEnabled: true,
             gitWorkflow: false,
-            gitAutoWorkflow: false,
+            gitAutoWorkflow: true,
             includeGitInfo: config.get<boolean>('git.includeGitInfo') ?? false,
             peekEnabled: true,
             autoApply: false,

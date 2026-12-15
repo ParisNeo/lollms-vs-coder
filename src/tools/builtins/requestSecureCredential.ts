@@ -3,7 +3,7 @@ import { ToolDefinition, ToolExecutionEnv } from '../tool';
 
 export const requestSecureCredentialTool: ToolDefinition = {
     name: "request_secure_credential",
-    description: "Requests a secure credential (like a password, API key, or connection URL) from the user. The agent will receive a UUID placeholder (e.g., SEC-xxxx) instead of the actual value. Use this UUID directly in subsequent tool calls (e.g. in execute_command or generate_code). The system will automatically replace the UUID with the real value before execution, keeping it hidden from chat logs and LLM memory.",
+    description: "Requests a secure credential (like a password, API key, or connection URL) from the user. The agent will receive a UUID placeholder (e.g., SEC-xxxx) instead of the actual value. Use this UUID directly in subsequent tool calls (e.g. in execute_command or file content). The system will automatically replace the UUID with the real value before execution, keeping it hidden from chat logs and LLM memory.",
     isAgentic: true,
     isDefault: true,
     parameters: [

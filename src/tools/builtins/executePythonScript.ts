@@ -5,6 +5,7 @@ import { ContextPoisoningGate } from '../../security/contextPoisoningGate';
 import { normalizeScriptType, logScriptExecution } from './scriptType';
 import * as path from 'path';
 import * as os from 'os';
+import * as fs from 'fs';
 
 /**
  * Split a raw CLI arg string into tokens while respecting single and double
@@ -170,6 +171,17 @@ export const executePythonScriptTool: ToolDefinition = {
         const scriptAbsPath = path.isAbsolute(params.script_path)
             ? params.script_path
             : path.resolve(rootPath, params.script_path);
+
+        // Pre-flight existence check: fail loudly instead of letting the wrapper
+        // run a missing script and return an empty/opaque result.
+        if (!fs.existsSync(scriptAbsPath)) {
+            return {
+                success: false,
+                output: `[LOLLMS_EXEC] execute_python_script: script not found at "${params.script_path}" (resolved: ${scriptAbsPath}).\n` +
+                        `This tool runs an EXISTING .py file; it does not accept an inline script body. ` +
+                        `Write the file first (e.g. via <file action="write">) and pass its path as script_path.`
+            };
+        }
         // On Windows the wrapper runs the script through PowerShell, where a leading
         // quoted token is treated as a STRING, not a command. The `&` call operator is
         // required to actually invoke the quoted interpreter path (e.g. a venv python.exe).
@@ -177,9 +189,14 @@ export const executePythonScriptTool: ToolDefinition = {
         logScriptExecution('execute_python_script', scriptType, params.script_path);
         const runRes = await env.agentManager!.runCommand(`${callOperator}"${pythonScriptExec}" "${scriptAbsPath}"${argsStr}`, signal, { timeoutMs });
         const gateRes = await ContextPoisoningGate.sanitizeExecutionOutput(runRes.output || '', `execute_python_script://${params.script_path}`, { signal });
+        // Non-empty guarantee: empty output is indistinguishable from dropped output.
+        const rawOutput = (gateRes.sanitizedOutput || '').trim();
+        const finalOutput = rawOutput.length > 0
+            ? gateRes.sanitizedOutput
+            : `[LOLLMS_EXEC] execute_python_script "${params.script_path}" completed (success=${runRes.success}) with EMPTY stdout/stderr.`;
         return {
             success: runRes.success && !gateRes.blocked,
-            output: gateRes.sanitizedOutput
+            output: finalOutput
         };
     }
 };

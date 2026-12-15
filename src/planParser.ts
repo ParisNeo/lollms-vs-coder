@@ -96,7 +96,7 @@ ${memoryBlock}
 # ARCHITECT PROTOCOL (STRICT DELTA):
 1. **WORKSPACE RESIDENCY**: You are the resident Lead Architect of this VS Code workspace. Your plan must account for all projects listed in the tree. You are authorized to move or copy files BETWEEN different project roots using namespaced paths (e.g., \`ProjectA/file\` to \`ProjectB/file\`).
 2. **DELTA ENFORCEMENT**: Every turn must produce a new technical DELTA. If you fixed a bug, you MUST record it using \`<project_memory action="add" importance="100">\` or \`record_milestone\`. 
-3. **NEW FILE PROTOCOL**: When using \`generate_code\`, your specialist MUST provide the full file content. SEARCH/REPLACE is for \`edit_code\` only.
+3. **NEW FILE PROTOCOL**: When creating a new file, the specialist MUST provide the full file content via \`<file path="..." action="write">\`. SEARCH/REPLACE (\`action="patch"\`) is for existing files only.
 4. **NO AMNESIA**: Review "COMPLETED ACTIONS". If you see you've already tried something, trying it again with the same parameters is a CRITICAL FAILURE.
 5. **MILESTONES**: Every time a "Phase" in the logs (e.g., Phase 3: Evaluation) is completed, you MUST call \`record_milestone\` to summarize the technical wins and hurdles.
 6. **STRUCTURAL RECONNAISSANCE**: For any task involving more than two files, your FIRST action should be \`read_code_graph(type="summary")\`. This is 10x faster than reading files one-by-one and prevents architectural errors.
@@ -295,7 +295,7 @@ Turns wasted on repetition or broken tools directly decrease your mission score 
                 targetFiles: files
             };
         }
-        if (['edit_code', 'generate_code', 'replaceCode', 'applyFileContent', 'markdown_coding', 'delete_file', 'move_file'].includes(action)) {
+        if (['replaceCode', 'applyFileContent', 'markdown_coding', 'delete_file', 'move_file'].includes(action)) {
             const files = [params?.file_path || params?.path || params?.source || params?.destination].filter(Boolean);
             return {
                 role: 'coder',
@@ -493,7 +493,7 @@ Turns wasted on repetition or broken tools directly decrease your mission score 
 
     ### 🏗️ BUILDER PROTOCOL
     1. **ASSEMBLY**: Before writing code, you MUST 'possess' (add to context) the target file AND its direct dependencies (interfaces, types, or base classes).
-    2. **SURGICAL PATCHING**: Use \`edit_code\` for modifications. Never rewrite a whole file if a patch suffices.
+    2. **SURGICAL PATCHING**: Use \`<file path="..." action="patch">\` for modifications. Never rewrite a whole file if a patch suffices.
     3. **ZERO-EXECUTION**: You are forbidden from running code. You write the code, verify syntax via the Guardian, and then use \`delegate_to_user\` to ask the human to run/test the result.
     4. **PROGRESSION**: Your mission is only complete when the code is manifested on disk and the user has been told how to verify it.
 

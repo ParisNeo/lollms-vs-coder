@@ -95,15 +95,27 @@ export class CoderPromptBuilder {
     }
 
 
-    public static buildPhasedContextAndInstrumentationProtocol(options?: { isExport?: boolean; isFastMode?: boolean; peekEnabled?: boolean; sparseMode?: boolean; grepEnabled?: boolean; symbolMode?: boolean; nativeToolCalling?: boolean }): string {
+    public static buildPhasedContextAndInstrumentationProtocol(options?: { isExport?: boolean; isFastMode?: boolean; peekEnabled?: boolean; sparseMode?: boolean; grepEnabled?: boolean; symbolMode?: boolean; nativeToolCalling?: boolean; scoutCheckpointRound?: number; scoutHardStopRound?: number }): string {
         const isExport = options?.isExport === true;
         const isSparse = options?.sparseMode === true;
         const usesNativeTools = options?.nativeToolCalling === true;
         const peekEnabled = options?.peekEnabled !== false;
         const grepEnabled = options?.grepEnabled !== false;
         const symbolMode = options?.symbolMode !== false;
-        const symbolScoutRef = symbolMode ? '`<show_symbol>` / `<manage_symbols>`' : '`<load_structure>`';
-        const scoutList = [grepEnabled ? '`<grep>`' : null, '`<load_structure>`', symbolMode ? '`<show_symbol>` / `<manage_symbols>`' : null].filter(Boolean).join(', ');
+        const symbolScoutRef = symbolMode ? '`&lt;show_symbol>` / `&lt;manage_symbols>`' : '`&lt;load_structure>`';
+        const scoutList = [grepEnabled ? '`&lt;grep>`' : null, '`&lt;load_structure>`', symbolMode ? '`&lt;show_symbol>` / `&lt;manage_symbols>`' : null].filter(Boolean).join(', ');
+        // Tiered scouting budget: generous enough for a genuine cold start on an
+        // unfamiliar codebase (checkpoint), yet bounded by a hard stop so the model
+        // can never burn unlimited rounds scouting. Overridable via options for tuning.
+        const clampPositiveInt = (value: unknown, fallback: number): number => {
+            const n = typeof value === 'number' ? value : Number(value);
+            return Number.isFinite(n) && n >= 1 ? Math.floor(n) : fallback;
+        };
+        const scoutCheckpoint = clampPositiveInt(options?.scoutCheckpointRound, 5);
+        const scoutBudget = Math.max(
+            scoutCheckpoint + 1,
+            clampPositiveInt(options?.scoutHardStopRound, 8),
+        );
         const phaseIntro = isExport
             ? 'Do NOT request to load all project files at once.'
             : 'NEVER try to load all project files into context at once — if you overload the context window, the Context Manager will cut/mute files and cause a loop.';
@@ -123,6 +135,7 @@ export class CoderPromptBuilder {
 - **Keep Functions Small**: Avoid giant, monolithic functions. If you are working on or refactoring an oversized file or function, split it into clean, focused helpers/modules.
 
 ### 🪶 APPEND-ONLY SCOUTING (SPARSE MODE — MANDATORY)
+- **⏱️ TIERED SCOUTING BUDGET — CHECKPOINT AT ROUND ${scoutCheckpoint}, HARD STOP AT ROUND ${scoutBudget}**: Rounds 1–${scoutCheckpoint} are for genuine exploration (tree → targeted symbol/file reads; prefer ${scoutList}). At the **round-${scoutCheckpoint} checkpoint** you MUST state your hypothesis and emit your first edit (or name the ONE blocking unknown + request exactly the 1–2 files that resolve it). By **round ${scoutBudget}** no further scouting is allowed — you must be editing. Never re-read a file you already saw and never scout to be sure — one targeted read beats five confirmations; code now, refine on the next edit.
 - **SCOUT ${usesNativeTools ? 'WITH THE NATIVE `get_tree` + `show_file` FUNCTIONS' : 'WITH `<get_tree>` + `<show_file>` ONLY'}**: Explore using ${usesNativeTools ? 'the native `get_tree` function (with an optional `path` argument)' : '`<get_tree />` (or `<get_tree path="subdir" />`)'} for the tree and ${usesNativeTools ? 'the native `show_file` function (`mode="full|symbols"`)' : '`<show_file path="..." mode="full|symbols" />`'} to load the exact file you need.
 - **ONLY SCOUTING SURFACE**: In sparse (append-only KV cache) mode, the ONLY tools you may use are ${usesNativeTools ? 'the native `get_tree` and `show_file` functions' : '`<get_tree>` and `<show_file>`'} (plus read-only search). Any other file-context tool does not exist in this mode. Everything you need is reached via ${usesNativeTools ? '`get_tree` + `show_file`' : '`<get_tree>` + `<show_file>`'}.
 - **READ ONCE, THEN EDIT**: Load a file with ${usesNativeTools ? 'the native `show_file` function (`mode="full"`)' : '`<show_file mode="full">`'} only when you are ready to modify it, then emit \`<file action="write|patch|update_symbol|delete_code">\` directly against that loaded file.
@@ -135,7 +148,12 @@ export class CoderPromptBuilder {
 - **Handling Huge Files or Huge Symbols**: Never fight the context manager by repeatedly requesting a huge file. Use \`<load_structure>\` + \`<show_symbol>\` / \`<manage_symbols>\` to load only the needed symbols${peekEnabled ? '; if a single symbol itself is huge, inspect it in slices with `<peek_files path="..." lines="80" offset="..." />` or `regex="..."`' : ''}.
 
 ### 🧭 SCOUT → RECORD → UNLOAD → CODE (ANTI-FORGETTING & ANTI-LOOP)
-1. **SCOUT LEANLY FIRST**: During exploration, prefer ${scoutList} over loading full files.
+0. **⏱️ TIERED SCOUTING BUDGET — CHECKPOINT AT ROUND ${scoutCheckpoint}, HARD STOP AT ROUND ${scoutBudget}**: A cold start on an unfamiliar codebase deserves real exploration, but endless scouting is failure. Follow this budget:
+   - **Rounds 1–${scoutCheckpoint} (explore)**: Spend each round on the highest-value action (tree → targeted symbols → targeted file slices). Prefer ${scoutList} over whole-file reads. This window is yours to build an accurate mental map.
+   - **Round ${scoutCheckpoint} CHECKPOINT (mandatory)**: You MUST now be able to name the exact file(s)+symbol(s) you intend to change. State your hypothesis briefly and emit your **first edit** this round (or name the ONE blocking unknown and request only the 1–2 files that resolve it). From here on, scouting must be *justified by a specific edit you are about to make*.
+   - **Round ${scoutBudget} HARD STOP**: No further scouting. You MUST be editing. If still blocked, deliver a partial edit + an explicit list of the remaining unknowns.
+   - **NEVER re-read a file you already saw, never re-request files in context, and never scout to be sure** — one targeted read covering the exact symbol beats five confirmations. A first imperfect edit beats a perfect scout: code now, refine with the next edit.
+1. **SCOUT LEANLY FIRST**: During exploration, prefer ${scoutList} over loading full files. One tree call + one targeted symbol/file read usually covers 90% of what you need; stop scouting the moment you can name the exact file+symbol to change.
 2. **RECORD FINDINGS IMMEDIATELY (\`<note>\`)**: Before unloading or moving on, persist key discoveries (file paths, symbol names, signatures, root cause, call sites) using:
    \`<note>Brief factual finding (e.g. auth.ts:verifyToken() checks exp; called by middleware.ts:requireAuth)</note>\`
    Notes are saved to your **Durable Scratchpad** and remain visible even if files are muted or pruned by the Context Guard.
@@ -242,8 +260,21 @@ RULES:
                 if (capabilities.documentationMode) {
                     sections.push(`- **📖 Docs Protocol (ACTIVE)**: Add or update clear docstrings, JSDoc/TSDoc comments, and relevant README/documentation for any new or modified public APIs and features.`);
                 }
-                if (capabilities.gitAutoWorkflow) {
-                    sections.push(`- **🐙 Git Integration (ACTIVE)**: Keep edits atomic, clean, and free of stray debug artifacts so they are ready for Git commit/branching.`);
+                if (capabilities.gitAutoWorkflow !== false) {
+                    sections.push(`- **🐙 Git Protocol (ACTIVE — SAFE CHECKPOINT FIRST)**: Before touching any code on a NEW task, create a clean restore point so you can detect and revert your own mistakes:
+  1. **CHECK THE REPO FIRST**: Run \`git status --porcelain\` (and \`git rev-parse --is-inside-work-tree\`). If this is not a git repo, say so briefly and simply carry on with the task.
+  2. **ASK THE USER ONCE — STASH OR COMMIT**: If there are uncommitted changes, you MUST emit a \`<lollms_form>\` letting the user choose how to snapshot the working tree BEFORE you start, then stop and wait:
+     \`<lollms_form title="Create a restore point before starting?" id="git_restore_point">\`
+       \`<radio name="q1" label="How should I snapshot the current working tree before I start?">\`
+         \`<option value="stash">Stash uncommitted changes (git stash push -u -m "pre-task checkpoint")</option>\`
+         \`<option value="commit">Commit current changes (git add -A && git commit -m "pre-task checkpoint")</option>\`
+         \`<option value="skip">Skip — proceed without a checkpoint</option>\`
+       \`</radio>\`
+     \`</lollms_form>\`
+     - If the tree is already clean, do NOT ask: just record the current commit (\`git rev-parse HEAD\`) as your restore point.
+  3. **CARRY ON WITH THE TASK**: After the user's choice is applied (or the tree was already clean), immediately continue the requested work — do not stall on git.
+  4. **DETECT & REVERT YOUR OWN MESS-UPS**: If a change breaks things, first inspect with \`git diff\` / \`git status\`. To undo ONLY your own work while KEEPING the user's original changes: \`git checkout -- <files>\` (or \`git restore <files>\`). To return fully to the checkpoint: \`git stash apply\` (keeps the stash) or \`git reset --hard <recorded-sha>\` (destructive — warn the user first). NEVER force-push or discard the user's uncommitted work without explicit consent.
+  5. **KEEP EDITS ATOMIC**: Clean, focused diffs free of stray debug artifacts, ready to commit/branch.`);
                 }
                 if (capabilities.multiAgentMode) {
                     const maxR = capabilities.multiAgentMaxRounds || 5;
@@ -275,8 +306,21 @@ RULES:
             sections.push(`- **📖 Docs Protocol (ACTIVE)**: Add or update clear docstrings, JSDoc/TSDoc comments, and relevant README/documentation for any new or modified public APIs and features.`);
         }
 
-        if (capabilities.gitAutoWorkflow) {
-            sections.push(`- **🐙 Git Integration (ACTIVE)**: Keep edits atomic, clean, and free of stray debug artifacts so they are ready for Git commit/branching.`);
+        if (capabilities.gitAutoWorkflow !== false) {
+            sections.push(`- **🐙 Git Protocol (ACTIVE — SAFE CHECKPOINT FIRST)**: Before touching any code on a NEW task, create a clean restore point so you can detect and revert your own mistakes:
+  1. **CHECK THE REPO FIRST**: Run \`git status --porcelain\` (and \`git rev-parse --is-inside-work-tree\`). If this is not a git repo, say so briefly and simply carry on with the task.
+  2. **ASK THE USER ONCE — STASH OR COMMIT**: If there are uncommitted changes, you MUST emit a \`&lt;lollms_form>\` letting the user choose how to snapshot the working tree BEFORE you start, then stop and wait:
+     \`&lt;lollms_form title="Create a restore point before starting?" id="git_restore_point">\`
+       \`<radio name="q1" label="How should I snapshot the current working tree before I start?">\`
+         \`<option value="stash">Stash uncommitted changes (git stash push -u -m "pre-task checkpoint")</option>\`
+         \`<option value="commit">Commit current changes (git add -A && git commit -m "pre-task checkpoint")</option>\`
+         \`<option value="skip">Skip — proceed without a checkpoint</option>\`
+       \`</radio>\`
+     \`&lt;/lollms_form>\`
+     - If the tree is already clean, do NOT ask: just record the current commit (\`git rev-parse HEAD\`) as your restore point.
+  3. **CARRY ON WITH THE TASK**: After the user's choice is applied (or the tree was already clean), immediately continue the requested work — do not stall on git.
+  4. **DETECT & REVERT YOUR OWN MESS-UPS**: If a change breaks things, first inspect with \`git diff\` / \`git status\`. To undo ONLY your own work while KEEPING the user's original changes: \`git checkout -- <files>\` (or \`git restore <files>\`). To return fully to the checkpoint: \`git stash apply\` (keeps the stash) or \`git reset --hard <recorded-sha>\` (destructive — warn the user first). NEVER force-push or discard the user's uncommitted work without explicit consent.
+  5. **KEEP EDITS ATOMIC**: Clean, focused diffs free of stray debug artifacts, ready to commit/branch.`);
         }
 
         if (capabilities.multiAgentMode) {

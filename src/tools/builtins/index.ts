@@ -7,7 +7,7 @@ import { removeFilesFromContextTool } from './removeFilesFromContext';
 import { editPlanTool } from './editPlan';
 import { executeCommandTool } from './executeCommand';
 import { executePythonScriptTool } from './executePythonScript';
-import { generateCodeTool } from './generateCode';
+
 import { generateImageTool } from './generateImage';
 import { getEnvironmentDetailsTool } from './getEnvironmentDetails';
 import { installPythonDependenciesTool } from './installPythonDependencies';
@@ -57,7 +57,7 @@ import { readFileRelationsTool } from './readFileRelations';
 import { searchWikipediaTool } from './searchWikipedia';
 import { searchStackOverflowTool } from './searchStackOverflow';
 import { testWebPageTool } from './testWebPage';
-import { editCodeTool } from './editCode';
+
 import { updateFunctionTool } from './updateFunction';
 import { showSymbolTool } from './showSymbol';
 import { getTreeTool } from './getTree';
@@ -72,8 +72,7 @@ export const allTools: ToolDefinition[] = [
     researchWebPageTool,
     testWebPageTool,
     navigateToCodeTool,
-    generateCodeTool,
-    editCodeTool,
+
     updateFunctionTool,
     readExternalFileTool,
     readFileTool,
@@ -134,8 +133,7 @@ export const enabledToolsList = [
     'read_external_file',
     'read_file',
     'read_files',
-    'edit_code',
-    'generate_code',
+
     'update_function',
     'execute_command',
     'run_tests',

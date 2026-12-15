@@ -479,7 +479,7 @@ const isEquipped = allEquipped.has(t.name);
 
         if (!isRepo) {
             const config = vscode.workspace.getConfiguration('lollmsVsCoder');
-            const autoGit = this.currentDiscussion?.capabilities?.gitAutoWorkflow || config.get<boolean>('gitAutoWorkflow');
+            const autoGit = this.currentDiscussion?.capabilities?.gitAutoWorkflow ?? config.get<boolean>('gitAutoWorkflow') ?? true;
 
             if (autoGit) {
                 // Auto-initialize clean repository
@@ -1425,7 +1425,7 @@ Do NOT repeat the failing parameters. Analyze the error output above, update you
             if (task.action === 'add_files_to_context' && task.parameters?.paths) {
                 const pList = Array.isArray(task.parameters.paths) ? task.parameters.paths : [task.parameters.paths];
                 pList.forEach((p: any) => { if (typeof p === 'string' && p.trim()) justAddedInStep.push(p.trim()); });
-            } else if (['edit_code', 'generate_code'].includes(task.action)) {
+            } else if (['replaceCode', 'applyFileContent', 'markdown_coding'].includes(task.action)) {
                 const fp = task.parameters?.file_path || task.parameters?.path;
                 if (typeof fp === 'string' && fp.trim()) justAddedInStep.push(fp.trim());
             }
@@ -1452,7 +1452,7 @@ Do NOT repeat the failing parameters. Analyze the error output above, update you
                 targetFiles: files
             };
         }
-        if (['edit_code', 'generate_code', 'replaceCode', 'applyFileContent', 'markdown_coding', 'delete_file', 'move_file'].includes(action)) {
+        if (['replaceCode', 'applyFileContent', 'markdown_coding', 'delete_file', 'move_file'].includes(action)) {
             const files = [params?.file_path || params?.path || params?.source || params?.destination].filter(Boolean);
             return {
                 role: 'coder',
@@ -1804,7 +1804,7 @@ Please provide a clear, concise final response to the user summarizing the outco
 
         const specialistModel = task.model || modelOverride || this.currentDiscussion?.model;
 
-        if (['generate_code', 'delete_file', 'move_file'].includes(task.action)) {
+        if (['delete_file', 'move_file'].includes(task.action)) {
             await this.performGitBackup(`Checkpoint: Task ${task.id} - ${task.description}`);
         }
 
@@ -1928,25 +1928,10 @@ Please provide a clear, concise final response to the user summarizing the outco
             const recentFailures = pastTasks.slice(-3).filter(t => t.status === 'failed');
             const isStuck = recentFailures.length >= 3 && recentFailures.every(t => t.action === task.action);
 
-            const isWriteAction = ['edit_code', 'generate_code', 'replaceCode', 'applyFileContent', 'markdown_coding'].includes(task.action);
+            const isWriteAction = ['replaceCode', 'applyFileContent', 'markdown_coding'].includes(task.action);
             const isVerifyAction = ['execute_command', 'run_file', 'execute_python_script', 'run_tests', 'run_tests_and_fix', 'test_web_page', 'test_web_ui', 'interactive_ui_test', 'secure_run'].includes(task.action);
             const targetFile = resolvedParams.file_path || resolvedParams.path || "";
 
-            if (task.action === 'generate_code' && resolvedParams.file_path) {
-                const fileExists = includedFiles.some(f => f.path === resolvedParams.file_path.replace(/\\/g, '/'));
-                if (fileExists) {
-                    result = {
-                        success: false,
-                        output: `🛑 RESOURCE VIOLATION: You are attempting to use 'generate_code' on \`${resolvedParams.file_path}\`, but this file already exists. 
-
-                        STRICT PROTOCOL:
-                        1. You MUST use 'edit_code' with SEARCH/REPLACE blocks for existing files.
-                        2. This prevents token waste and protects against accidental code deletion.
-                        3. Switch tools immediately.`
-                    };
-                    return result;
-                }
-            }
 
             if (isWriteAction && targetFile && this.sessionState.unverifiedFiles.has(targetFile)) {
                 result = {
@@ -2095,7 +2080,7 @@ Please provide a clear, concise final response to the user summarizing the outco
         (task as any)._executionTimestamp = Date.now();
 
         if (result.success) {
-            const isWriteAction = ['edit_code', 'generate_code', 'replaceCode', 'applyFileContent', 'markdown_coding'].includes(task.action);
+            const isWriteAction = ['replaceCode', 'applyFileContent', 'markdown_coding'].includes(task.action);
             const isVerifyAction = ['execute_command', 'run_file', 'execute_python_script', 'run_tests', 'run_tests_and_fix', 'test_web_page', 'secure_run'].includes(task.action);
 
             if (isWriteAction) {
@@ -2167,7 +2152,7 @@ Please provide a clear, concise final response to the user summarizing the outco
         if (!result.success) {
             this.failureMemory.recordFailure(task.action, resolvedParams, result.output);
         } else {
-            const isCodeEdit = ['edit_code', 'generate_code', 'markdown_coding'].includes(task.action);
+            const isCodeEdit = ['markdown_coding'].includes(task.action);
             const reflectionPrompt = this.failureMemory.getReflectionPrompt(task.action, resolvedParams);
 
             const currentMemories = await this.projectMemoryManager.getMemories();
@@ -2220,7 +2205,7 @@ Please provide a clear, concise final response to the user summarizing the outco
         }
         
         if (result.success) {
-            const isSignificant = ['edit_code', 'generate_code', 'markdown_coding', 'execute_command', 'run_file'].includes(task.action);
+            const isSignificant = ['markdown_coding', 'execute_command', 'run_file'].includes(task.action);
 
             if (isSignificant && this.projectMemoryManager) {
                 const model = task.model || specialistModel;
@@ -2727,7 +2712,7 @@ ${checkpointOpt}
             (tool.permissionGroup === 'shell_execution' ||
              tool.permissionGroup === 'filesystem_write' ||
              tool.permissionGroup === 'filesystem_read' ||
-             ['run_file', 'execute_python_script', 'run_tests', 'delete_file', 'move_file', 'edit_code', 'generate_code', 'update_function'].includes(tool.name))) {
+             ['run_file', 'execute_python_script', 'run_tests', 'delete_file', 'move_file', 'update_function'].includes(tool.name))) {
             return { allowed: true };
         }
         const pathCandidates: string[] = [];
@@ -2740,7 +2725,7 @@ ${checkpointOpt}
             }
         }
 
-        const isWriteOrDeleteTool = tool.permissionGroup === 'filesystem_write' || ['delete_file', 'move_file', 'edit_code', 'generate_code', 'update_function'].includes(tool.name);
+        const isWriteOrDeleteTool = tool.permissionGroup === 'filesystem_write' || ['delete_file', 'move_file', 'update_function'].includes(tool.name);
         const isReadOnlyTool = tool.permissionGroup === 'filesystem_read' || tool.name === 'read_external_file';
 
         for (const p of pathCandidates) {
@@ -2783,36 +2768,6 @@ ${checkpointOpt}
         // --- 🛡️ AGENT SECURITY LAYER: PRE-EXECUTION GUARDRAILS & SNAPSHOTS ---
         const securityLevel = this.getSecurityLevel();
         if (this.currentWorkspaceFolder) {
-            if (action === 'generate_code' && params?.file_path) {
-                const res = await this.contextManager.resolveWorkspaceFromPath(params.file_path);
-                if (res) {
-                    try {
-                        const st = await vscode.workspace.fs.stat(res.uri);
-                        if (st.type === vscode.FileType.File && st.size > 0) {
-                            if (securityLevel !== 'relaxed' && !preApproved) {
-                                const approval = await this.requestSecurityApproval(
-                                    'Overwrite Existing File via generate_code',
-                                    `\`generate_code\` is targeting an existing file (\`${res.relativePath}\`, ${st.size} bytes). Normally \`edit_code\` should be used to preserve existing logic.`,
-                                    action,
-                                    res.relativePath,
-                                    signal
-                                );
-                                if (approval === 'block') {
-                                    return {
-                                        success: false,
-                                        output: `🛑 SECURITY BLOCK: '${res.relativePath}' already exists on disk. Use 'edit_code' or 'update_function' for surgical edits instead of overwriting the whole file with 'generate_code'.`
-                                    };
-                                }
-                            }
-                            await this.securityGuard.snapshotFile(this.currentWorkspaceFolder, res.uri, res.relativePath, action, 'modify');
-                        } else {
-                            await this.securityGuard.snapshotFile(this.currentWorkspaceFolder, res.uri, res.relativePath, action, 'create');
-                        }
-                    } catch {
-                        await this.securityGuard.snapshotFile(this.currentWorkspaceFolder, res.uri, res.relativePath, action, 'create');
-                    }
-                }
-            } else if ((action === 'edit_code' || action === 'update_function') && (params?.file_path || params?.path)) {
                 const targetPath = params.file_path || params.path;
                 const radius = this.securityGuard.checkBlastRadius(targetPath, securityLevel);
                 if (radius.exceeded && !preApproved) {
@@ -2831,7 +2786,8 @@ ${checkpointOpt}
                 if (res) {
                     await this.securityGuard.snapshotFile(this.currentWorkspaceFolder, res.uri, res.relativePath, action, 'modify');
                 }
-            } else if (action === 'delete_file' && Array.isArray(params?.paths)) {
+            }
+            if (action === 'delete_file' && Array.isArray(params?.paths)) {
                 let hasDir = false;
                 for (const p of params.paths) {
                     const res = await this.contextManager.resolveWorkspaceFromPath(p);
@@ -2906,9 +2862,8 @@ ${checkpointOpt}
                     }
                 }
             }
-        }
 
-        const assetDir = vscode.Uri.joinPath(this.currentWorkspaceFolder!.uri, '.lollms', 'assets', this.currentDiscussion!.id);
+       const assetDir = vscode.Uri.joinPath(this.currentWorkspaceFolder!.uri, '.lollms', 'assets', this.currentDiscussion!.id);
 
         // --- HIGH-PERFORMANCE SEMANTIC MEMORY SHARING FILTER ---
         // Dynamically extract and share only relevant memory engrams with the specialist
@@ -3221,13 +3176,24 @@ ${checkpointOpt}
         
         const taskName = command.length > 30 ? command.substring(0, 27) + "..." : command;
         
-        return runCommandInTerminal(
+        const result = await runCommandInTerminal(
             finalCommand, 
             this.currentWorkspaceFolder.uri.fsPath, 
             `Lollms: ${taskName}`, 
             signal,
             options
         );
+
+        // [LOLLMS_EXEC] Non-empty guarantee + command echo.
+        // An empty stdout/stderr is otherwise indistinguishable from "output was dropped",
+        // which previously forced blind re-probes. Always surface what actually ran.
+        const cmdEcho = command.length > 120 ? command.substring(0, 117) + '...' : command;
+        if (!result.output || result.output.trim().length === 0) {
+            result.output = `[LOLLMS_EXEC] CMD: ${cmdEcho} | exited ${result.success ? 'rc=0' : 'FAILED'} | stdout EMPTY | stderr EMPTY`;
+        } else {
+            result.output = `[LOLLMS_EXEC] CMD: ${cmdEcho}\n${result.output}`;
+        }
+        return result;
     }
 
     public async requestUserInput(question: string, signal: AbortSignal): Promise<string> {
@@ -3558,7 +3524,7 @@ OUTPUT JSON ONLY for tool calls.
                     await this.ui.updateMessageContent(dbgMsgId, `**🧪 Debug Specialist**\n*Objective: "${objective}"*\n\n${logContent}`);
                 }
 
-                if (['generate_code', 'replaceCode', 'applyFileContent', 'delete_file', 'move_file'].includes(toolMatch.name)) {
+                if (['replaceCode', 'applyFileContent', 'delete_file', 'move_file'].includes(toolMatch.name)) {
                     await this.contextManager.getContextContent({ includeTree: true, modelName: model, signal });
                 }
             } else if (cleanResponse.toLowerCase().includes("mission accomplished") || cleanResponse.toLowerCase().includes("verified")) {

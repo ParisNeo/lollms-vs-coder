@@ -4726,30 +4726,6 @@ You have full access to zero-API-key research engines (prefer keyless providers 
             }
         }
 
-        if (toolName === 'generate_code' && isBuilder) {
-            actionLog.push(`🛠️ **Generating File**: ${params.file_path}`);
-            renderUpdate(`Manifesting ${params.file_path}...`, false, step);
-
-            try {
-                const fullUri = vscode.Uri.joinPath(folders[0].uri, params.file_path);
-                const parentDir = vscode.Uri.joinPath(fullUri, '..');
-                await vscode.workspace.fs.createDirectory(parentDir);
-
-                const prompt = `You are a specialist manifesting the file: ${params.file_path}\n\nBriefing: ${params.technical_briefing}\n\nInstructions: ${params.instructions}`;
-                const fileContentRaw = await this.lollmsAPI.sendChat([{ role: 'system', content: prompt }], null, signal, model);
-                const fileContent = stripThinkingTags(fileContentRaw).replace(/```\w*\n?/, '').replace(/\n?```$/, '').trim();
-
-                await vscode.workspace.fs.writeFile(fullUri, Buffer.from(fileContent, 'utf8'));
-                this.refreshFileInCache(fullUri);
-
-                chatHistory.push({ role: 'system', content: `SUCCESS: File '${params.file_path}' created and written to disk.` });
-                actionLog.push(`` + `✅ Successfully created: ${params.file_path}`);
-                continue;
-            } catch (e: any) {
-                chatHistory.push({ role: 'system', content: `ERROR: Failed to generate file: ${e.message}` });
-                continue;
-            }
-        }
 
         stepsTaken++;
 
@@ -4806,25 +4782,6 @@ You have full access to zero-API-key research engines (prefer keyless providers 
             actionLog.push(`➖ **Context Pruned**: Removed ${removed.length} files.`);
             renderUpdate("Cleaning context...", false, step);
           }
-        } else if (toolName === 'edit_code' && isBuilder) {
-            actionLog.push(`📝 **Patching File**: ${params.file_path}`);
-            renderUpdate(`Editing ${params.file_path}...`, false, step);
-            const tool = (this as any).toolManager?.getTool('edit_code');
-            if (tool) {
-                const env = { 
-                    agentManager: (this as any).agentManager, 
-                    workspaceRoot: folders[0], 
-                    contextManager: this,
-                    skillsManager: this.skillsManager,
-                    codeGraphManager: this.codeGraphManager,
-                    lollmsApi: this.lollmsAPI,
-                    currentPlan: { objective: rephrasedObjective, tasks: [] }
-                };
-                const result = await tool.execute(params, env, signal);
-                chatHistory.push({ role: 'system', content: `EDIT_CODE RESULT:\n${result.output}` });
-                actionLog.push(`✅ Applied patch to: ${params.file_path}`);
-                continue;
-            }
         } else if (toolName === 'read_file') {
           let pathArg = params.path || params.file;
           if (pathArg && !allFiles.includes(pathArg)) {

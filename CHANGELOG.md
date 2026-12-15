@@ -4,6 +4,10 @@ Of course! Here is the updated changelog for version **0.3.7**, incorporating th
 
 All notable changes to the "Lollms VS Coder" extension will be documented in this file.
 
+## [2026-12-15 06:04]
+
+- Fixes minor syntax errors and version updates in tool scripts
+
 ## [2026-12-14 14:31]
 
 - Fix minor version bump in package.json to 1.1.48 and update build scripts

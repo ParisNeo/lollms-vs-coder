@@ -1873,7 +1873,7 @@ export async function handleExtensionMessage(event: MessageEvent) {
                     if (verifierCheck) verifierCheck.checked = !!caps.verifierMode;
                     if (testCheck) testCheck.checked = !!caps.testMode;
                     if (docsCheck) docsCheck.checked = !!caps.documentationMode;
-                    if (gitCheck) gitCheck.checked = !!caps.gitAutoWorkflow;
+                    if (gitCheck) gitCheck.checked = caps.gitAutoWorkflow !== false;
                     if (herdCheck) herdCheck.checked = !!caps.herdMode;
 
                     const preciseTokenizationCheck = document.getElementById('cap-preciseTokenization') as HTMLInputElement;

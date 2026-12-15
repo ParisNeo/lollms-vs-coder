@@ -356,6 +356,23 @@
     resize: vertical;
   }
   .modal-card textarea { min-height: 80px; }
+  .na-protocols {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px 12px;
+    padding: 8px 0 2px;
+  }
+  .na-protocols .na-proto-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    font-size: 12px;
+    font-weight: 500;
+    opacity: 0.9;
+    cursor: pointer;
+  }
+  .na-protocols .na-proto-row input { width: auto; }
   .modal-actions {
     display: flex;
     justify-content: flex-end;
@@ -418,9 +435,13 @@
       <label for="na-personality">Personality</label>
       <select id="na-personality"></select>
       <label for="na-model">Model (optional)</label>
-      <input id="na-model" type="text" placeholder="Leave empty for default" />
+      <select id="na-model">
+        <option value="">Leave empty for default</option>
+      </select>
+      <label>Discussion protocols</label>
+      <div id="na-protocols" class="na-protocols"></div>
       <label for="na-task">Task</label>
-      <textarea id="na-task" placeholder="What should this agent do?…"></textarea>
+      <textarea id="na-task" placeholder="What should this agent do?..."></textarea>
       <div class="modal-actions">
         <button id="na-cancel">Cancel</button>
         <button id="na-create" class="primary">Create</button>
@@ -437,6 +458,8 @@
   const state = {
     agents: [],          // from host: list of agent descriptors
     personalities: [],   // from host: { id, name }
+    models: [],          // from host: { id, name }
+    protocols: [],       // from host: { key, label, default }
     nodes: new Map(),    // agentId -> { el, x, y, ... }
     view: { x: 0, y: 0, scale: 1 },   // pan/zoom transform
     dragging: null,
@@ -868,6 +891,39 @@
       opt.textContent = p.name || p.id;
       sel.appendChild(opt);
     });
+
+    const modelSel = document.getElementById("na-model");
+    if (modelSel) {
+      const current = modelSel.value;
+      modelSel.innerHTML = "";
+      const dflt = document.createElement("option");
+      dflt.value = "";
+      dflt.textContent = "Leave empty for default";
+      modelSel.appendChild(dflt);
+      (state.models || []).forEach((m) => {
+        const opt = document.createElement("option");
+        opt.value = m.id;
+        opt.textContent = m.name || m.id;
+        modelSel.appendChild(opt);
+      });
+      modelSel.value = state.models.some((m) => m.id === current) ? current : "";
+    }
+
+    const protoHost = document.getElementById("na-protocols");
+    if (protoHost) {
+      protoHost.innerHTML = "";
+      (state.protocols || []).forEach((proto) => {
+        const row = document.createElement("label");
+        row.className = "na-proto-row";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.dataset.proto = proto.key;
+        cb.checked = !!proto.default;
+        row.appendChild(cb);
+        row.appendChild(document.createTextNode(" " + (proto.label || proto.key)));
+        protoHost.appendChild(row);
+      });
+    }
   }
 
   function openNewAgentModal() {
@@ -888,7 +944,11 @@
       document.getElementById("na-task").focus();
       return;
     }
-    vscode.postMessage({ type: "createAgent", personality, model, task });
+    const protocols = {};
+    document.querySelectorAll("#na-protocols input[data-proto]").forEach((cb) => {
+      protocols[cb.dataset.proto] = cb.checked;
+    });
+    vscode.postMessage({ type: "createAgent", personality, model, firstTask: task, protocols });
     document.getElementById("na-task").value = "";
     document.getElementById("na-model").value = "";
     closeNewAgentModal();
@@ -940,7 +1000,7 @@
    * ============================================================ */
   window.addEventListener("message", (event) => {
     const msg = event.data || {};
-    switch (msg.type) {
+    switch (msg.type || msg.command) {
       case "agents":
         state.agents = msg.agents || [];
         state.personalities = msg.personalities || state.personalities;
@@ -948,6 +1008,12 @@
         break;
       case "personalities":
         state.personalities = msg.personalities || [];
+        break;
+      case "initOptions":
+        state.personalities = msg.personalities || [];
+        state.models = msg.models || [];
+        state.protocols = msg.protocols || [];
+        populateAgentOptions();
         break;
     }
   });

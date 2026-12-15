@@ -1491,7 +1491,7 @@ You are operating under strict **Agentic Engineering** constraints to prevent Th
         ].filter(Boolean).map(tag => `- \`${tag}\``).join('\n    ');
 
         const availableToolsList = allTools.filter((t: any) => {
-            if (t.name === 'execute_command' || t.name === 'edit_code') return false;
+            if (t.name === 'execute_command') return false;
             // In non-agent mode, read_file, read_files, and peek_at_context must NEVER be accessible or shown
             if (t.name === 'read_file' || t.name === 'read_files' || t.name === 'peek_at_context') return false;
             if (!isSymbolModeActive && t.name === 'update_function') return false;

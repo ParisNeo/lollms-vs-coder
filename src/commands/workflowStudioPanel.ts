@@ -203,7 +203,7 @@ export class WorkflowStudioPanel {
             <!-- Tool specific fields -->
             <div class="form-group node-specific-field" id="field-tool" style="display:none;">
                 <label>Target Tool Name</label>
-                <input type="text" id="prop-tool-name" placeholder="e.g. edit_code">
+                <input type="text" id="prop-tool-name" placeholder="e.g. read_file">
                 <label>Default Parameters (JSON)</label>
                 <textarea id="prop-tool-params" placeholder="{}"></textarea>
             </div>

@@ -2890,8 +2890,7 @@ export function updateBadges() {
             debugMode: false,
             verifierMode: false,
             testMode: false,
-            documentationMode: false,
-            gitAutoWorkflow: false,
+
             maxDebugSteps: 10,
             contextAggression: 'respect',
             tokenEconomyMode: false,
@@ -3324,7 +3323,7 @@ export function updateBadges() {
     if (caps.verifierMode === true) activeIcons.push('verifierMode');
     if (caps.testMode === true) activeIcons.push('testMode');
     if (caps.documentationMode === true) activeIcons.push('documentationMode');
-    if (caps.gitAutoWorkflow === true) activeIcons.push('gitAutoWorkflow');
+    if (caps.gitAutoWorkflow !== false) activeIcons.push('gitAutoWorkflow');
     if (caps.multiAgentMode === true) activeIcons.push('multiAgentMode');
     if (!isAgent && caps.herdMode === true) activeIcons.push('herdMode');
 

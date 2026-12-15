@@ -469,7 +469,7 @@ Core_Services/Authentication
                 <p>When you activate Agent Mode, a new <strong>Plan Zone</strong> appears at the top of the chat panel. This area updates in real-time as the agent:</p>
                 <ul>
                     <li>Creates a multi-step plan.</li>
-                    <li>Executes tools (e.g., <code>read_file</code>, <code>generate_code</code>).</li>
+                    <li>Executes tools (e.g., <code>read_file</code>, <code>write_file</code>).</li>
                     <li>Updates its "Scratchpad" (thought process).</li>
                 </ul>
                 <p>You can continue to chat in the stream below to guide the agent or answer its questions.</p>

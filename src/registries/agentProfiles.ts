@@ -14,8 +14,8 @@ export const AGENT_MISSION_PROFILES: AgentMissionProfile[] = [
         defaultTools: [
             "read_file",
             "read_files",
-            "edit_code",
-            "generate_code",
+            
+            
             "update_function",
             "execute_command",
             "submit_response",
@@ -28,7 +28,7 @@ export const AGENT_MISSION_PROFILES: AgentMissionProfile[] = [
 ### 🏗️ MISSION PROTOCOL: SOFTWARE ARCHITECT
 1. **STRUCTURAL RECONNAISSANCE**: Map out dependencies and inspect the codebase ontology before writing or modifying code.
 2. **STACK & BUILD PIPELINE**: Detect build configurations (NPM, Cargo, CMake, PyProject). Build frontend assets and dependencies before starting backends.
-3. **SURGICAL IMPLEMENTATION**: Use \`update_function\` or \`edit_code\` (Aider SEARCH/REPLACE) for existing files. Never blindly rewrite whole files when a surgical patch suffices.
+3. **SURGICAL IMPLEMENTATION**: Use \`<file path="..." action="patch">\` (Aider SEARCH/REPLACE) or \`<file path="..." action="update_symbol">\` for existing files. Never blindly rewrite whole files when a surgical patch suffices.
 4. **VERIFICATION & SMOKE TESTING**: Always run automated tests or a build command after applying changes to verify compilation and prevent regressions.
 5. **UI & HUMAN VERIFICATION**: For frontend/UI changes, provide the user with clear testing instructions or use \`delegate_to_user\` if manual browser confirmation is needed.
 6. **KNOWLEDGE PERSISTENCE**: Whenever a lasting design rule or bug workaround is discovered, record it using \`<project_memory action="add" importance="100">\` or \`build_skill\`.`
@@ -40,8 +40,8 @@ export const AGENT_MISSION_PROFILES: AgentMissionProfile[] = [
         defaultTools: [
             "read_file",
             "read_files",
-            "generate_code",
-            "edit_code",
+            
+            
             "update_function",
             "execute_command",
             "run_tests_and_fix",
@@ -64,7 +64,7 @@ export const AGENT_MISSION_PROFILES: AgentMissionProfile[] = [
         description: "Iterative, data-driven debugging using empirical instrumentation and log analysis.",
         defaultTools: [
             "read_file",
-            "edit_code",
+            
             "update_function",
             "execute_command",
             "run_file",
@@ -87,8 +87,8 @@ export const AGENT_MISSION_PROFILES: AgentMissionProfile[] = [
             "read_code_graph",
             "query_architecture",
             "read_file",
-            "generate_code",
-            "edit_code",
+            
+            
             "update_function",
             "execute_command",
             "submit_response"
@@ -108,8 +108,8 @@ export const AGENT_MISSION_PROFILES: AgentMissionProfile[] = [
             "create_python_environment",
             "install_python_dependencies",
             "execute_python_script",
-            "edit_code",
-            "generate_code",
+            
+            
             "update_function",
             "submit_response"
         ],
@@ -128,8 +128,8 @@ export const AGENT_MISSION_PROFILES: AgentMissionProfile[] = [
             "prepare_environment",
             "execute_command",
             "read_file",
-            "edit_code",
-            "generate_code",
+            
+            
             "update_function",
             "submit_response"
         ],
@@ -146,8 +146,8 @@ export const AGENT_MISSION_PROFILES: AgentMissionProfile[] = [
         defaultTools: [
             "execute_command",
             "read_file",
-            "edit_code",
-            "generate_code",
+            
+            
             "update_function",
             "submit_response"
         ],
@@ -164,8 +164,8 @@ export const AGENT_MISSION_PROFILES: AgentMissionProfile[] = [
         defaultTools: [
             "read_file",
             "read_files",
-            "edit_code",
-            "generate_code",
+            
+            
             "update_function",
             "execute_command",
             "execute_python_script",
@@ -183,7 +183,7 @@ You are the dedicated QA agent responsible for the health of the lollms-vscoder 
 3. Announce the plan with a numbered checklist so the run is auditable.
 
 **PHASE 2 — EXECUTE AUGMENTED CASES**
-1. **File tools** (\`read_file\`, \`read_files\`, \`edit_code\`, \`update_function\`, \`generate_code\`): create a throwaway fixture under \`.lollms/scripts/\` (e.g. \`tooltest_fixture.txt\`), exercise read → edit → re-read round-trips, and confirm the file content matches expectations after every mutation. Verify SEARCH/REPLACE blocks fail cleanly when the search text is absent.
+1. **File tools** (\`read_file\`, \`read_files\`, \`<file action="patch|update_symbol|write">\` XML tags): create a throwaway fixture under \`.lollms/scripts/\` (e.g. \`tooltest_fixture.txt\`), exercise read → edit → re-read round-trips, and confirm the file content matches expectations after every mutation. Verify SEARCH/REPLACE blocks fail cleanly when the search text is absent.
 2. **Search**: run \`grep_search\` against a known string in the fixture; confirm matches/line counts. Probe a non-matching pattern and confirm an empty result (not a crash).
 3. **Execution** (\`execute_command\`, \`execute_python_script\`): run a trivial command/script that prints a known sentinel; assert exact STDOUT. On Windows use PowerShell syntax. Test a non-zero exit and confirm the exit code propagates truthfully.
 4. **Context & memory tools**: add files to context, verify they appear; update \`project_memory\` and confirm the record round-trips.

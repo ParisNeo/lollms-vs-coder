@@ -507,7 +507,7 @@ Deliver complete HTML/CSS/JS (or component code for the project's framework) fol
 Run each tool through its **happy path** and at least one **edge case**:
 - **Read tools** (read_file, read_files, get_tree, show_file): valid path, missing path, directory vs file, very large file, binary/unicode file.
 - **Search/relations** (grep, read_code_graph, query_architecture): match found, no match, malformed pattern, cross-file references.
-- **Edit tools** (edit_code / SEARCH/REPLACE, update_function / symbol, generate_code): exact-match patch, ambiguous match, missing anchor, symbol not found, patch that must preserve surrounding code.
+- **Edit tools** (\`<file action="patch">\` / SEARCH/REPLACE, \`<file action="update_symbol">\`, \`<file action="write">\`): exact-match patch, ambiguous match, missing anchor, symbol not found, patch that must preserve surrounding code.
 - **Exec/tests** (execute_command, run_tests_and_fix): success command, non-zero exit, quoted args with spaces, long output, timeout.
 - **Memory/skills** (project_memory, build_skill): add/update/delete round-trip, oversized entry, invalid id.
 - **Mode gates**: confirm forbidden tools are actually rejected in restricted modes.

@@ -2540,12 +2540,23 @@ export interface AgentRoundAttrs {
     type: 'plan' | 'tool' | 'exec' | 'verify' | 'question';
     title: string;
     status: 'running' | 'done' | 'failed';
+    /** Stable agent identity used to group rounds into a single collapsible / tab. */
+    agent: string;
 }
 
 /** Tolerant attribute parser: order-agnostic, unknown attrs ignored, safe defaults. */
 export function parseAgentRoundAttrs(attrStr: string): AgentRoundAttrs {
-    const attrs: AgentRoundAttrs = { type: 'tool', title: '', status: 'done' };
+    const attrs: AgentRoundAttrs = { type: 'tool', title: '', status: 'done', agent: '' };
     if (!attrStr) return attrs;
+
+    const agentMatch = attrStr.match(/agent\s*=\s*"([^"]*)"|agent\s*=\s*'([^']*)'/i);
+    if (agentMatch) {
+        const rawAgent = (agentMatch[1] ?? agentMatch[2] ?? '').replace(/&(lt|gt|amp|apos|quot);/g, (m, e) => {
+            const map: { [k: string]: string } = { lt: '<', gt: '>', amp: '&', apos: "'", quot: '"' };
+            return map[e] || m;
+        });
+        attrs.agent = rawAgent.trim();
+    }
 
     const typeMatch = attrStr.match(/type\s*=\s*["']([^"']*)["']/i);
     if (typeMatch && ['plan', 'tool', 'exec', 'verify', 'question'].includes(typeMatch[1].toLowerCase())) {
@@ -2618,6 +2629,78 @@ export function renderAgentRoundSection(messageId: string, idx: number, attrs: A
     </summary>
     <div class="agent-round-body markdown-body" style="padding: 8px 14px; font-size: 11.5px; line-height: 1.5;">
         ${bodyHtml}
+    </div>
+</details>`;
+}
+
+/**
+ * Groups the flat list of parsed agent rounds into per-agent buckets and renders them:
+ *  - 1 agent  → a single outer collapsible containing that agent's rounds
+ *  - ≥2 agents → a tabs-style collapsible (one tab per agent)
+ *  - no agent tag on any round → falls back to the flat per-round rendering (legacy).
+ * Each agent bucket's inner rounds reuse renderAgentRoundSection for consistent styling.
+ */
+export function renderAgentRoundsGroup(messageId: string, rounds: Array<{ attrs: AgentRoundAttrs; inner: string }>): string {
+    if (rounds.length === 0) return '';
+
+    // Bucket by agent identity, preserving first-seen order. Untagged rounds share a bucket keyed ''.
+    const buckets: Array<{ agent: string; rounds: Array<{ attrs: AgentRoundAttrs; inner: string }> }> = [];
+    const byAgent = new Map<string, { agent: string; rounds: Array<{ attrs: AgentRoundAttrs; inner: string }> }>();
+    for (const r of rounds) {
+        const key = r.attrs.agent || '';
+        let bucket = byAgent.get(key);
+        if (!bucket) {
+            bucket = { agent: key, rounds: [] };
+            byAgent.set(key, bucket);
+            buckets.push(bucket);
+        }
+        bucket.rounds.push(r);
+    }
+
+    // Legacy / untagged rounds: keep the flat per-round rendering untouched (backward-compatible).
+    const hasAnyAgentTag = rounds.some(r => !!r.attrs.agent);
+    if (!hasAnyAgentTag) {
+        return rounds.map((r, i) => renderAgentRoundSection(messageId, i, r.attrs, r.inner)).join('');
+    }
+
+    // Build one collapsible panel per agent. Inner rounds render flat (already grouped).
+    const panels = buckets.map((bucket, bIdx) => {
+        const running = bucket.rounds.some(r => r.attrs.status === 'running');
+        const failed = !running && bucket.rounds.some(r => r.attrs.status === 'failed');
+        const agentLabel = bucket.agent || 'Main Agent';
+        const statusChip = running
+            ? `<span style="font-size:9.5px; font-weight:700; color:var(--vscode-charts-blue); display:inline-flex; align-items:center; gap:4px;"><span style="display:inline-block; width:9px; height:9px; border:1.5px solid var(--vscode-charts-blue); border-top-color:transparent; border-radius:50%; animation:agentRoundSpin 0.75s linear infinite;"></span>running</span>`
+            : failed
+                ? `<span style="font-size:9.5px; font-weight:700; color:var(--vscode-charts-red);">✗ failed</span>`
+                : `<span style="font-size:9.5px; font-weight:700; color:var(--vscode-charts-green);">✓ done</span>`;
+        const inner = bucket.rounds.map((r, i) => renderAgentRoundSection(`${messageId}:a${bIdx}`, i, r.attrs, r.inner)).join('');
+        return { label: `${escapeHtml(agentLabel)} · ${bucket.rounds.length}`, statusChip, inner };
+    });
+
+    // Single agent → one outer collapsible.
+    if (panels.length === 1) {
+        const p = panels[0];
+        return `<details class="agent-group" data-agent-group="${escapeHtml(buckets[0].agent)}" open style="margin: 10px 0; border: 1px solid var(--vscode-widget-border); border-radius: 8px; overflow: hidden; background: var(--vscode-editor-background);">
+    <summary style="padding: 8px 12px; cursor: pointer; font-weight: 700; font-size: 12px; display: flex; align-items: center; gap: 8px; background: var(--vscode-sideBarSectionHeader-background); user-select: none;">
+        <i class="codicon codicon-robot"></i>
+        <span style="flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">🤖 ${p.label}</span>
+        ${p.statusChip}
+    </summary>
+    <div style="padding: 4px 8px;">${p.inner}</div>
+</details>`;
+    }
+
+    // ≥2 agents → tabs-style collapsible, one tab per agent.
+    const tabButtons = panels.map((p, i) => `<button class="agent-tab" data-agent-tab="${i}" style="flex:0 0 auto; padding: 6px 12px; font-size: 11px; font-weight: 600; cursor: pointer; border: none; border-bottom: 2px solid ${i === 0 ? 'var(--vscode-charts-blue)' : 'transparent'}; background: ${i === 0 ? 'var(--vscode-editor-background)' : 'transparent'}; color: var(--vscode-foreground); opacity: ${i === 0 ? '1' : '0.7'};">${p.label}</button>`).join('');
+    const tabPanels = panels.map((p, i) => `<div class="agent-tab-panel" data-agent-panel="${i}" style="display: ${i === 0 ? 'block' : 'none'}; padding: 4px 8px;"><div style="display:flex; justify-content:flex-end; margin-bottom:4px;">${p.statusChip}</div>${p.inner}</div>`).join('');
+    return `<details class="agent-tabs-group" open style="margin: 10px 0; border: 1px solid var(--vscode-widget-border); border-radius: 8px; overflow: hidden; background: var(--vscode-editor-background);">
+    <summary style="padding: 8px 12px; cursor: pointer; font-weight: 700; font-size: 12px; display: flex; align-items: center; gap: 8px; background: var(--vscode-sideBarSectionHeader-background); user-select: none;">
+        <i class="codicon codicon-organization"></i>
+        <span style="flex:1;">🤖 ${panels.length} sub-agents</span>
+    </summary>
+    <div>
+        <div class="agent-tabs-bar" style="display:flex; gap:2px; border-bottom:1px solid var(--vscode-widget-border); background: var(--vscode-sideBar-background, var(--vscode-sideBarSectionHeader-background)); overflow-x:auto;">${tabButtons}</div>
+        ${tabPanels}
     </div>
 </details>`;
 }
@@ -2990,24 +3073,26 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
     });
 
     // 2.5 EXTRACT EMBEDDED AGENT ROUND FENCES (same answer block; never sibling messages)
-    let agentRoundIdx = 0;
+    // Collect all non-overlapping rounds first, then emit ONE grouped block (single collapsible
+    // for one agent, or a tabs-style collapsible across agents) anchored at the first round.
+    const collectedRounds: Array<{ attrs: AgentRoundAttrs; inner: string; start: number; end: number }> = [];
     let agentRoundMatch: RegExpExecArray | null;
     AGENT_ROUND_RE.lastIndex = 0;
     while ((agentRoundMatch = AGENT_ROUND_RE.exec(mainProcessedContent)) !== null) {
         const roundStart = agentRoundMatch.index;
         const roundEnd = roundStart + agentRoundMatch[0].length;
-        // Bidirectional overlap check against already-segmented plugins
         const isOverlapping = segments.some(s => roundStart < s.end && roundEnd > s.start);
         if (isOverlapping) continue;
-        const roundAttrs = parseAgentRoundAttrs(agentRoundMatch[1]);
-        const roundHtml = renderAgentRoundSection(messageId, agentRoundIdx++, roundAttrs, agentRoundMatch[2]);
-        if (roundHtml) {
-            segments.push({
-                type: 'plugin',
-                content: roundHtml,
-                start: roundStart,
-                end: roundEnd
-            });
+        collectedRounds.push({ attrs: parseAgentRoundAttrs(agentRoundMatch[1]), inner: agentRoundMatch[2], start: roundStart, end: roundEnd });
+    }
+    if (collectedRounds.length > 0) {
+        const groupHtml = renderAgentRoundsGroup(messageId, collectedRounds.map(r => ({ attrs: r.attrs, inner: r.inner })));
+        if (groupHtml) {
+            const firstStart = collectedRounds[0].start;
+            const lastEnd = collectedRounds.reduce((m, r) => Math.max(m, r.end), collectedRounds[0].end);
+            // One group segment spans from the first to the last round, so all interior
+            // round text is swallowed by the single rendered block (no gaps needed).
+            segments.push({ type: 'plugin', content: groupHtml, start: firstStart, end: lastEnd });
         }
     }
 
@@ -11386,5 +11471,24 @@ function installAgentUiListener(): void {
         const key = target.getAttribute('data-agent-round-key');
         if (!key) return;
         agentRoundUserToggles.set(key, target.hasAttribute('open'));
+    }, true);
+
+    // Tab switching for the multi-agent tabs-style collapsible (delegated; survives re-renders).
+    document.addEventListener('click', (event) => {
+        const target = event.target as HTMLElement;
+        const btn = target && target.closest ? target.closest('.agent-tab') as HTMLElement | null : null;
+        if (!btn) return;
+        const group = btn.closest('.agent-tabs-group');
+        if (!group) return;
+        const idx = btn.getAttribute('data-agent-tab');
+        group.querySelectorAll('.agent-tab').forEach((b, i) => {
+            const active = String(i) === idx;
+            (b as HTMLElement).style.borderBottomColor = active ? 'var(--vscode-charts-blue)' : 'transparent';
+            (b as HTMLElement).style.background = active ? 'var(--vscode-editor-background)' : 'transparent';
+            (b as HTMLElement).style.opacity = active ? '1' : '0.7';
+        });
+        group.querySelectorAll('.agent-tab-panel').forEach((p, i) => {
+            (p as HTMLElement).style.display = String(i) === idx ? 'block' : 'none';
+        });
     }, true);
 }

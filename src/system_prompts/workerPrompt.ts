@@ -95,7 +95,7 @@ export class CoderPromptBuilder {
     }
 
 
-    public static buildPhasedContextAndInstrumentationProtocol(options?: { isExport?: boolean; isFastMode?: boolean; peekEnabled?: boolean; sparseMode?: boolean; grepEnabled?: boolean; symbolMode?: boolean; nativeToolCalling?: boolean; scoutCheckpointRound?: number; scoutHardStopRound?: number }): string {
+    public static buildPhasedContextAndInstrumentationProtocol(options?: { isExport?: boolean; isFastMode?: boolean; peekEnabled?: boolean; sparseMode?: boolean; grepEnabled?: boolean; symbolMode?: boolean; nativeToolCalling?: boolean; scoutCheckpointRound?: number; scoutHardStopRound?: number; waypointInterval?: number }): string {
         const isExport = options?.isExport === true;
         const isSparse = options?.sparseMode === true;
         const usesNativeTools = options?.nativeToolCalling === true;
@@ -103,7 +103,9 @@ export class CoderPromptBuilder {
         const grepEnabled = options?.grepEnabled !== false;
         const symbolMode = options?.symbolMode !== false;
         const symbolScoutRef = symbolMode ? '`&lt;show_symbol>` / `&lt;manage_symbols>`' : '`&lt;load_structure>`';
-        const scoutList = [grepEnabled ? '`&lt;grep>`' : null, '`&lt;load_structure>`', symbolMode ? '`&lt;show_symbol>` / `&lt;manage_symbols>`' : null].filter(Boolean).join(', ');
+        const scoutList = isSparse
+            ? [grepEnabled ? '`&lt;grep>`' : null, '`get_tree`' + ' / ' + '`show_file`'].filter(Boolean).join(', ')
+            : [grepEnabled ? '`&lt;grep>`' : null, '`&lt;load_structure>`', symbolMode ? '`&lt;show_symbol>` / `&lt;manage_symbols>`' : null].filter(Boolean).join(', ');
         // Tiered scouting budget: generous enough for a genuine cold start on an
         // unfamiliar codebase (checkpoint), yet bounded by a hard stop so the model
         // can never burn unlimited rounds scouting. Overridable via options for tuning.
@@ -116,6 +118,9 @@ export class CoderPromptBuilder {
             scoutCheckpoint + 1,
             clampPositiveInt(options?.scoutHardStopRound, 8),
         );
+        // Waypoint cadence: the model must emit a <findings> block every N rounds
+        // (default 4) so partial understanding is persisted and survives compression.
+        const waypointInterval = clampPositiveInt(options?.waypointInterval, 4);
         const phaseIntro = isExport
             ? 'Do NOT request to load all project files at once.'
             : 'NEVER try to load all project files into context at once — if you overload the context window, the Context Manager will cut/mute files and cause a loop.';
@@ -130,7 +135,16 @@ export class CoderPromptBuilder {
 
         const scoutingBlock = isSparse
             ? `
-### 🧱 MODULARITY & ANTI-MONOLITH DISCIPLINE
+### �Y"� SPARSE-MODE SCOPING METHOD (NON-NEGOTIABLE SEQUENCE)
+You are in SPARSE (append-only) mode. Scouting is a discipline, not a suggestion. Follow these steps IN ORDER and do not skip ahead:
+1. **MAP FIRST (top-down)**: Your FIRST scouting action MUST be \`get_tree\` on the relevant root to see the whole layout. Never open a leaf file before you know where it lives in the architecture.
+2. **BATCH READS**: Once you know the target area, issue SEVERAL read-only scouting calls in the SAME round (multiple \`get_tree\`/\`show_file\`). Never burn one round per read.
+3. **CHECKPOINT & WAYPOINT**: Emit a \`<findings>...</findings>\` block at least every ${waypointInterval} rounds, and by round ${scoutCheckpoint} you MUST state your hypothesis and make your first edit.
+4. **CAPITALIZE ON LEARNED FACTS — NEVER RE-SCOUT (SUBSEQUENT TURNS)**: In any turn after the first, treat what you already learned (from prior turns, \`<findings>\` waypoint blocks, \`<note>\` scratchpad, hydrated Project Memory, and recalled findings) as established ground truth. **NEVER re-scout information that was already scouted** — do not re-run \`get_tree\` on an already-mapped root, re-read a file already loaded, or re-confirm a symbol already identified. Build directly on prior findings; only scout the specific gap that is still unknown. Re-scouting known facts wastes rounds and budget.
+5. **EDIT IN ONE ROUND**: Apply all file mutations for the current step in a single round via \`&lt;file action="write|patch|update_symbol|delete_code">\`.
+6. **VERIFY THEN REPORT**: After editing, re-check the touched file(s) for stale code, duplication, forgotten imports, and unused symbols; run build/test if execution is active; finish with a clear report.
+
+### �Y�� MODULARITY & ANTI-MONOLITH DISCIPLINE
 - **Keep Files Small & Focused**: Prefer small, single-responsibility modules over monolithic files. Large files bloat the context window and slow down patching.
 - **Keep Functions Small**: Avoid giant, monolithic functions. If you are working on or refactoring an oversized file or function, split it into clean, focused helpers/modules.
 
@@ -140,6 +154,13 @@ export class CoderPromptBuilder {
 - **ONLY SCOUTING SURFACE**: In sparse (append-only KV cache) mode, the ONLY tools you may use are ${usesNativeTools ? 'the native `get_tree` and `show_file` functions' : '`<get_tree>` and `<show_file>`'} (plus read-only search). Any other file-context tool does not exist in this mode. Everything you need is reached via ${usesNativeTools ? '`get_tree` + `show_file`' : '`<get_tree>` + `<show_file>`'}.
 - **READ ONCE, THEN EDIT**: Load a file with ${usesNativeTools ? 'the native `show_file` function (`mode="full"`)' : '`<show_file mode="full">`'} only when you are ready to modify it, then emit \`<file action="write|patch|update_symbol|delete_code">\` directly against that loaded file.
 - **RECORD FINDINGS**: Persist key discoveries (paths, symbols, call sites) to the Durable Scratchpad via ${usesNativeTools ? 'the native `note` function' : '\`<note>...</note>\`'} so they survive context pruning.
+- **🔁 SUBSEQUENT TURNS: CAPITALIZE, DON'T RE-SCOUT (MANDATORY)**: On every turn AFTER the first, you MUST reuse what is already known — your own notes, hydrated Project Memory/findings, and any files/symbols already loaded. NEVER re-scout information you (or a prior turn) already scouted: do not re-run \`get_tree\` on a mapped root, do not re-read a file already in context, do not re-confirm a fact already recorded. Treat prior findings as authoritative until evidence contradicts them, and spend subsequent rounds ADVANCING the edit/verify rather than re-exploring.
+- **🗺️ SCOUT TOP-DOWN, BROAD → DEEP (MANDATORY)**: Understand the whole before the part. Start with \`get_tree\` on the relevant root(s) to map the layout, then narrow to the owning module, then load only the exact file(s)/symbol(s). NEVER start by deep-reading one leaf file before you know where it sits in the architecture.
+- **⚡ BATCH MULTIPLE SCOUT CALLS PER ROUND**: Issue SEVERAL read-only scouting calls (e.g. multiple \`get_tree\`/\`show_file\` calls) in the SAME round when you already know they are all needed — do not spend one round per read.
+- **🧭 WAYPOINT EVERY ${waypointInterval} ROUNDS (MANDATORY)**: Never let more than ${waypointInterval} consecutive rounds pass without emitting a \`<findings>...</findings>\` block (rendered as collapsible Markdown). It persists what you learned (architecture, paths, symbols, hypotheses) so progress survives context compression. A waypoint is a durable checkpoint, not a status update.
+- **📝 EDIT IN ONE ROUND VIA FILE TAGS**: When ready to change code, emit \`<file action="write|patch|update_symbol|delete_code">\` tags for the target file(s) all in a single round — do not scatter one edit per round.
+- **✅ VERIFY EVERY EDIT BEFORE MOVING ON**: After applying a patch/rewrite, re-check the touched file for: stale code left behind, duplicated blocks, forgotten imports, unused variables/symbols, and broken call sites. Fix issues in the same or next round before continuing.
+- **🧪 TEST WHEN EXECUTION IS ACTIVE**: If code execution is available, run the relevant build/test to confirm the change compiles and behaves, and report the outcome. If runtime-only behavior cannot be proven statically, follow the INSTRUMENTATION REFLEX (add \`[LOLLMS_DEBUG]\` logs and ask the user to reproduce) instead of guessing.
 `
             : `
 ### 🧱 MODULARITY & ANTI-MONOLITH DISCIPLINE
@@ -364,8 +385,11 @@ Clear, concise 1-3 sentence technical fact or lesson learned.
 Findings are **detailed, reusable task summaries** (architecture maps, root-cause analyses, how a subsystem works, key file/function call chains) stored with a stable HANDLE and #tags. They are recallable across FUTURE tasks.
 1. **BEFORE a deep investigation**, first call \`recall_findings\` with the task's keywords/#tags (or an exact handle if hydration showed one). If a prior finding answers the question, USE IT instead of re-scouting.
 2. **AFTER a real investigation** (you read multiple files, traced a bug to root cause, or mapped a subsystem), call \`record_findings\` with a descriptive \`title\`, a DETAILED \`findings\` body (write it so a future you acts without re-reading code), comma-separated \`tags\`, and the primary \`files\`. This returns a HANDLE like \`finding_auth_refresh_flow\`.
-3. Hydrated findings appear with their handle + tags under Project Memory — use \`recall_findings(handle)\` to pull the full summary on demand.
-- Do NOT re-record trivial restatements; do NOT store episodic "I did X" logs — store durable, reusable conclusions.
+3. Hydrated findings appear with their handle + tags under Project Memory �?" use \`recall_findings(handle)\` to pull the full summary on demand. You can ALSO **search memory** by keyword or #tag (\`recall_findings\` with a keyword/tag query) to recover findings that were NOT hydrated automatically — use this to reclaim prior work instead of re-scouting.
+- **Findings can go stale**: code evolves, so a finding may become outdated or contradict a newer one. When you detect a contradiction, trust the **newer** evidence, update or supersede the stale finding (emit \`<project_memory action="delete" id="...">\` to prune obsolete ones), and record a refreshed finding. Old unverifiable findings are decayed and pruned automatically over time.
+- **MEMORY SEARCH RECOVERS PRIOR FINDINGS**: If memory is ON, you can query stored knowledge at any time — use \`recall_findings\` (by handle, keyword, or #tag) to rehydrate findings from PREVIOUS turns/sessions instead of re-scouting. Prefer a targeted memory recall over re-reading files you (or a past session) already investigated.
+- **CONTRADICTIONS & STALENESS**: If a new finding contradicts an older stored finding, do NOT keep both as equal truth — record the newer one (same handle/topic so it supersedes) and let the older be superseded/pruned. Never resurface a superseded fact as current.
+- Do NOT re-record trivial restatements; do NOT store episodic "I did X" logs �?" store durable, reusable conclusions.
 `;
     }
 

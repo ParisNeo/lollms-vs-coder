@@ -47,6 +47,7 @@ import { loadKnowledgePlugin, updateKnowledgePlugin } from './plugins/knowledgeP
 import { insightPlugin } from './plugins/insightPlugin.js';
 import { gitDiffPlugin } from './plugins/gitDiffPlugin.js';
 import { userInstructionPlugin } from './plugins/userInstructionPlugin.js';
+import { requestMoreRoundsPlugin } from './plugins/requestMoreRoundsPlugin.js';
 
 let pluginsInitialized = false;
 
@@ -86,7 +87,8 @@ export function ensurePluginsInitialized() {
         missionBriefingPlugin,
         insightPlugin,
         gitDiffPlugin,
-        userInstructionPlugin
+        userInstructionPlugin,
+        requestMoreRoundsPlugin
     ];
     allPlugins.forEach(p => {
         if (p) {
@@ -2157,12 +2159,13 @@ export interface ParsedThought {
     closed: boolean;
 }
 
-export function processThinkTags(content: string): { thoughts: ParsedThought[], processedContent: string } {
+export function processThinkTags(content: string): { thoughts: ParsedThought[], processedContent: string, findings: string[] } {
     if (!(window as any).processThinkTags) {
         (window as any).processThinkTags = processThinkTags;
     }
     const thoughts: ParsedThought[] = [];
-    if (typeof content !== 'string') return { thoughts, processedContent: '' };
+    const findings: string[] = [];
+    if (typeof content !== 'string') return { thoughts, processedContent: '', findings };
 
     // 1. Identify all backtick code block ranges to protect them from parsing
     const protectedRanges: { start: number, end: number }[] = [];
@@ -2177,12 +2180,15 @@ export function processThinkTags(content: string): { thoughts: ParsedThought[], 
     };
 
     const lines = content.split('\n');
-    let workingContent = "";
-    
+    let workingContent = '';
+
     const openTags = ['<think>', '<thinking>', '<analysis>', '<reasoning>'];
     const closeTags = ['</think>', '</thinking>', '</analysis>', '</reasoning>'];
+    const findingsOpen = '<findings>';
+    const findingsClose = '</findings>';
 
     let activeThought: ParsedThought | null = null;
+    let activeFindings: string[] | null = null;
     let currentOffset = 0;
 
     for (let i = 0; i < lines.length; i++) {
@@ -2190,48 +2196,46 @@ export function processThinkTags(content: string): { thoughts: ParsedThought[], 
         const lineTrim = lineText.trim();
         const lineWithNL = lineText + (i < lines.length - 1 ? '\n' : '');
 
-        // Check if current line starts at a protected index (inside code block)
         if (isIndexProtected(currentOffset)) {
-            if (activeThought) {
-                activeThought.content += lineWithNL;
-            } else {
-                workingContent += lineWithNL;
-            }
+            if (activeFindings) activeFindings.push(lineText);
+            else if (activeThought) activeThought.content += lineWithNL;
+            else workingContent += lineWithNL;
             currentOffset += lineWithNL.length;
             continue;
         }
 
-        // Look for line-starting opening tag
-        const openMatch = openTags.find(tag => lineTrim.startsWith(tag));
-        // Look for line-starting closing tag
-        const closeMatch = closeTags.find(tag => lineTrim.startsWith(tag));
-
-        if (openMatch && !activeThought) {
-            // Start of a valid thinking block
-            const tagName = openMatch.replace(/[<>]/g, '');
-            activeThought = {
-                tag: tagName,
-                content: lineTrim.substring(openMatch.length) + (i < lines.length - 1 ? '\n' : ''),
-                closed: false
-            };
-        } else if (closeMatch && activeThought) {
-            // End of active thinking block
-            activeThought.closed = true;
-            // Trim any trailing/leading whitespace from the gathered thought content
-            activeThought.content = activeThought.content.trim();
-            thoughts.push(activeThought);
-            activeThought = null;
-        } else if (closeMatch && !activeThought) {
-            // Dangling line-start closure: Treat preceding text as the thought
-            const tagName = closeMatch.replace(/[<\/>]/g, '');
-            thoughts.push({
-                tag: tagName,
-                content: workingContent.trim(),
-                closed: true
-            });
-            workingContent = ""; // Clear working content
+        // Findings block handling (takes precedence, line-starting tags)
+        if (!activeThought && lineTrim.startsWith(findingsOpen)) {
+            activeFindings = [];
+            const rest = lineTrim.substring(findingsOpen.length);
+            if (rest.trim()) activeFindings.push(rest);
+        } else if (activeFindings && lineTrim.startsWith(findingsClose)) {
+            const body = activeFindings.join('\n').trim();
+            if (body) findings.push(body);
+            activeFindings = null;
+        } else if (activeFindings) {
+            activeFindings.push(lineText);
         } else {
-            if (activeThought) {
+            const openMatch = openTags.find(t => lineTrim.startsWith(t));
+            const closeMatch = closeTags.find(t => lineTrim.startsWith(t));
+
+            if (openMatch && !activeThought) {
+                const tagName = openMatch.replace(/[<>]/g, '');
+                activeThought = {
+                    tag: tagName,
+                    content: lineTrim.substring(openMatch.length) + (i < lines.length - 1 ? '\n' : ''),
+                    closed: false
+                };
+            } else if (closeMatch && activeThought) {
+                activeThought.closed = true;
+                activeThought.content = activeThought.content.trim();
+                thoughts.push(activeThought);
+                activeThought = null;
+            } else if (closeMatch && !activeThought) {
+                const tagName = closeMatch.replace(/[<>/]/g, '');
+                thoughts.push({ tag: tagName, content: workingContent.trim(), closed: true });
+                workingContent = '';
+            } else if (activeThought) {
                 activeThought.content += lineWithNL;
             } else {
                 workingContent += lineWithNL;
@@ -2241,13 +2245,17 @@ export function processThinkTags(content: string): { thoughts: ParsedThought[], 
         currentOffset += lineWithNL.length;
     }
 
-    // Handle unclosed active streaming thoughts
+    // Handle unclosed active streaming thoughts / findings
     if (activeThought) {
         activeThought.content = activeThought.content.trim();
         thoughts.push(activeThought);
     }
+    if (activeFindings) {
+        const body = activeFindings.join('\n').trim();
+        if (body) findings.push(body);
+    }
 
-    return { thoughts, processedContent: workingContent.trim() };
+    return { thoughts, processedContent: workingContent.trim(), findings };
 }
 
 // --- STREAM THROTTLER & DEBOUNCED RENDERER ---
@@ -2916,7 +2924,7 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
             (_m, errBody) => `\n\n<div class="tool-use-error-card" style="margin: 8px 0; padding: 10px 14px; border: 1.5px solid var(--vscode-charts-red); border-radius: 6px; background: rgba(231, 76, 60, 0.1); color: var(--vscode-foreground);"><div style="font-weight: 700; font-size: 11.5px; color: var(--vscode-charts-red); display: flex; align-items: center; gap: 6px; margin-bottom: 4px;"><i class="codicon codicon-error"></i> Tool Call Error</div><div style="font-size: 11px; font-family: var(--vscode-editor-font-family); white-space: pre-wrap;">${escapeHtml((errBody || '').trim())}</div></div>\n\n`
         );
     mainProcessedContent = mainProcessedContent.replace(
-        /(<\/(?:add_files_to_context|remove_files_from_context|unpack_directory|peek_files|file|project_memory|skill|load_structure|read_definitions|show_symbol|execute_code|lollms_tool|lollms_form|mute_files|unmute_files|manage_symbols|query_architecture|sparql|run_tests|read_external_file|grep|user_instruction|mission_briefing|delete_files|details)>)([^\r\n\s<])/gi,
+        /(<\/(?:add_files_to_context|remove_files_from_context|unpack_directory|peek_files|file|project_memory|skill|load_structure|read_definitions|show_symbol|execute_code|lollms_tool|lollms_form|mute_files|unmute_files|manage_symbols|query_architecture|sparql|run_tests|read_external_file|grep|user_instruction|mission_briefing|delete_files|request_more_rounds|details)>)([^\r\n\s<])/gi,
         '$1\n\n$2'
     );
 
@@ -9848,19 +9856,31 @@ function renderPlanAttempt(plan: any, isPrevious: boolean = false) {
 
     let scratchpadHtml = '';
     if (plan.observations && plan.observations.length > 0) {
-        const obsItems = plan.observations.map((obs: string) => 
-            `<div class="observation-step" style="padding: 6px 0; border-bottom: 1px solid rgba(255,255,255,0.05); font-size: 11px;">
+        const obsItems = plan.observations.map((obs: string) => {
+            const safe = sanitizer.sanitize(obs) || '';
+            const text = safe.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+            const hasMore = text.length > 90;
+            const headline = hasMore ? text.slice(0, 90).trim() + '...' : text;
+            const body = hasMore
+                ? `<details class="observation-detail" style="margin: 2px 0 0 18px;">
+                       <summary style="cursor:pointer; opacity:0.65; font-size:10px;">Show full finding</summary>
+                       <div style="margin-top:4px; white-space:pre-wrap; line-height:1.45; opacity:0.85;">${safe}</div>
+                   </details>`
+                : '';
+            return `<div class="observation-step" style="padding: 5px 0; border-bottom: 1px solid rgba(255,255,255,0.05); font-size: 11px;">
                 <span class="codicon codicon-eye" style="font-size:10px; margin-right:8px; opacity:0.6;"></span>
-                ${sanitizer.sanitize(obs)}
-            </div>`).join('');
+                <span style="opacity:0.9;">${sanitizer.sanitize(headline)}</span>${body}
+            </div>`;
+        }).join('');
 
         scratchpadHtml = `
             <div class="plan-scratchpad" style="margin-top:10px; border-left: 3px solid var(--vscode-charts-orange);">
                 <details ${isPrevious ? '' : 'open'}>
-                    <summary class="scratchpad-header"><span class="codicon codicon-history"></span> Technical Remarks</summary>
+                    <summary class="scratchpad-header"><span class="codicon codicon-history"></span> Technical Remarks (${plan.observations.length})</summary>
                     <div class="scratchpad-content" style="max-height: 300px; overflow-y: auto;">${obsItems}</div>
                 </details>
             </div>`;
+
     } else if (plan.scratchpad) {
         scratchpadHtml = `
             <div class="plan-scratchpad" style="margin-top:10px; border-left: 3px solid var(--vscode-charts-orange);">

@@ -58,6 +58,7 @@ export interface DiscussionCapabilities {
     contextPoisoningGateEnabled?: boolean;
     contextPoisoningGateMode?: 'quarantine_and_sanitize' | 'block_suspicious' | 'prompt_user';
     contextPoisoningLlmAudit?: boolean;
+    waypointInterval?: number;
     searchInCacheFirst: boolean;
     searchSources: {
         google: boolean;

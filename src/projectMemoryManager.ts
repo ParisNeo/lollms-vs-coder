@@ -1085,7 +1085,9 @@ ${memoryLines.trim()}
                 if (oldImp < 40) decayPenalty = 100; // Immediate purge
             }
 
-            if (e.importance >= 90) decayPenalty = 0.1; // Rules/Standards are protected
+            // Rules/Standards are protected from decay, but 'findings' describe volatile
+            // code state and MUST age out so stale architecture maps don't linger forever.
+            if (e.importance >= 90 && e.category !== 'findings') decayPenalty = 0.1;
 
             // Detect stale memories referencing deleted files on disk
             const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
@@ -1710,10 +1712,94 @@ ${JSON.stringify(catalog, null, 2)}
     /**
      * Scans text for <project_memory> tags and performs the requested actions.
      */
+    /**
+     * Commit <findings> waypoint blocks as durable, tagged `findings` memories so they
+     * survive context compression and can be rehydrated in another context via recall.
+     * Each finding gets a stable id, auto-generated hashtags, and links to prior findings.
+     */
+    /**
+     * Finds existing 'findings' engrams that overlap with the new finding's hashtags
+     * and whose content appears to disagree (contradictory/stale), so they can be superseded.
+     */
+    private findContradictoryFindings(newId: string, newTags: string[]): any[] {
+        if (!Array.isArray(this._cache) || this._cache.length === 0) return [];
+        const newTagSet = new Set(newTags.map(t => t.toLowerCase().replace(/^#/, '')));
+        if (newTagSet.size === 0) return [];
+        const NEGATORS = /\b(not|no|never|instead|rather|now|deprecated|removed|replaced|changed|no longer)\b/i;
+        const candidates: any[] = [];
+        for (const e of this._cache as any[]) {
+            if (e.id === newId) continue;
+            if (e.category !== 'findings' && !/^finding_/i.test(e.id)) continue;
+            if (e.metadata?.supersededBy) continue; // already superseded
+            const eTags = new Set<string>(
+                (e.predicates || [])
+                    .filter((p: any) => p.verb === 'has_tag' && typeof p.targetId === 'string')
+                    .map((p: any) => p.targetId.replace(/^tag_/, '').toLowerCase())
+            );
+            let overlap = 0;
+            for (const t of newTagSet) if (eTags.has(t)) overlap++;
+            // Require meaningful tag overlap (>=2 tags, or the shared #findings hub + content negation).
+            const sharesHub = newTagSet.has('findings') && eTags.has('findings');
+            const negated = NEGATORS.test(e.content || '');
+            if (overlap >= 2 || (sharesHub && negated && overlap >= 1)) {
+                candidates.push(e);
+            }
+        }
+        return candidates;
+    }
+
+    public async processFindingsTags(content: string): Promise<void> {
+        if (!content) return;
+        const cleanContent = content.replace(/```[\s\S]*?```|`[^`\n\r]+`/g, '');
+        const findingsRegex = /<findings>([\s\S]*?)<\/findings>/gim;
+        const blocks: string[] = [];
+        let fm;
+        while ((fm = findingsRegex.exec(cleanContent)) !== null) {
+            const body = fm[1].trim();
+            if (body) blocks.push(body);
+        }
+        if (blocks.length === 0) return;
+
+        for (const body of blocks) {
+            const titleLine = body.split('\n').find(l => l.trim().length > 0) || body;
+            const cleanTitle = titleLine.replace(/^#+\s*/, '').trim().slice(0, 80) || 'Findings waypoint';
+            const slug = cleanTitle.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48) || 'waypoint';
+            const id = `finding_${slug}`;
+
+            // Auto-generate hashtags from distinctive title words (stopword-filtered)
+            const stop = new Set(['the','and','for','with','that','this','from','into','your','have','will','are','was','not','but','can','should','must','when','what','which','then','than','they','them','their','about','over','under','after','before','while','using','used','use','via','per','each','every','some','any','all','one','two','new','old']);
+            const words = cleanTitle.toLowerCase().replace(/[^a-z0-9_\s]/g, ' ').split(/\s+/).filter(w => w.length > 3 && !stop.has(w));
+            const autoTags = Array.from(new Set(['findings', ...words])).slice(0, 5).map(w => `#${w}`);
+            const tagLine = autoTags.length ? `\n\nTags: ${autoTags.join(' ')}` : '';
+
+            const predicates = autoTags.map(t => ({ verb: 'has_tag', targetId: `tag_${t.substring(1)}` }));
+            predicates.push({ verb: 'derived_from', targetId: 'sparse_waypoint' });
+
+            // Supersede/contradiction handling: if a DIFFERENT findings engram shares enough
+            // hashtags AND its content disagrees with the new one, link them bidirectionally and
+            // mark the older one as superseded so stale/contradictory facts don't linger.
+            const prior = this.findContradictoryFindings(id, autoTags);
+            for (const old of prior) {
+                predicates.push({ verb: 'supersedes', targetId: old.id });
+                old.predicates = old.predicates || [];
+                if (!old.predicates.some((p: any) => p.verb === 'superseded_by' && p.targetId === id)) {
+                    old.predicates.push({ verb: 'superseded_by', targetId: id });
+                }
+                // Decay the superseded engram so pruning naturally favors the fresh one.
+                old.importance = Math.max(10, Math.round((old.importance || 70) * 0.5));
+                old.metadata = { ...(old.metadata || {}), supersededBy: id, supersededAt: Date.now() };
+            }
+
+            await this.updateMemory('add', id, cleanTitle, `${body}${tagLine}`, 'findings', 70, predicates as any);
+        }
+    }
+
     public async processTags(content: string): Promise<void> {
         // Exclude markdown code blocks before processing
         const cleanContent = content.replace(/```[\s\S]*?```|`[^`\n\r]+`/g, '');
-        const memoryRegex = /<project_memory\s+([^>]*?)>([\s\S]*?)<\/project_memory>/gim;
+        // Commit <findings> waypoints as durable memories first (rehydration-safe).
+        try { await this.processFindingsTags(content); } catch (e) { Logger.warn('processFindingsTags failed', e); }
+        const memoryRegex = /&lt;project_memory\s+([^>]*?)>([\s\S]*?)<\/project_memory>/gim;
         let match;
         while ((match = memoryRegex.exec(cleanContent)) !== null) {
             const attrStr = match[1];

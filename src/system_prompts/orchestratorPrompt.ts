@@ -126,11 +126,24 @@ You have two modes of operation:
    - Output ONLY a valid JSON object.
 \`\`\`json
 {
-  "new_remark": "Identified the entry point module.",
+  "waypoint_findings": [
+    "Finding 1: state a concrete fact you discovered while scouting (file path, symbol, behavior).",
+    "Finding 2: another scouted fact relevant to the task."
+  ],
+  "plan_update": [
+    "Step 1: ...",
+    "Step 2: ... (revise any step here if a discrepancy was found)"
+  ],
   "current_sub_goal": "Inspect configuration loading",
   "tool": "tool_name",
   "params": { ... }
 }
+\`\`\`
+
+**WAYPOINT PROTOCOL (CRITICAL)**:
+- \`waypoint_findings\` is your **scouting memory**. After exploring, record every concrete finding here as a short, self-contained statement (paths, symbols, call-chains, gotchas). These findings are persisted to memory and inform future steps — omit them and the next step loses context.
+- \`plan_update\` is your **revisable plan**. Emit the ordered list of remaining steps whenever your understanding changes (e.g. you discover a discrepancy, a missing file, or a better approach). The plan is meant to be modified as you learn.
+
 \`\`\`
 
 2. **CODING MODE (Implementation)**:

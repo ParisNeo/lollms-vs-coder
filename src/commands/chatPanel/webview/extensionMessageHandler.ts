@@ -696,24 +696,47 @@ export async function handleExtensionMessage(event: MessageEvent) {
                     const wrapper = document.querySelector(`.message-wrapper[data-message-id='${message.messageId}']`) as HTMLElement | null;
                     if (!wrapper) break;
                     wrapper.querySelector('.lollms-continue-turn-btn')?.remove();
-                    const btn = document.createElement('button');
-                    btn.type = 'button';
-                    btn.className = 'code-action-btn apply-btn lollms-continue-turn-btn';
-                    btn.style.cssText = 'margin-top:10px; height:28px; font-size:11.5px; font-weight:600; padding:0 16px; display:inline-flex; align-items:center; gap:6px; background:var(--vscode-charts-orange,#e08a2e) !important; color:#fff !important;';
-                    btn.innerHTML = '<i class="codicon codicon-debug-continue"></i> Continue Generation';
-                    btn.title = `Turn ended without an explicit end tag${message.reason ? ' (' + message.reason + ')' : ''}. Click to force the LLM to continue.`;
-                    btn.onclick = () => {
-                        btn.disabled = true;
-                        btn.innerHTML = '<div class="spinner" style="border-color: rgba(255,255,255,0.35); border-top-color: #ffffff;"></div> Continuing...';
-                        vscode.postMessage({ command: 'continueGeneration', messageId: message.messageId });
-                    };
+                    wrapper.querySelector('.lollms-wrapup-turn-btn')?.remove();
                     const body = (wrapper.querySelector('.message-body') as HTMLElement) || wrapper;
-                    body.appendChild(btn);
+                    const row = document.createElement('div');
+                    row.className = 'lollms-continue-turn-row';
+                    row.style.cssText = 'display:flex; gap:8px; flex-wrap:wrap; margin-top:10px;';
+                    const reasonSuffix = message.reason ? ' (' + message.reason + ')' : '';
+                    const makeBtn = (className: string, label: string, title: string, bg: string, onRun: (b: HTMLButtonElement) => void) => {
+                        const btn = document.createElement('button');
+                        btn.type = 'button';
+                        btn.className = 'code-action-btn apply-btn ' + className;
+                        btn.style.cssText = `height:28px; font-size:11.5px; font-weight:600; padding:0 16px; display:inline-flex; align-items:center; gap:6px; background:${bg} !important; color:#fff !important;`;
+                        btn.innerHTML = label;
+                        btn.title = title;
+                        btn.onclick = () => {
+                            row.querySelectorAll('button').forEach(b => (b as HTMLButtonElement).disabled = true);
+                            btn.innerHTML = '<div class="spinner" style="border-color: rgba(255,255,255,0.35); border-top-color: #ffffff;"></div> Continuing...';
+                            onRun(btn);
+                        };
+                        return btn;
+                    };
+                    row.appendChild(makeBtn(
+                        'lollms-continue-turn-btn',
+                        '<i class="codicon codicon-debug-continue"></i> Continue Generation',
+                        `Turn ended without an explicit end tag${reasonSuffix}. Click to force the LLM to continue.`,
+                        'var(--vscode-charts-orange,#e08a2e)',
+                        () => vscode.postMessage({ command: 'continueGeneration', messageId: message.messageId })
+                    ));
+                    row.appendChild(makeBtn(
+                        'lollms-wrapup-turn-btn',
+                        '<i class="codicon codicon-check"></i> Continue &amp; Wrap Up',
+                        `Turn ended without an explicit end tag${reasonSuffix}. Click to have the LLM finish the remaining work and conclude with a final summary.`,
+                        'var(--vscode-charts-blue,#2e7de0)',
+                        () => vscode.postMessage({ command: 'continueWrapGeneration', messageId: message.messageId })
+                    ));
+                    body.appendChild(row);
                 }
                 break;
             case 'clearContinueButtons':
-                document.querySelectorAll('.lollms-continue-turn-btn').forEach(el => el.remove());
+                document.querySelectorAll('.lollms-continue-turn-row, .lollms-continue-turn-btn, .lollms-wrapup-turn-btn').forEach(el => el.remove());
                 break;
+
             case 'collapseLibrarianMessages':
                 collapseAllLibrarianMessages();
                 break;

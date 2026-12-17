@@ -1274,9 +1274,34 @@ Do NOT repeat the failing parameters. Analyze the error output above, update you
                     continue;
                 }
                 
+                // WAYPOINT FINDINGS (scouting memory): accept structured array or single remark.
+                if (Array.isArray(action.waypoint_findings)) {
+                    if (!this.currentPlan.observations) this.currentPlan.observations = [];
+                    for (const f of action.waypoint_findings) {
+                        if (typeof f === 'string' && f.trim()) this.currentPlan.observations.push(f.trim());
+                    }
+                }
                 if (action.new_remark) {
                     if (!this.currentPlan.observations) this.currentPlan.observations = [];
                     this.currentPlan.observations.push(action.new_remark);
+                }
+                // REVISABLE PLAN: the model can rewrite the ordered remaining steps as it learns.
+                if (Array.isArray(action.plan_update) && action.plan_update.length > 0) {
+                    if (!this.currentPlan.investigation) this.currentPlan.investigation = [];
+                    this.currentPlan.investigation = action.plan_update
+                        .map((s: any) => {
+                            if (typeof s === 'string') return { action: s.trim(), parameters: '', result: '', status: 'pending' };
+                            if (s && typeof s === 'object') {
+                                return {
+                                    action: String(s.action ?? s.task ?? '').trim(),
+                                    parameters: String(s.parameters ?? s.params ?? ''),
+                                    result: String(s.result ?? ''),
+                                    status: String(s.status ?? 'pending'),
+                                };
+                            }
+                            return null;
+                        })
+                        .filter((it: any) => it && it.action);
                 }
                 if (action.current_sub_goal) {
                     this.currentPlan.current_sub_goal = action.current_sub_goal;

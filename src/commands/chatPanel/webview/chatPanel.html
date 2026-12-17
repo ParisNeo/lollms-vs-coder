@@ -433,6 +433,11 @@
                                 <i class="codicon codicon-run-all"></i>
                                 <span>Append Task</span>
                             </button>
+                            <button id="addToCurrentTurnButton" class="stop-btn-orange" style="display: none; background: var(--vscode-charts-blue) !important; border-color: var(--vscode-charts-blue) !important; color: white !important;" title="Inject the composer text (and optional image) into the running agent turn's very next model call">
+                                <i class="codicon codicon-add"></i>
+                                <span>Add to Turn</span>
+                            </button>
+                            <input type="file" id="addToTurnImageInput" accept="image/*" style="display: none;" />
                             <button id="raiseHandButton" class="stop-btn-orange" style="display: none;" title="Pause agent and give feedback">
                                 <i class="codicon codicon-hand"></i>
                                 <span>Pause</span>
@@ -2916,6 +2921,38 @@
                     }
                     vscode.postMessage({ command: 'appendToPipeline', prompt });
                     if (input) input.value = '';
+                }
+            });
+
+            // Add-to-Current-Turn button: injects composer text + optional image into the
+            // running agent's very next model call (without starting a new user turn).
+            document.addEventListener('click', function(e) {
+                const target = e.target;
+                if (!target) return;
+                const addBtn = target.closest('#addToCurrentTurnButton');
+                if (!addBtn) return;
+                e.preventDefault();
+                e.stopPropagation();
+                const input = document.getElementById('messageInput');
+                const prompt = input ? input.value.trim() : '';
+                const fileInput = document.getElementById('addToTurnImageInput');
+                const file = fileInput && fileInput.files && fileInput.files[0] ? fileInput.files[0] : null;
+                if (!prompt && !file) {
+                    vscode.postMessage({ command: 'showWarning', message: 'Type some text or pick an image in the composer, then click Add to Turn.' });
+                    return;
+                }
+                const send = (imageUrl) => {
+                    vscode.postMessage({ command: 'addToCurrentTurn', prompt, imageDataUrl: imageUrl || null });
+                    if (input) input.value = '';
+                    if (fileInput) fileInput.value = '';
+                };
+                if (file) {
+                    const reader = new FileReader();
+                    reader.onload = () => send(typeof reader.result === 'string' ? reader.result : null);
+                    reader.onerror = () => send(null);
+                    reader.readAsDataURL(file);
+                } else {
+                    send(null);
                 }
             });
 

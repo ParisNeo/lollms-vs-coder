@@ -270,6 +270,9 @@ export interface DiscussionCapabilities {
     autoExecuteCode?: boolean;
     requireExplicitEndTag?: boolean;
     autoMaxRounds?: number;
+    allowRequestMoreRounds?: boolean;
+    maxRequestMoreRoundsCap?: number;
+    waypointInterval?: number;
     autoFix: boolean;
     autoBranch: boolean;
     maxFixRetries: number;

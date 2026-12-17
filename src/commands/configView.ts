@@ -938,6 +938,7 @@ export class SettingsPanel {
     const discAutoExecuteCode = dd.autoExecuteCode ?? true;
     const discRequireExplicitEndTag = dd.requireExplicitEndTag ?? true;
     const discAutoMaxRounds = dd.autoMaxRounds ?? 12;
+    const discWaypointInterval = dd.waypointInterval ?? 4;
     const discThinkingMode = dd.thinkingMode ?? false;
     const discThinkingBudget = dd.thinkingBudget ?? 0;
     const discFormatFullFile = dd.formatFullFile ?? true;
@@ -1535,6 +1536,8 @@ export class SettingsPanel {
               <div class="checkbox-container"><input type="checkbox" id="discRequireExplicitEndTag" ${discRequireExplicitEndTag ? 'checked' : ''}><label for="discRequireExplicitEndTag">Require Explicit End Tag</label></div>
               <label for="discAutoMaxRounds">Auto-Mode Max Rounds</label>
               <input type="number" id="discAutoMaxRounds" value="${discAutoMaxRounds}" min="1" max="100" />
+        <label for="discWaypointInterval">Findings Waypoint Interval (rounds)</label>
+        <input type="number" id="discWaypointInterval" value="${discWaypointInterval}" min="1" max="20" />
               <h3>Thinking</h3>
               <div class="checkbox-container"><input type="checkbox" id="discThinkingMode" ${discThinkingMode ? 'checked' : ''}><label for="discThinkingMode">Thinking Mode</label></div>
               <label for="discThinkingBudget">Thinking Budget (tokens)</label>
@@ -2901,6 +2904,7 @@ export class SettingsPanel {
                 const cbMap = { discAutoApply: 'autoApplyPatches', discAutoExecuteScouting: 'autoExecuteScouting', discAutoExecuteCode: 'autoExecuteCode', discRequireExplicitEndTag: 'requireExplicitEndTag', discThinkingMode: 'thinkingMode', discFormatFullFile: 'formatFullFile', discFormatInsert: 'formatInsert', discFormatReplace: 'formatReplace', discFormatDelete: 'formatDelete' };
                 Object.entries(cbMap).forEach(([dom, key]) => { const v = pickCb(dom); if (v !== undefined) dd[key] = v; });
                 const amr = document.getElementById('discAutoMaxRounds'); if (amr) dd['autoMaxRounds'] = parseFloat(amr.value) || 0;
+        const wpi = document.getElementById('discWaypointInterval'); if (wpi) dd['waypointInterval'] = parseFloat(wpi.value) || 4;
                 const tb = document.getElementById('discThinkingBudget'); if (tb) dd['thinkingBudget'] = parseFloat(tb.value) || 0;
                 values['discussionDefaults'] = dd;
 

@@ -1501,12 +1501,16 @@ export function setGeneratingState(isGenerating: boolean, statusText?: string, s
         const raiseHandBtn = document.getElementById('raiseHandButton');
         const stopBtn = document.getElementById('stopButton');
         const appendPipeBtn = document.getElementById('appendToPipelineButton');
+        const addToCurrentTurnBtn = document.getElementById('addToCurrentTurnButton');
 
         if (raiseHandBtn) {
             raiseHandBtn.style.setProperty('display', (isGenerating && showRaiseHand) ? 'inline-flex' : 'none', 'important');
         }
         if (appendPipeBtn) {
             appendPipeBtn.style.setProperty('display', isGenerating ? 'inline-flex' : 'none', 'important');
+        }
+        if (addToCurrentTurnBtn) {
+            addToCurrentTurnBtn.style.setProperty('display', isGenerating ? 'inline-flex' : 'none', 'important');
         }
 
         if (stopBtn) {
@@ -2980,6 +2984,8 @@ export function updateBadges() {
         const allowCodeExecution = caps.allowCodeExecution === true;
         const autoApply = caps.autoApply === true;
         const autoApplyDoctrine = caps.autoApplyDoctrine === true || (caps.autoApplyDoctrine !== false && autoApply);
+        const allowRequestMoreRounds = caps.allowRequestMoreRounds !== false;
+        const requestMoreRoundsCap = Math.max(1, Number(caps.maxRequestMoreRoundsCap) || 3);
         const autoApplyMemories = caps.autoApplyMemories !== false;
         const autoScouting = caps.autoExecuteScouting === true;
         const autoCode = allowCodeExecution && caps.autoExecuteCode === true;
@@ -2990,7 +2996,7 @@ export function updateBadges() {
         const maxRounds = Math.max(1, Number(caps.autoMaxRounds) || 12);
 
         const multiAgentActive = caps.multiAgentMode === true;
-        const activeCount = [autoApply, autoScouting, autoCode, requireEndTag, multiAgentActive, autoApplyDoctrine || autoApplyMemories].filter(Boolean).length;
+        const activeCount = [autoApply, autoScouting, autoCode, requireEndTag, multiAgentActive, allowRequestMoreRounds, autoApplyDoctrine || autoApplyMemories].filter(Boolean).length;
         const hasAnyAuto = activeCount > 0;
         const badgeLabel = hasAnyAuto ? `Auto (${activeCount}/6)` : 'Manual Mode';
 
@@ -3091,7 +3097,18 @@ export function updateBadges() {
                 ${multiAgentSubHtml}
                 <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; padding:6px 6px 2px 6px; border-top:1px solid var(--vscode-menu-separatorBackground); margin-top:2px; font-size:11px;">
                     <label for="hud-auto-max-rounds" style="margin:0; font-weight:600; opacity:0.85; display:inline-flex; align-items:center; gap:6px;"><span style="display:inline-flex;align-items:center;width:13px;height:13px;">${renderHudOptIcon('maxRounds', 13)}</span><span>Max Rounds</span></label>
-                    <input type="number" id="hud-auto-max-rounds" min="1" max="100" value="${maxRounds}" style="width:56px; height:22px; text-align:center; background:var(--vscode-input-background); color:var(--vscode-input-foreground); border:1px solid var(--vscode-input-border); border-radius:4px; font-size:11px;">
+                    <input type="number" id="hud-auto-max-rounds" min="1" max="100" value="${maxRounds}" style="width:48px; height:20px; text-align:center; background:var(--vscode-input-background); color:var(--vscode-input-foreground); border:1px solid var(--vscode-input-border); border-radius:4px; font-size:11px;">
+                </div>
+                <div class="hud-opt-row hud-auto-opt-row" data-key="allowRequestMoreRounds" style="display:flex; align-items:center; justify-content:space-between; gap:12px; padding:4px 6px; border-radius:4px; font-size:12px; cursor:pointer;" title="Allow the model to ask for extra auto-mode rounds via the  marker">
+                    <span style="display:flex;align-items:center;gap:8px;opacity:0.9;"><span style="display:inline-flex;align-items:center;width:14px;height:14px;flex-shrink:0;">${renderHudOptIcon('maxRounds')}</span><span>Request More Rounds</span></span>
+                    <label class="switch" style="width:28px; height:16px; margin:0; flex-shrink:0; cursor:pointer;">
+                        <input type="checkbox" data-auto-key="allowRequestMoreRounds" ${allowRequestMoreRounds ? 'checked' : ''} style="margin:0; cursor:pointer;">
+                        <span class="slider" style="border-radius:16px;"></span>
+                    </label>
+                </div>
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; padding:2px 6px 4px 6px; font-size:11px;">
+                    <label for="hud-request-more-rounds-cap" style="margin:0; font-weight:600; opacity:0.85; display:inline-flex; align-items:center; gap:6px;"><span style="display:inline-flex;align-items:center;width:13px;height:13px;">${renderHudOptIcon('maxRounds', 13)}</span><span>Max Extra Rounds</span></label>
+                    <input type="number" id="hud-request-more-rounds-cap" min="1" max="30" value="${requestMoreRoundsCap}" style="width:48px; height:20px; text-align:center; background:var(--vscode-input-background); color:var(--vscode-input-foreground); border:1px solid var(--vscode-input-border); border-radius:4px; font-size:11px;">
                 </div>
             </div>
         `;
@@ -3172,6 +3189,9 @@ export function updateBadges() {
                             partial.autoExecuteTools = state.capabilities.autoExecuteTools;
                             partial.autoMode = (state.capabilities as any).autoMode;
                         }
+                    } else if (key === 'allowRequestMoreRounds') {
+                        partial.allowRequestMoreRounds = checked;
+                        if (state.capabilities) state.capabilities.allowRequestMoreRounds = checked;
                     } else if (key === 'requireExplicitEndTag') {
                         partial.requireExplicitEndTag = checked;
                         if (checked) {
@@ -3223,6 +3243,18 @@ export function updateBadges() {
                     vscode.postMessage({ command: 'updateDiscussionCapabilitiesPartial', partial: { multiAgentMaxRounds: val } });
                 };
             }
+            const rmrCapInp = autoMenu.querySelector('#hud-request-more-rounds-cap') as HTMLInputElement | null;
+            if (rmrCapInp) {
+                rmrCapInp.onclick = (e) => e.stopPropagation();
+                rmrCapInp.onchange = (e) => {
+                    e.stopPropagation();
+                    const val = Math.max(1, Math.min(20, parseInt(rmrCapInp.value, 10) || 3));
+                    rmrCapInp.value = String(val);
+                    if (state.capabilities) state.capabilities.maxRequestMoreRoundsCap = val;
+                    vscode.postMessage({ command: 'updateDiscussionCapabilitiesPartial', partial: { maxRequestMoreRoundsCap: val } });
+                };
+            }
+
             const maParallelInp = autoMenu.querySelector('#hud-multi-agent-parallel') as HTMLInputElement | null;
             if (maParallelInp) {
                 maParallelInp.onclick = (e) => e.stopPropagation();
@@ -5316,6 +5348,18 @@ export function streamRepairChunk(round: number, maxRounds: number, chunk: strin
             `).join('');
         }
 
+        const findingsList = thinkResult.findings || [];
+        if (findingsList.length > 0) {
+            htmlOut += findingsList.map((f: string) => `
+                <details class="findings-waypoint" open style="margin: 4px 0 8px 0; border-left: 3px solid var(--vscode-charts-blue, #4a90d9);">
+                    <summary style="cursor: pointer; font-size: 11px; font-weight: bold; color: var(--vscode-charts-blue, #4a90d9); padding: 3px 8px;">🔎 Findings / Waypoint</summary>
+                    <div class="markdown-body" style="padding: 6px 10px; font-size: 11px; opacity: 0.95;">
+                        ${DOMPurify.sanitize((window as any).marked.parse(f))}
+                    </div>
+                </details>
+            `).join('');
+        }
+
         const remainingText = thinkResult.processedContent;
         if (remainingText.trim()) {
             htmlOut += DOMPurify.sanitize((window as any).marked.parse(remainingText));
@@ -5642,6 +5686,18 @@ export function streamGovernorChunk(round: number, maxRounds: number, chunk: str
                         </div>
                     </details>
                 </div>
+            `).join('');
+        }
+
+        const findingsList = thinkResult.findings || [];
+        if (findingsList.length > 0) {
+            htmlOut += findingsList.map((f: string) => `
+                <details class="findings-waypoint" open style="margin: 4px 0 8px 0; border-left: 3px solid var(--vscode-charts-blue, #4a90d9);">
+                    <summary style="cursor: pointer; font-size: 11px; font-weight: bold; color: var(--vscode-charts-blue, #4a90d9); padding: 3px 8px;">🔎 Findings / Waypoint</summary>
+                    <div class="markdown-body" style="padding: 6px 10px; font-size: 11px; opacity: 0.95;">
+                        ${DOMPurify.sanitize((window as any).marked.parse(f))}
+                    </div>
+                </details>
             `).join('');
         }
 

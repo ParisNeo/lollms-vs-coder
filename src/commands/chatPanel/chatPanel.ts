@@ -109,6 +109,7 @@ export class ChatPanel {
   private _isDisposed = false;
   private _currentPipelineTaskId?: string;
   private _lastTurnCanAdvancePipeline: boolean = false;
+  private _pendingTurnInjections: ChatMessage[] = [];
 
   public get isWebviewReady(): boolean { return this._isWebviewReady; }
   public get isDisposed(): boolean { return this._isDisposed; }
@@ -1808,7 +1809,51 @@ If you need to modify files, privilege using <unmute_files> to recover full cont
   }
 
   /**
-   * Externally update discussion capabilities and sync with UI/Disk.
+   * Spawns a dedicated security/CVE audit pass over the files just built this turn.
+  * Scoped strictly to the supplied file list — never audits unrelated code.
+  */
+  public async runSecurityAuditAgent(files: Array<{ filePath: string; content: string }>, signal: AbortSignal): Promise<string> {
+  const securityMsgId = 'security_audit_' + Date.now();
+  await this.addMessageToDiscussion({
+      id: securityMsgId,
+      role: 'system',
+      content: `**??? Security Auditor**\n*Scanning modified files for vulnerabilities...*`,
+      skipInPrompt: true
+  });
+
+  try {
+      const model = this._currentDiscussion?.model || this._lollmsAPI.getModelName();
+      const systemPrompt = await getProcessedSystemPrompt('verifier' as any);
+
+      const fileBlock = files
+          .map(f => `### File: ${f.filePath}\n\`\`\`\n${f.content}\n\`\`\``)
+          .join('\n\n');
+
+      const response = await this._lollmsAPI.sendChat([
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: `Perform a SECURITY and CVE audit ONLY on the following files (the code that was just built). Do NOT review or comment on any code outside these files. Focus exclusively on discovering vulnerabilities: injection (SQL/command/code), unsafe deserialization, path traversal, missing input validation, secrets exposure, XSS, SSRF, insecure defaults, and known-vulnerable dependency/API usage. Report each finding with: file path, location, severity (Critical/High/Medium/Low), and concrete fix. If no vulnerabilities are found, state "SECURITY AUDIT PASSED — no vulnerabilities detected." Be concise.\n\n${fileBlock}` }
+      ], null, signal, model);
+
+      const hasFindings = !/SECURITY AUDIT PASSED/i.test(response);
+      const header = hasFindings
+          ? `**??? Security Auditor — \u26a0\ufe0f POTENTIAL VULNERABILITIES FOUND**\n*Review the security/CVE findings below before relying on this code.*`
+          : `**??? Security Auditor — \u2705 PASSED**\n*Security audit passed — no vulnerabilities detected.*`;
+      const report = (response || '').trim();
+      const shown = hasFindings && report
+          ? `${header}\n\n${report}`
+          : header;
+
+      await this.updateMessageContent(securityMsgId, shown);
+      return response;
+      } catch (e: any) {
+      this.log(`Security Auditor Agent failed: ${e.message}`, 'WARN');
+      await this.updateMessageContent(securityMsgId, `**??? Security Auditor**\n*Security audit failed: ${e.message}.*`);
+      return '';
+      }
+  }
+
+  /**
+  * Externally update discussion capabilities and sync with UI/Disk.
    * UPGRADED: Syncs folder settings and muting to global workspace state.
    */
   public async updateCapabilities(partial: Partial<DiscussionCapabilities>) {
@@ -5537,6 +5582,7 @@ if (isNewUserPrompt && !(message as any).isMultiPartContinuation) {
 
         let currentTurnIndex = 0;
         let maxTurnsLimit = (this._discussionCapabilities as any).autoMaxRounds || 12;
+        const waypointInterval = (this._discussionCapabilities as any).waypointInterval || 4;
         const baseMaxTurnsLimit = maxTurnsLimit;
         // Safety ceiling: the model may request more rounds near the limit, but never unboundedly.
         const MAX_TOTAL_AUTO_ROUNDS = baseMaxTurnsLimit * 3;
@@ -6006,7 +6052,7 @@ The user has CONFIRMED and VALIDATED your plan.
                 if (currentTurnIndex >= maxTurnsLimit && !controller?.signal.aborted) {
                     stoppedByMaxRounds = true;
                     turnStopReason = 'max_rounds';
-                    const limitNotice = `?? **Stopped: Max Auto-Mode Rounds Reached** (${maxTurnsLimit}/${maxTurnsLimit} rounds). Any pending patches from the last round have been processed.\n\n?? **Do you want me to continue?** Reply "continue" (or hit Continue) and I will extend the round budget and keep working. (Tip: while auto-executing, the model can self-extend by emitting \`[[request_more_rounds]]\` before the budget runs out.)`;
+                    const limitNotice = `?? **Stopped: Max Auto-Mode Rounds Reached** (${maxTurnsLimit}/${maxTurnsLimit} rounds). Any pending patches from the last round have been processed.\n\n?? **Do you want me to continue?** Reply "continue" (or hit Continue) and I will extend the round budget and keep working. (Tip: while auto-executing, the model can self-extend by emitting \`<request_more_rounds=8>\` before the budget runs out.)`;
                     const limitCollapsible = `\n\n<details class="processing-block"><summary style="color:var(--vscode-charts-orange);"><i class="codicon codicon-warning"></i> Stopped: Max Auto-Mode Rounds Reached (${maxTurnsLimit}/${maxTurnsLimit} rounds)</summary><div class="processing-body">\n\n${limitNotice}\n\n</div></details>
 
 \n\n`;
@@ -6341,20 +6387,27 @@ The user has CONFIRMED and VALIDATED your plan.
             };
 
             // --- ?? EXTENSIBLE ROUND BUDGET: model-initiated round extension ---
-            // When the LLM still needs more automatic rounds, it can emit [[request_more_rounds]]
-            // (optionally [[request_more_rounds=8]]) instead of finishing. We grant the extension
-            // (capped by MAX_TOTAL_AUTO_ROUNDS) and strip the marker from the response/buffer.
-            const MORE_ROUNDS_MARKER = /\[\[\s*request_more_rounds(?:\s*[:=]\s*(\d+))?\s*\]\]/i;
-            if (MORE_ROUNDS_MARKER.test(turnResponse)) {
+            // When the LLM still needs more automatic rounds, it can emit <request_more_rounds>
+            // (optionally <request_more_rounds=8> / <request_more_rounds rounds="8"/> / <request_more_rounds>8</request_more_rounds>)
+            // instead of finishing. We grant the extension (capped by maxRequestMoreRoundsCap)
+            // and strip the tag from the response/buffer.
+            const allowMoreRounds = (this._discussionCapabilities as any).allowRequestMoreRounds !== false;
+            // maxRequestMoreRoundsCap = "Max Extra Rounds" (UI). It caps how many EXTRA rounds
+            // (above the base autoMaxRounds) a model request may grant, NOT the absolute total.
+            const extraRoundsCap = Math.max(1, Number((this._discussionCapabilities as any).maxRequestMoreRoundsCap) || 10);
+            const absoluteCeiling = Math.max(MAX_TOTAL_AUTO_ROUNDS, baseMaxTurnsLimit + extraRoundsCap);
+            const MORE_ROUNDS_MARKER = /<request_more_rounds(?:\s*(?:[:=]\s*|rounds?\s*=\s*["']?)(\d+)["']?)?\s*\/?>(?:\s*(\d+)\s*<\/request_more_rounds>)?/i;
+            if (allowMoreRounds && MORE_ROUNDS_MARKER.test(turnResponse)) {
                 const markerMatch = turnResponse.match(MORE_ROUNDS_MARKER);
-                const requestedRounds = markerMatch && markerMatch[1] ? parseInt(markerMatch[1], 10) : 6;
-                const extension = Math.max(1, Math.min(12, Number.isNaN(requestedRounds) ? 6 : requestedRounds));
-                const newLimit = Math.min(MAX_TOTAL_AUTO_ROUNDS, maxTurnsLimit + extension);
+                const rawRequested = markerMatch ? (markerMatch[1] || markerMatch[2] || '') : '';
+                const requestedRounds = rawRequested ? parseInt(rawRequested, 10) : 6;
+                const extension = Math.max(1, Math.min(extraRoundsCap, Number.isNaN(requestedRounds) ? 6 : requestedRounds));
+                const newLimit = Math.min(absoluteCeiling, maxTurnsLimit + extension);
                 const grantedRounds = newLimit - maxTurnsLimit;
                 if (grantedRounds > 0) {
                     maxTurnsLimit = newLimit;
-                    roundEntry.notes.push(`Model requested +${grantedRounds} round(s); budget extended to ${maxTurnsLimit} (cap ${MAX_TOTAL_AUTO_ROUNDS}).`);
-                    this.log(`[Auto Mode] Round budget extended by ${grantedRounds} -> ${maxTurnsLimit} (base ${baseMaxTurnsLimit}, cap ${MAX_TOTAL_AUTO_ROUNDS}) at model request.`, 'INFO');
+                    roundEntry.notes.push(`Model requested +${grantedRounds} round(s); budget extended to ${maxTurnsLimit} (base ${baseMaxTurnsLimit}, extra cap ${extraRoundsCap}, ceiling ${absoluteCeiling}).`);
+                    this.log(`[Auto Mode] Round budget extended by ${grantedRounds} -> ${maxTurnsLimit} (base ${baseMaxTurnsLimit}, extra cap ${extraRoundsCap}, ceiling ${absoluteCeiling}) at model request.`, 'INFO');
                     const strippedMarker = (s: string) => s.replace(MORE_ROUNDS_MARKER, '').replace(/[ \t]+\n/g, '\n').trim();
                     turnResponse = strippedMarker(turnResponse);
                     if (currentFullResponseBuffer) {
@@ -8307,6 +8360,17 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                     const shakeIdx = Math.max(0, Math.min(consecutiveIdenticalRepetitions - 1, shakeMsgs.length - 1));
                     batchUserMsg.content += `\n\n${shakeMsgs[shakeIdx]}`;
                 }
+                // Drain any context the user queued for the CURRENT turn ("Add to current turn").
+                if (this._pendingTurnInjections.length > 0) {
+                    for (const inj of this._pendingTurnInjections) {
+                        loopTransientTurns.push(inj);
+                        if (isSparseMode && this._currentDiscussion?.llmHistory) {
+                            this._currentDiscussion.llmHistory.push(inj);
+                        }
+                    }
+                    this._pendingTurnInjections = [];
+                    this._panel?.webview?.postMessage({ command: 'currentTurnInjectionConsumed' });
+                }
                 loopTransientTurns.push(assistantTurnMsg, batchUserMsg);
                 if (isSparseMode && this._currentDiscussion?.llmHistory) {
                     this._currentDiscussion.llmHistory.push(batchUserMsg);
@@ -8358,12 +8422,19 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                 }
 
                 const roundsRemaining = Math.max(0, maxTurnsLimit - currentTurnIndex);
+                const canRequestMoreRoundsNotice = (this._discussionCapabilities as any).allowRequestMoreRounds !== false;
                 if (typeof batchUserMsg.content === 'string') {
                     let roundBudgetNotice = `\n\n?? **Auto-Mode Round Budget**: ${roundsRemaining} of ${maxTurnsLimit} round(s) remaining (next is Round ${currentTurnIndex + 1}/${maxTurnsLimit}).`;
-                    if (roundsRemaining === 1) {
-                        roundBudgetNotice += `\n?? **LAST AUTO-MODE ROUND**: This is your FINAL automatic turn. If work is NOT done, emit \`[[request_more_rounds]]\` (optionally \`[[request_more_rounds=8]]\`) in THIS response to extend the budget; do not stop silently. Otherwise wrap up, clean up temporary instrumentation/scratch files, deliver your final report, and end with </end>.`;
-                    } else if (roundsRemaining <= 3) {
-                        roundBudgetNotice += `\n?? **APPROACHING ROUND LIMIT**: Prepare to conclude and clean up temporary files. If you will not finish before the limit, emit \`[[request_more_rounds]]\` to extend the budget now, otherwise emit your final summary and end with </end>.`;
+                    if (!canRequestMoreRoundsNotice) {
+                        if (roundsRemaining <= 1) {
+                            roundBudgetNotice += `\n?? **LAST AUTO-MODE ROUND**: This is your FINAL automatic turn. Wrap up, clean up temporary instrumentation/scratch files, deliver your final report, and end with </end>.`;
+                        } else if (roundsRemaining <= 3) {
+                            roundBudgetNotice += `\n?? **APPROACHING ROUND LIMIT**: Prepare to conclude and clean up temporary files. End with </end> when done.`;
+                        }
+                    } else if (roundsRemaining === 1) {
+                        roundBudgetNotice += `\n?? **LAST AUTO-MODE ROUND**: This is your FINAL automatic turn. If work is NOT done, emit \`<request_more_rounds>\` (optionally \`<request_more_rounds=8>\`) in THIS response to extend the budget; do not stop silently. Otherwise wrap up, clean up temporary instrumentation/scratch files, deliver your final report, and end with </end>.`;
+                                            } else if (roundsRemaining <= 3) {
+                                                roundBudgetNotice += `\n?? **APPROACHING ROUND LIMIT**: Prepare to conclude and clean up temporary files. If you will not finish before the limit, emit \`<request_more_rounds>\` to extend the budget now, otherwise emit your final summary and end with </end>.`;
                     }
                     batchUserMsg.content += roundBudgetNotice;
                 }
@@ -8533,11 +8604,18 @@ Keep each phase focused on a small subset (1-3 files${requestedTargetsList.lengt
                     : '(<unmute_files>, <load_structure>, <show_symbol>, etc.)';
                 loopMessages.push({ role: 'assistant', content: stripThinkingTags(turnResponse).trim() });
                 const roundsRemainingEndTag = Math.max(0, maxTurnsLimit - currentTurnIndex);
-                const endTagBudgetWarning = roundsRemainingEndTag === 1
-                    ? `\n?? **LAST AUTO-MODE ROUND (1/${maxTurnsLimit} remaining)**: This is your FINAL automatic turn. If your work is NOT complete, you MUST emit \`[[request_more_rounds]]\` (optionally \`[[request_more_rounds=8]]\`) in THIS response instead of </end> to extend the budget — do not stop silently. Otherwise, deliver your final report, clean up temporary files, and end with </end>.`
-                    : (roundsRemainingEndTag <= 3
-                        ? `\n?? **APPROACHING ROUND LIMIT (${roundsRemainingEndTag}/${maxTurnsLimit} remaining)**: Prepare to wrap up and clean up temporary files. If you will NOT finish before the limit, emit \`[[request_more_rounds]]\` (optionally \`[[request_more_rounds=8]]\`) in your response to extend the budget BEFORE it runs out — otherwise end with </end>.`
-                        : `\n?? **Auto-Mode Round Budget**: ${roundsRemainingEndTag} of ${maxTurnsLimit} round(s) remaining.`);
+                const canRequestMoreRoundsEndTag = (this._discussionCapabilities as any).allowRequestMoreRounds !== false;
+                const endTagBudgetWarning = !canRequestMoreRoundsEndTag
+                    ? (roundsRemainingEndTag === 1
+                        ? `\n?? **LAST AUTO-MODE ROUND (1/${maxTurnsLimit} remaining)**: This is your FINAL automatic turn. Deliver your final report, clean up temporary files, and end with </end>.`
+                        : (roundsRemainingEndTag <= 3
+                            ? `\n?? **APPROACHING ROUND LIMIT (${roundsRemainingEndTag}/${maxTurnsLimit} remaining)**: Prepare to wrap up and clean up temporary files, then end with </end>.`
+                            : `\n?? **Auto-Mode Round Budget**: ${roundsRemainingEndTag} of ${maxTurnsLimit} round(s) remaining.`))
+                    : (roundsRemainingEndTag === 1
+                        ? `\n?? **LAST AUTO-MODE ROUND (1/${maxTurnsLimit} remaining)**: This is your FINAL automatic turn. If your work is NOT complete, you MUST emit \`<request_more_rounds>\` (optionally \`<request_more_rounds=8>\`) in THIS response instead of </end> to extend the budget — do not stop silently. Otherwise, deliver your final report, clean up temporary files, and end with </end>.`
+                        : (roundsRemainingEndTag <= 3
+                            ? `\n?? **APPROACHING ROUND LIMIT (${roundsRemainingEndTag}/${maxTurnsLimit} remaining)**: Prepare to wrap up and clean up temporary files. If you will NOT finish before the limit, emit \`<request_more_rounds>\` (optionally \`<request_more_rounds=8>\`) in your response to extend the budget BEFORE it runs out — otherwise end with </end>.`
+                            : `\n?? **Auto-Mode Round Budget**: ${roundsRemainingEndTag} of ${maxTurnsLimit} round(s) remaining.`));
                 const endTagContinuationMsg: ChatMessage = {
                     role: 'user',
                     content: `${turnPatchReport ? `${turnPatchReport}\n` : ''}### CONTINUATION REQUIRED — EXPLICIT END TAG MISSING
@@ -9274,6 +9352,47 @@ ${isConnectionRefused ? `Lollms could not complete the request to \`${(this._lol
       this._panel?.webview?.postMessage({
           command: 'pipelineUpdated',
           tasks: pm.getPipeline(this.discussionId)?.tasks || []
+      });
+  }
+
+  /**
+   * Queue extra context (a note and/or an image) to be injected into the NEXT
+   * LLM round of the current turn. Unlike the pipeline, this does not start a
+   * new task — it augments the in-flight reasoning loop.
+   */
+  private handleAddToCurrentTurn(rawPrompt: string, imageDataUrl?: string): void {
+      const prompt = (rawPrompt || '').trim();
+      const hasImage = typeof imageDataUrl === 'string' && imageDataUrl.startsWith('data:image');
+      if (!prompt && !hasImage) {
+          vscode.window.showWarningMessage('Add a prompt and/or an image before injecting into the current turn.');
+          return;
+      }
+
+      const content: any = hasImage
+          ? [
+                ...(prompt ? [{ type: 'text', text: prompt }] : []),
+                { type: 'image_url', image_url: { url: imageDataUrl } }
+            ]
+          : prompt;
+
+      const injection: ChatMessage = {
+          id: 'user_inject_' + Date.now() + Math.random().toString(36).substring(2),
+          role: 'user',
+          content
+      };
+      this._pendingTurnInjections.push(injection);
+
+      const isActive = this._isSendingMessage || this.processManager?.getForDiscussion(this.discussionId);
+      vscode.window.setStatusBarMessage(
+          isActive
+              ? 'Context will be injected into the next round of the current turn.'
+              : 'Context queued for the next turn.',
+          3000
+      );
+      this._panel?.webview?.postMessage({
+          command: 'currentTurnInjectionQueued',
+          count: this._pendingTurnInjections.length,
+          willInjectNow: !!isActive
       });
   }
 
@@ -10524,6 +10643,7 @@ ${res.output || '(No output recorded)'}
                 }
             }
 
+
             if (processId) this.processManager.updateDescription(processId, "Verifying code block integrity...");
             this.updateGeneratingState();
 
@@ -10536,6 +10656,36 @@ ${res.output || '(No output recorded)'}
                     this.updateGeneratingState();
                 }
             );
+
+            // --- SECURITY / CVE AUDIT (VERIFIER PROTOCOL) ---
+            // Runs only when verifierMode is ON, and is strictly scoped to the files
+            // that were actually built/modified during THIS turn (never the whole repo).
+            if (this._discussionCapabilities.verifierMode && processId && !controller.signal.aborted) {
+                const modifiedThisTurn = new Set<string>();
+                for (const block of extractFileBlocks(processedResponse)) {
+                    const pathMatch = /(?:^|\s)path\s*=\s*["']([^"']+)["']/.exec(block.attrStr || '');
+                    const fp = (pathMatch?.[1] || '').trim();
+                    if (fp) modifiedThisTurn.add(fp);
+                }
+                if (modifiedThisTurn.size > 0) {
+                    this.processManager.updateDescription(processId, "Security Auditor: Scanning newly built code for vulnerabilities...");
+                    this.updateGeneratingState();
+                    const rootPath = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+                    const auditFiles: Array<{ filePath: string; content: string }> = [];
+                    for (const rel of modifiedThisTurn) {
+                        try {
+                            const abs = path.isAbsolute(rel) ? rel : path.join(rootPath, rel);
+                            const bytes = await vscode.workspace.fs.readFile(vscode.Uri.file(abs));
+                            auditFiles.push({ filePath: rel, content: Buffer.from(bytes).toString('utf8') });
+                        } catch (readErr: any) {
+                            this.log(`Security audit: could not read ${rel}: ${readErr?.message || readErr}`, 'WARN');
+                        }
+                    }
+                    if (auditFiles.length > 0) {
+                        await this.runSecurityAuditAgent(auditFiles, controller.signal);
+                    }
+                }
+            }
 
             // --- PROJECT MEMORY PROCESSING ---
             if (this._discussionCapabilities.projectMemoryEnabled !== false && !controller.signal.aborted) {
@@ -10737,6 +10887,9 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                 break;
             case 'appendToPipeline':
                 this.handleAppendToPipeline(message.prompt || '');
+                break;
+            case 'addToCurrentTurn':
+                this.handleAddToCurrentTurn(message.prompt || '', message.imageDataUrl || undefined);
                 break;
             case 'sendMessage': {
                 const userMsg = message.message;
@@ -13774,6 +13927,21 @@ Task:
                 void this.regenerateFromMessage(message.messageId).catch((err: any) => {
                     this.log(`regenerateFromMessage failed: ${err?.message || err}`, 'ERROR');
                 });
+                break;
+            case 'continueWrapGeneration':
+                void (async () => {
+                    if (this._isDisposed || !this._currentDiscussion) return;
+                    if (this._isSendingMessage || this._inputResolver) {
+                        vscode.window.showWarningMessage('Another operation is in progress. Please wait.');
+                        return;
+                    }
+                    this._panel?.webview?.postMessage({ command: 'clearContinueButtons' });
+                    await this.sendMessage({
+                        id: 'user_wrapup_' + Date.now(),
+                        role: 'user',
+                        content: 'Continue from where you left off, then WRAP UP NOW. Complete only what remains essential, stop exploring or refactoring further, and finish with a concise final summary of the changes made followed by an explicit </end>.'
+                    });
+                })().catch((err: any) => this.log(`continueWrapGeneration failed: ${err?.message || err}`, 'ERROR'));
                 break;
             case 'continueGeneration':
                 void (async () => {

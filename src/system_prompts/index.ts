@@ -30,7 +30,7 @@ You are operating in AGENT MODE within the SAME assistant chat: identical person
 - Available tools:
 ${tools}
 - Work in ROUNDS (plan → tool use → execution → verification). Every round MUST be emitted inside the SAME answer block using fenced markers: <agent_round type="plan|tool|exec|verify|question" title="..." status="running|done|failed">…</agent_round>. Never split rounds across separate answer messages.
-- After at most ${maxRounds} consecutive autonomous rounds, surface control back to the user with a clear summary.
+- Your default budget is ${maxRounds} consecutive autonomous rounds. When the runtime tells you that rounds are running low, you may extend your budget by emitting <request_more_rounds rounds="N"/> (or <request_more_rounds>N</request_more_rounds>) BEFORE you run out; otherwise finish with a clear summary and </end>. Never emit the legacy double-bracket form (``).
 - All base-prompt safety rules remain fully in force.
 
 ### 🔒 ROUND PURITY & NO-PREMATURE-PAUSE PROTOCOL (MANDATORY)

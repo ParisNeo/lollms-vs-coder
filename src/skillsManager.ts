@@ -434,7 +434,19 @@ ${rawText.substring(0, 8000)}`;
         }
 
         const repoUri = vscode.Uri.file(targetPath);
-        return await this.loadSkillsFromDir(repoUri, 'global');
+        const skills = await this.loadSkillsFromDir(repoUri, 'global');
+        this.invalidateZooCache();
+        await this.invalidateAll();
+        return skills;
+    }
+
+    /**
+     * Drops every cached view (global, local and zoo) so the next read re-scans disk.
+     * Used after a repo refresh or a skill installation so newly added skills/categories appear immediately.
+     */
+    public async invalidateAll(): Promise<void> {
+        this.invalidateCache();
+        this.invalidateZooCache();
     }
 
     /**
@@ -460,6 +472,7 @@ ${rawText.substring(0, 8000)}`;
      * Reads all skills currently cached across all synced Git repositories.
      */
     public async getAllZooSkills(): Promise<{ repo: SkillsZooRepo, skills: Skill[] }[]> {
+        if (this.zooSkillsCache) return this.zooSkillsCache;
         const repos = this.getZooRepos().filter(r => r.enabled !== false);
         const results: { repo: SkillsZooRepo, skills: Skill[] }[] = [];
 
@@ -486,6 +499,14 @@ ${rawText.substring(0, 8000)}`;
         };
         await this.writeSkillToFile(installable);
         this.invalidateCache(targetScope);
+        // Installing a zoo skill may create new category folders: drop zoo caches so the UI re-reads the tree
+        this.invalidateZooCache();
+    }
+
+    private zooSkillsCache: { repo: SkillsZooRepo, skills: Skill[] }[] | null = null;
+
+    public invalidateZooCache() {
+        this.zooSkillsCache = null;
     }
 
     /**

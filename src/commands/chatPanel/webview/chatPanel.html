@@ -1075,10 +1075,6 @@
                         <label style="font-size: 10px; font-weight: bold; margin-top: 10px; display: block; opacity: 0.7;">ACTIVE MODEL POOL</label>
                         <div id="herd-models-list" style="max-height: 100px; overflow-y: auto; background: var(--vscode-input-background); border: 1px solid var(--vscode-input-border); padding: 4px; border-radius: 4px; margin-top: 4px;"></div>
 
-                        <div class="checkbox-container" style="margin-top:8px; border:none; background:transparent; padding:0;">
-                            <label class="switch" style="width:24px; height:14px;"><input type="checkbox" id="cap-herdParallelGeneration"><span class="slider"></span></label>
-                            <label for="cap-herdParallelGeneration" style="font-size:11px; opacity:0.8;">Parallel Generation (Fast Servers)</label>
-                        </div>
                     </div>
                 </div>
 
@@ -2408,9 +2404,10 @@
             <!-- TABBED NAVIGATION -->
             <div class="wizard-tabs-nav">
                 <button type="button" class="wizard-tab-btn active" data-tab="tab-wizard-prompt">📝 Prompt</button>
-                <button type="button" class="wizard-tab-btn" data-tab="tab-wizard-files">📁 Files &amp; Context (<span id="wizard-tab-files-count">0</span>)</button>
-                <button type="button" class="wizard-tab-btn" data-tab="tab-wizard-skills">💡 Skills (<span id="wizard-tab-skills-count">0</span>)</button>
-                <button type="button" class="wizard-tab-btn" data-tab="tab-wizard-settings">⚙️ Settings</button>
+                <button type="button" class="wizard-tab-btn" data-tab="tab-wizard-files" id="wizard-tab-files-btn">📁 Files &amp; Context (<span id="wizard-tab-files-count">0</span>)</button>
+                <button type="button" class="wizard-tab-btn" data-tab="tab-wizard-skills">✨ Skills (<span id="wizard-tab-skills-count">0</span>)</button>
+                <button type="button" class="wizard-tab-btn" data-tab="tab-wizard-tools" id="wizard-tab-tools-btn">🛠️ Tools &amp; Protocols</button>
+                <button type="button" class="wizard-tab-btn" data-tab="tab-wizard-settings">⚙ Settings</button>
             </div>
 
             <!-- TABBED BODY -->
@@ -2557,6 +2554,16 @@
                     </div>
                 </div>
 
+                <!-- TAB: TOOLS & PROTOCOLS (mirrors HUD options hub) -->
+                <div id="tab-wizard-tools" class="wizard-tab-content" style="gap: 12px;">
+                    <div style="font-size: 11px; opacity: 0.75; line-height: 1.4;">
+                        Preconfigure the tools and protocols for this discussion. Defaults mirror the last saved discussion parameters.
+                    </div>
+                    <div id="wizard-hub-options" style="background: var(--vscode-editor-background); border: 1px solid var(--vscode-widget-border); border-radius: 6px; padding: 8px 10px; display: flex; flex-direction: column; gap: 2px; overflow-y: auto;">
+                        <div style="opacity:0.6; font-size:11px; padding:6px;">Loading options…</div>
+                    </div>
+                </div>
+
                 <!-- TAB 4: SETTINGS -->
                 <div id="tab-wizard-settings" class="wizard-tab-content" style="gap: 16px;">
                     <div style="display:grid; grid-template-columns: 1fr 1fr; gap:14px;">
@@ -2618,6 +2625,7 @@
                         <select id="wizard-preferences-profile" style="width:100%; margin-bottom:8px;"></select>
                         <textarea id="wizard-user-preferences" rows="6" placeholder="e.g. Strict TypeScript, functional style, no placeholders..." style="width:100%; box-sizing:border-box; font-family:inherit; flex: 1;"></textarea>
                     </div>
+
                 </div>
             </div>
 
@@ -2937,22 +2945,40 @@
                 const prompt = input ? input.value.trim() : '';
                 const fileInput = document.getElementById('addToTurnImageInput');
                 const file = fileInput && fileInput.files && fileInput.files[0] ? fileInput.files[0] : null;
-                if (!prompt && !file) {
+                // Images attached via the normal composer (paste / attach button) are rendered
+                // by renderPendingImages() as <img src="data:..."> inside #attachmentPreviewArea.
+                // Include them so "Add to Turn" never silently drops composer images (text-only bug).
+                const previewArea = document.getElementById('attachment-preview-area');
+                const previewImages = previewArea
+                    ? Array.from(previewArea.querySelectorAll('img'))
+                        .map(img => img.getAttribute('src'))
+                        .filter(src => typeof src === 'string' && src.indexOf('data:image') === 0)
+                    : [];
+                if (!prompt && !file && previewImages.length === 0) {
                     vscode.postMessage({ command: 'showWarning', message: 'Type some text or pick an image in the composer, then click Add to Turn.' });
                     return;
                 }
-                const send = (imageUrl) => {
-                    vscode.postMessage({ command: 'addToCurrentTurn', prompt, imageDataUrl: imageUrl || null });
+                const send = (imageUrls) => {
+                    const urls = imageUrls || [];
+                    vscode.postMessage({
+                        command: 'addToCurrentTurn',
+                        prompt,
+                        imageDataUrl: urls.length > 0 ? urls[0] : null,
+                        imageDataUrls: urls
+                    });
                     if (input) input.value = '';
                     if (fileInput) fileInput.value = '';
                 };
                 if (file) {
                     const reader = new FileReader();
-                    reader.onload = () => send(typeof reader.result === 'string' ? reader.result : null);
-                    reader.onerror = () => send(null);
+                    reader.onload = () => {
+                        const picked = typeof reader.result === 'string' ? reader.result : null;
+                        send([...(picked ? [picked] : []), ...previewImages]);
+                    };
+                    reader.onerror = () => send(previewImages);
                     reader.readAsDataURL(file);
                 } else {
-                    send(null);
+                    send(previewImages);
                 }
             });
 

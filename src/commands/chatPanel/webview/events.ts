@@ -373,7 +373,10 @@ window.addEventListener('paste', (e: ClipboardEvent) => {
         dom.messageInput.addEventListener('keydown', (e) => {
             if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
-                if (!state.isGenerating) {
+                if (state.isGenerating) {
+                    const addBtn = document.getElementById('addToCurrentTurnButton');
+                    if (addBtn) addBtn.click();
+                } else {
                     dom.sendButton.click();
                 }
             }
@@ -1033,6 +1036,15 @@ window.addEventListener('paste', (e: ClipboardEvent) => {
     bindProtoCheck('protoGitCheckbox', 'gitAutoWorkflow');
     bindProtoCheck('protoHerdCheckbox', 'herdMode');
 
+    // The injected bubble is rendered inline inside the assistant's round stream
+    // (chatPanel.ts buildTurnInjectionBubble), so just make sure it's scrolled into view.
+    const chat = document.getElementById('chat-messages');
+    if (chat) {
+        requestAnimationFrame(() => {
+            chat.scrollTop = chat.scrollHeight;
+        });
+    }
+
     if (dom.capAutoFix && state.capabilities) dom.capAutoFix.checked = state.capabilities.autoFix !== false;
     if (dom.capAutoBranch && state.capabilities) dom.capAutoBranch.checked = !!state.capabilities.autoBranch;
 
@@ -1440,7 +1452,7 @@ window.addEventListener('paste', (e: ClipboardEvent) => {
                 maxTokens: isMaxTokensEnabled ? parseInt((document.getElementById('modal-max-tokens') as HTMLInputElement)?.value || '4096', 10) : undefined,
                 ttftTimeout: parseInt((document.getElementById('modal-ttft-timeout') as HTMLInputElement)?.value || '0', 10),
                 interTokenTimeout: parseInt((document.getElementById('modal-inter-token-timeout') as HTMLInputElement)?.value || '0', 10),
-                contextGovernorEnabled: (document.getElementById('cap-contextGovernorEnabled') as HTMLInputElement)?.checked ?? true,
+
                 contextGovernorThreshold: parseInt((document.getElementById('modal-governor-threshold') as HTMLInputElement)?.value || '95', 10),
                 contextGovernorTargetThreshold: parseInt((document.getElementById('modal-governor-target-threshold') as HTMLInputElement)?.value || '70', 10),
                 librarianDebateTurns: parseInt((document.getElementById('modal-librarian-debate-turns') as HTMLInputElement)?.value || '2', 10),
@@ -3040,8 +3052,15 @@ window.addEventListener('paste', (e: ClipboardEvent) => {
         const contextSelectEl = document.getElementById('wizard-context-selection') as HTMLSelectElement | null;
         let contextSelection = contextSelectEl ? contextSelectEl.value : 'current';
 
+        // Sparse Mode: omit files/folders payload (preloading is disabled)
+        const wizardSparse = state.capabilities?.sparseMode === true;
+
+        // Tool & Protocol capability flags from the wizard's Tools & Protocols tab
+        // (draft is seeded from last saved capabilities; only checked toggles are applied).
+        const wizardProtocols: Record<string, boolean> = { ...((window as any).wizardHubDraft || {}) };
+
         const selectedFolders: string[] = [];
-        if (dom.wizardMatrixContainer) {
+        if (!wizardSparse && dom.wizardMatrixContainer) {
             dom.wizardMatrixContainer.querySelectorAll('.ws-matrix-row').forEach((row: any) => {
                 const settings = state.capabilities?.folderSettings?.[row.dataset.uri] || { tree: true, content: true };
                 if (settings.tree || settings.content) {
@@ -3090,9 +3109,10 @@ window.addEventListener('paste', (e: ClipboardEvent) => {
                     userPreferences,
                     reasoningEffort,
                     mutedFiles: finalMuted,
-                    includedFiles: wizardIncludedFiles,
+                    includedFiles: wizardSparse ? undefined : wizardIncludedFiles,
                     importedSkills,
                     projectSkills,
+                    protocols: wizardProtocols,
                     sendToAi
                 }
             }

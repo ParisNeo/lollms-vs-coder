@@ -1,6 +1,75 @@
 import { vscode, state } from '../dom.js';
 import { renderMessageContent, stripThinkingTags } from '../messageRenderer.js';
 
+/**
+ * Renders an internal harness observation turn (tool results fed back to the model)
+ * as a compact, chrome-free card: no "You" label, no avatar, no action icons, and
+ * the harness banner ("### BATCH EXECUTION RESULTS ...") is stripped so the user only
+ * sees the actual tool output.
+ */
+function renderObservationCard(wrapper: HTMLElement, bodyDiv: HTMLElement, rawContentStr: string) {
+    let text = rawContentStr || '';
+    // Strip the harness banner lines emitted by the sparse loop.
+    text = text.replace(/^\s*### BATCH EXECUTION RESULTS[^\n]*\n+/i, '');
+    text = text.replace(/\n+Review all results above[\s\S]*$/i, '');
+    text = text.trim();
+
+    // Remove any previous observation content, then render one card.
+    const existing = bodyDiv.querySelector('.observation-card');
+    if (existing) existing.remove();
+
+    const card = document.createElement('div');
+    card.className = 'observation-card message-content';
+    card.style.cssText = 'font-size: 12px; border: 1px solid var(--vscode-widget-border); border-radius: 6px; padding: 8px 10px; background: var(--vscode-editor-background);';
+
+    if (!text) {
+        card.innerHTML = `<span style="opacity:0.6; font-style:italic;">(empty tool result)</span>`;
+        bodyDiv.appendChild(card);
+        return;
+    }
+
+    // Split into per-action blocks ("#### Action N [tag: name] - icon").
+    const parts = text.split(/\n*#### Action\s+\d+\s*\[([^\]]+)\][^\n]*\n/gi);
+    const hasActions = parts.length > 1;
+
+    if (!hasActions) {
+        card.appendChild(buildObservationBody(text));
+        bodyDiv.appendChild(card);
+        return;
+    }
+
+    for (let i = 1; i < parts.length; i += 2) {
+        const label = (parts[i] || 'Tool').trim();
+        const body = (parts[i + 1] || '').replace(/\n\n---\n\n/g, '\n').trim();
+        const details = document.createElement('details');
+        details.className = 'observation-action';
+        details.open = true;
+        details.style.cssText = 'margin: 4px 0;';
+        const summary = document.createElement('summary');
+        summary.style.cssText = 'cursor: pointer; font-weight: 600; font-size: 11px; opacity: 0.8;';
+        summary.textContent = label;
+        details.appendChild(summary);
+        const pre = buildObservationBody(body);
+        details.appendChild(pre);
+        card.appendChild(details);
+    }
+    bodyDiv.appendChild(card);
+}
+
+/** Builds a sanitized markdown body for one observation block. */
+function buildObservationBody(text: string): HTMLElement {
+    const div = document.createElement('div');
+    div.className = 'markdown-body observation-body';
+    div.style.cssText = 'font-size: 12px; line-height: 1.55; overflow-x: auto;';
+    // Escape raw HTML so harness tags (icons/codicons/text) never leak as visual junk.
+    const escaped = (text || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    div.innerHTML = `<pre style="margin:0; white-space:pre-wrap; word-break:break-word; font-family:var(--vscode-editor-font-family); font-size:11.5px;">${escaped}</pre>`;
+    return div;
+}
+
 export function renderAssistantMessage(messageId: string, rawContent: any, isFinal: boolean) {
     const safeMessageId = String(messageId || '');
     if (!safeMessageId) return;
@@ -12,9 +81,14 @@ export function renderAssistantMessage(messageId: string, rawContent: any, isFin
     if (!bodyDiv) return;
 
     const msgDiv = wrapper.querySelector('.message') as HTMLElement;
-    const isUser = safeMessageId.startsWith('user_') || 
+    const isObservationId = /^sparse_obs_/.test(safeMessageId) || msgDiv?.dataset.internalObservation === 'true';
+    const isUser = !isObservationId && (safeMessageId.startsWith('user_') || 
                    msgDiv?.classList.contains('user-message') || 
-                   wrapper.getAttribute('data-role') === 'user';
+                   wrapper.getAttribute('data-role') === 'user');
+    if (isObservationId) {
+        msgDiv?.classList.remove('user-message');
+        wrapper.setAttribute('data-role', 'observation');
+    }
     const rawContentStr = typeof rawContent === 'string' ? rawContent : (Array.isArray(rawContent) ? rawContent.filter(p => p && p.type === 'text').map(p => p.text).join('\n') : '');
     const isPastedOrCoder = safeMessageId.startsWith('assistant_') || 
                             wrapper.dataset.pastedAsAi === 'true' ||
@@ -31,6 +105,9 @@ export function renderAssistantMessage(messageId: string, rawContent: any, isFin
         safeMessageId.startsWith('lib_') || 
         (wrapper.dataset.personalityName?.includes('Librarian') && !wrapper.dataset.personalityName?.includes('Coder'))
     );
+    // Internal harness observation turns (sparse_obs_*) are NOT a chat participant:
+    // no "You"/persona label, no avatar, no action junk — just a compact result card.
+    const isInternalObservation = !!msgDiv && (msgDiv.dataset.internalObservation === 'true' || /^sparse_obs_/.test(safeMessageId));
     const isMultiTurnSummary = safeMessageId.startsWith('multi_turn_summary_');
     const isSystem = !isLibrarian && !isContextShield && !isMultiTurnSummary && (safeMessageId.startsWith('error_') || safeMessageId.startsWith('system_') || wrapper.querySelector('.message')?.classList.contains('system-message'));
 
@@ -135,16 +212,20 @@ export function renderAssistantMessage(messageId: string, rawContent: any, isFin
 
         const roleSpan = document.createElement('span');
         roleSpan.className = 'role-name';
-        if (isMultiTurnSummary) {
-            roleSpan.textContent = '📊 Multi-Turn Run Summary (User Only)';
+        if (isInternalObservation) {
+            roleSpan.innerHTML = '<i class="codicon codicon-tools"></i> Tool Results';
+            roleSpan.style.opacity = '0.65';
+            roleSpan.style.fontWeight = 'normal';
+        } else if (isMultiTurnSummary) {
+            roleSpan.innerHTML = '<i class="codicon codicon-layers"></i> Multi-Turn Run Summary (User Only)';
             roleSpan.style.color = 'var(--vscode-charts-blue)';
             roleSpan.style.fontWeight = 'bold';
         } else if (isContextShield) {
-            roleSpan.textContent = '🛡️ Context Shield (Target File Audit)';
+            roleSpan.innerHTML = '<i class="codicon codicon-shield"></i> Context Shield (Target File Audit)';
             roleSpan.style.color = 'var(--vscode-charts-blue)';
             roleSpan.style.fontWeight = 'bold';
         } else if (isLibrarian) {
-            roleSpan.textContent = '📚 Lead Librarian';
+            roleSpan.innerHTML = '<i class="codicon codicon-library"></i> Lead Librarian';
             roleSpan.style.color = 'var(--vscode-charts-orange)';
             roleSpan.style.fontWeight = 'bold';
         } else if (isUser) {
@@ -406,7 +487,7 @@ export function renderAssistantMessage(messageId: string, rawContent: any, isFin
     } else {
         // If layout was already initialized, sync roleSpan dynamically
         const existingRoleSpan = bodyDiv.querySelector('.role-name') as HTMLElement;
-        if (existingRoleSpan && !isUser && !isSystem && !isLibrarian && !isContextShield) {
+        if (existingRoleSpan && !isInternalObservation && !isUser && !isSystem && !isLibrarian && !isContextShield) {
             if (isAgent) {
                 const personaLabel = wrapper.dataset.personalityName || 'Lollms Agent';
                 existingRoleSpan.textContent = `${personaLabel} (Agent)`;
@@ -421,6 +502,10 @@ export function renderAssistantMessage(messageId: string, rawContent: any, isFin
         }
     }
 
+    if (isInternalObservation) {
+        renderObservationCard(wrapper, bodyDiv, rawContentStr);
+        return;
+    }
     renderMessageContent(messageId, rawContent, isFinal);
 
     // Collapse System Alerts by default unless manually expanded by the user or containing an interactive form

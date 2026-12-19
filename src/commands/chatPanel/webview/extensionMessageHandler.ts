@@ -1004,6 +1004,11 @@ export async function handleExtensionMessage(event: MessageEvent) {
                     .then(m => m.handleCompressionProgress(message.step))
                     .catch(() => { /* HUD is best-effort and must never break the handler */ });
                 break;
+            case 'compressionProgressDone':
+                import('./compressionProgress.js')
+                    .then(m => m.clearCompressionProgress())
+                    .catch(() => { /* HUD is best-effort */ });
+                break;
             case 'setGeneratingState':
                 // If we are stopping, explicitly ensure overlays are hidden and finalize any pending streams
                 if (!message.isGenerating) {
@@ -2127,7 +2132,7 @@ export async function handleExtensionMessage(event: MessageEvent) {
                         debateTurnsInput.value = (caps.librarianDebateTurns || 2).toString();
                     }
 
-                    const govCheck = document.getElementById('cap-contextGovernorEnabled') as HTMLInputElement;
+                    const govCheck = null as HTMLInputElement | null; // Librarian removed.
                     const govSection = document.getElementById('governor-config-section');
                     if (govCheck && govSection) {
                         govCheck.addEventListener('change', () => {

@@ -980,3 +980,31 @@ export function parseFileTagAttributes(attrStr: string, rawContent?: string): Fi
 
     return { path: filePath, action, symbol: symbol || undefined };
 }
+
+/**
+ * Pure-string heuristic: does a shell command body look like PowerShell rather than POSIX shell?
+ * Browser-safe (no Node built-ins) so it can be used inside the webview bundle.
+ */
+export function looksLikePowerShell(body: string): boolean {
+    const b = (body || '').trim();
+    if (!b) return false;
+    // Unambiguous PowerShell cmdlets / aliases / syntax.
+    const psPatterns = /\b(Get|Set|New|Remove|Move|Copy|Test|Invoke|Start|Stop|Select|Where|ForEach|Sort|Measure|Write|Out|Add|Clear|Import|Export|ConvertTo|ConvertFrom|Join|Split|Resolve|Push|Pop|Format)-[A-Z][A-Za-z]+\b|\$[A-Za-z_][A-Za-z0-9_]*\s*=|Select-String\b|\bWhere-Object\b|\bForEach-Object\b/i;
+    if (psPatterns.test(b)) return true;
+    // Explicit PowerShell interpreter invocation or .ps1 script.
+    if (/\b(pwsh|powershell)(\.exe)?\b/i.test(b)) return true;
+    if (/\.ps1\b/i.test(b)) return true;
+    // PowerShell-style parameters (e.g. -Path, -NoProfile, -Filter, -Recurse).
+    if (/(^|\s)-(?:NoProfile|NonInteractive|ExecutionPolicy|Path|Filter|Recurse|Include|Exclude|Depth|ErrorAction|Verbose|Force|Raw|Name|Value|ComputerName)\b/i.test(b)) return true;
+    return false;
+}
+
+/**
+ * Picks the `lang` for a normalized <execute_code> block: `powershell` on Windows
+ * (or whenever the body looks like PowerShell), otherwise `bash`.
+ */
+export function detectDefaultShellLang(body: string): 'powershell' | 'bash' {
+    const isWindows = typeof navigator !== 'undefined' && /win/i.test(navigator.platform || '');
+    if (looksLikePowerShell(body)) return 'powershell';
+    return isWindows ? 'powershell' : 'bash';
+}

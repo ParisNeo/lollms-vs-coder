@@ -723,6 +723,29 @@ function enhancePlainCodeBlocks(bodyZone: HTMLElement, messageId: string) {
     });
 }
 
+function normalizeCompanionMarkdown(text: string): string {
+    let out = String(text || '');
+    if (!out) return out;
+
+    // 1) Convert XML-style <file path="..." action="patch">...</file> wrappers that
+    //    contain Aider SEARCH/REPLACE blocks into a single fenced diff block so the
+    //    raw tag is never dumped as literal text.
+    out = out.replace(
+        /<file\b[^>]*>\s*([\s\S]*?<<<<<<<\s*SEARCH[\s\S]*?>>>>>>>\s*REPLACE[\s\S]*?)\s*<\/file>/gi,
+        (_m, inner) => '```diff\n' + inner.trim() + '\n```'
+    );
+
+    // 2) Any remaining standalone </file> or <file ...> tags are noise for the reader.
+    out = out.replace(/<\/?file\b[^>]*>/gi, '');
+
+    // 3) Bare SEARCH/REPLACE blocks left without any fence (model sometimes omits both).
+    if (!/```/.test(out) && /<<<<<<<\s*SEARCH/.test(out)) {
+        out = out.replace(/(<<<<<<<\s*SEARCH[\s\S]*?>>>>>>>\s*REPLACE[^\n]*)/g, (m) => '```diff\n' + m.trimEnd() + '\n```');
+    }
+
+    return out;
+}
+
 function renderMessageContent(messageId: string, rawContent: any, isFinal: boolean) {
     const wrapper = document.querySelector(`.message-wrapper[data-message-id='${messageId}']`) as HTMLElement | null;
     if (!wrapper) return;
@@ -782,7 +805,7 @@ function renderMessageContent(messageId: string, rawContent: any, isFinal: boole
 
     let assistantHtml = '';
     try {
-        assistantHtml = (marked as any).parse(assistantText);
+        assistantHtml = (marked as any).parse(normalizeCompanionMarkdown(assistantText));
         if (assistantHtml && typeof (assistantHtml as any).then === 'function') {
             assistantHtml = `<pre>${escapeHtml(assistantText)}</pre>`;
         }
@@ -792,9 +815,29 @@ function renderMessageContent(messageId: string, rawContent: any, isFinal: boole
     const safeHtml = sanitizer.sanitize(String(assistantHtml || ''), SANITIZE_CONFIG);
     contentDiv.innerHTML = safeHtml + (isFinal ? '' : '<span class="streaming-cursor">▍</span>');
 
-    contentDiv.querySelectorAll('pre code').forEach((block: any) => {
-        try { Prism.highlightElement(block); } catch { /* ignore highlight errors */ }
+    // Convert each marked-generated <pre><code class="language-..."> into a
+    // placeholder that enhancePlainCodeBlocks() upgrades into the collapsible
+    // card (gutter + lang badge + path + copy/apply buttons). Without this the
+    // code blocks render unstyled and no apply buttons are ever created.
+    const fencedBlocks = extractFencedCodeBlocks(assistantText, []);
+    const placeholderPres = Array.from(contentDiv.querySelectorAll('pre')) as HTMLElement[];
+    placeholderPres.forEach((pre, idx) => {
+        const codeEl = pre.querySelector('code');
+        if (!codeEl) return;
+
+        let language = 'plaintext';
+        const langClass = (codeEl.className || '').match(/language-([^\s]+)/);
+        if (langClass) language = langClass[1].toLowerCase();
+        const fence = fencedBlocks[idx];
+        if (fence && fence.lang) language = fence.lang.toLowerCase();
+        const filePath = fence && fence.filePath ? fence.filePath : '';
+
+        pre.classList.add('lollms-placeholder');
+        pre.setAttribute('data-lang', language);
+        if (filePath) pre.setAttribute('data-path', filePath);
     });
+
+    enhancePlainCodeBlocks(contentDiv, messageId);
 }
 
 function createMessageElement(role: 'user' | 'assistant', messageId: string, rawContent: any): HTMLElement {
@@ -1104,9 +1147,9 @@ function flushStreamingRender() {
 
     const empty = container.querySelector('.empty-state');
     if (empty) empty.remove();
-
+    hideThinkingIndicator();
     const wasAtBottom = isNearBottom(container);
-    let streamWrapper = document.querySelector(`.message-wrapper[data-message-id='companion_streaming']`) as HTMLElement | null;
+    let streamWrapper = container.querySelector(`.message-wrapper[data-message-id='companion_streaming']`) as HTMLElement | null;
     if (!streamWrapper) {
         streamWrapper = createMessageElement('assistant', 'companion_streaming', text);
         container.appendChild(streamWrapper);
@@ -1161,6 +1204,8 @@ function renderChat(history: any[], streamingText: string) {
     if (historySig !== lastHistorySig) {
         lastHistorySig = historySig;
         container.innerHTML = '';
+        streamingBufferPending = null;
+        if (streamingRaf) { try { cancelAnimationFrame(streamingRaf); } catch {} streamingRaf = null; }
 
         validHistory.forEach((msg, idx) => {
             const role: 'user' | 'assistant' = msg.role === 'user' ? 'user' : 'assistant';
@@ -1184,14 +1229,11 @@ function renderChat(history: any[], streamingText: string) {
         }
     } else {
         streamingBufferPending = null;
-        const staleStream = document.querySelector(`.message-wrapper[data-message-id='companion_streaming']`);
+        const staleStream = container.querySelector(`.message-wrapper[data-message-id='companion_streaming']`);
         if (staleStream) staleStream.remove();
 
-        if (state.isGenerating) {
-            const placeholder = createMessageElement('assistant', 'companion_streaming', '');
-            container.appendChild(placeholder);
-            renderMessageContent('companion_streaming', '', false);
-        }
+        // No extra placeholder bubble here: the Thinking indicator is the single
+        // loading bubble and flushStreamingRender owns the streaming bubble once text arrives.
     }
 
     if (wasAtBottom) {
@@ -1224,13 +1266,10 @@ function setLoadingState(isLoading: boolean) {
 function showThinkingIndicator() {
     const container = getMessagesContainer();
     if (!container) return;
-    document.querySelector('.companion-thinking')?.remove();
-    const empty = container.querySelector('.empty-state');
-    if (empty) empty.remove();
+    hideThinkingIndicator();
     const el = document.createElement('div');
-    el.className = 'companion-thinking';
-    el.innerHTML = `<div class="message assistant-message<think>
--message"><div class="message-avatar"><span class="codicon codicon-loading codicon-modifier-spin"></span></div><div class="message-body"><div class="message-header"><span class="role-name" style="color:var(--vscode-charts-green);">Lollms Companion</span></div><div class="thinking-dots">Thinking<span>.</span><span>.</span><span>.</span></div></div></div>`;
+    el.className = 'message-wrapper assistant-msg-wrapper companion-thinking';
+    el.innerHTML = `<div class="message"><div class="message-avatar"><span class="codicon codicon-loading codicon-modifier-spin"></span></div><div class="message-body"><div class="message-header"><span class="role-name" style="color:var(--vscode-charts-green);">Lollms Companion</span></div><div class="thinking-dots">Thinking<span>.</span><span>.</span><span>.</span></div></div></div></div>`;
     container.appendChild(el);
     container.scrollTop = container.scrollHeight;
 }
@@ -1246,7 +1285,13 @@ function appendStreamingChunk(text: string) {
     const emptyState = container.querySelector('.empty-state');
     if (emptyState) emptyState.remove();
     hideThinkingIndicator();
-    let streamWrapper = document.querySelector(`.message-wrapper[data-message-id='companion_streaming']`) as HTMLElement | null;
+    let streamWrapper = container.querySelector(`.message-wrapper[data-message-id='companion_streaming']`) as HTMLElement | null;
+    if (streamWrapper) {
+        // Remove any duplicate streaming wrappers left by an earlier render pass.
+        container.querySelectorAll(`.message-wrapper[data-message-id='companion_streaming']`).forEach((n, i) => {
+            if (i > 0) n.remove();
+        });
+    }
     if (!streamWrapper) {
         streamWrapper = createMessageElement('assistant', 'companion_streaming', '');
         container.appendChild(streamWrapper);
@@ -1471,10 +1516,10 @@ function initCompanionUI() {
         const refreshModelsBtn = document.getElementById('refresh-models-btn');
         if (refreshModelsBtn) {
             refreshModelsBtn.addEventListener('click', () => {
-                vscode.postMessage({ type: 'getModels' });
+                vscode.postMessage({ command: 'getModels' });
             });
         }
-        vscode.postMessage({ type: 'getModels' });
+        vscode.postMessage({ command: 'getModels' });
         modelSelect.addEventListener('change', () => {
             vscode.postMessage({ command: 'selectModel', model: modelSelect.value });
         });
@@ -1675,7 +1720,12 @@ function initCompanionUI() {
             case 'updateModels': {
                 const sel = document.getElementById('companion-model-select') as HTMLSelectElement | null;
                 if (sel && Array.isArray(msg.models)) {
-                    sel.innerHTML = msg.models.map((m: any) => `<option value="${escapeHtml(m.id)}"${m.id === msg.selected ? ' selected' : ''}>${escapeHtml(m.name || m.id)}</option>`).join('');
+                    if (msg.models.length === 0) {
+                        sel.innerHTML = '<option value="">No models available</option>';
+                    } else {
+                        sel.innerHTML = msg.models.map((m: any) => `<option value="${escapeHtml(m.id)}"${m.id === msg.selected ? ' selected' : ''}>${escapeHtml(m.name || m.id)}</option>`).join('');
+                    }
+                    if (msg.selected) state.selectedModel = msg.selected;
                 }
                 break;
             }

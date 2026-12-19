@@ -4,6 +4,10 @@ Of course! Here is the updated changelog for version **0.3.7**, incorporating th
 
 All notable changes to the "Lollms VS Coder" extension will be documented in this file.
 
+## [2026-12-17 05:37]
+
+- fix webview rendering for chat and companion panels, align code block handling
+
 ## [2026-12-17 02:58]
 
 - `Fix: Version bump and minor enhancements to chat UI components in single-turn chat panel`

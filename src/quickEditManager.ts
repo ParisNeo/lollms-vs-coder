@@ -54,7 +54,9 @@ export class QuickEditManager {
 
         const panel = CompanionPanel.createOrShow(extUri, "Lollms Companion");
         panel.agentManager = this.contextManager?.agentManager;
+        panel.lollmsApi = this.lollmsAPI;
         panel.discussionManager = this.discussionManager;
+        void panel.notifyModelsChanged();
 
         if (activeEditor) {
             panel.setActiveEditor(activeEditor);

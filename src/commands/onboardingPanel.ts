@@ -7,6 +7,151 @@ import { Logger } from '../logger';
 import { stripThinkingTags } from '../utils';
 import { getUserPreferenceProfiles, UserPreferenceProfile } from '../registries/profiles';
 
+/**
+ * Built-in onboarding presets. Each preset is a coherent bundle of
+ * protocol + autonomy settings applied to DiscussionCapabilities so a
+ * user can go from zero to a sensible working setup in ONE click.
+ */
+export interface OnboardingPreset {
+    id: string;
+    /** Short label shown on the card. */
+    name: string;
+    /** Emoji/icon for the card. */
+    icon: string;
+    /** One-line pitch. */
+    tagline: string;
+    /** Longer explanation shown when hovered/selected. */
+    description: string;
+    /** Destiny ('vibe' | 'agentic') this preset corresponds to. */
+    destiny: 'vibe' | 'agentic';
+    /** Capabilities overrides applied on top of defaults. */
+    capabilities: Partial<import('../utils').DiscussionCapabilities>;
+    /** Human-friendly list of what gets turned ON/OFF (shown as chips). */
+    highlights: string[];
+}
+
+/**
+ * The canonical presets. Deliberately minimal set — the whole point
+ * is to avoid decision paralysis on first launch.
+ */
+export const ONBOARDING_PRESETS: OnboardingPreset[] = [
+    {
+        id: 'vibe',
+        name: 'Vibe Coding',
+        icon: '🤠',
+        tagline: 'Move fast, stay loose.',
+        description:
+            'Rapid prototyping & intuition-led iteration. File writes auto-apply, tools run without prompts, and the agent stays out of your way. Great for exploring ideas.',
+        destiny: 'vibe',
+        capabilities: {
+            profileType: 'vibe',
+            agentMode: false,
+            dynamicMode: true,
+            autoApply: true,
+            autoExecuteScouting: true,
+            autoExecuteCode: true,
+            allowCodeExecution: true,
+            requireExplicitEndTag: false,
+            agentSecurityLevel: 'relaxed',
+            agentUnauthorizedAction: 'ask',
+            contextAggression: 'none',
+            useLibrarian: false,
+            contextGovernorEnabled: false,
+            verifierMode: false,
+            testMode: false,
+            documentationMode: false,
+        },
+        highlights: [
+            'Auto-apply file writes',
+            'Autonomous tool execution',
+            'Relaxed security checks',
+            'No verifier / test gates',
+        ],
+    },
+    {
+        id: 'agentic',
+        name: 'Agentic Engineering',
+        icon: '🧠',
+        tagline: 'Plan first. Ship with rigor.',
+        description:
+            'Architecture-first engineering under Software 3.0 principles. The agent plans, verifies, and tests every change. Mandatory TDD hooks, security hardening, and a strict librarian.',
+        destiny: 'agentic',
+        capabilities: {
+            profileType: 'agentic',
+            agentMode: true,
+            dynamicMode: false,
+            autoApply: false,
+            autoExecuteScouting: false,
+            autoExecuteCode: false,
+            allowCodeExecution: true,
+            requireExplicitEndTag: true,
+            agentSecurityLevel: 'strict',
+            agentUnauthorizedAction: 'ask',
+            contextAggression: 'signatures',
+            useLibrarian: true,
+            contextGovernorEnabled: true,
+            testMode: true,
+            documentationMode: true,
+        },
+        highlights: [
+            'Human-in-the-loop confirmations',
+            'Verifier & Test gates ON',
+            'Librarian + Governor ON',
+            'Strict security checks',
+        ],
+    },
+    {
+        id: 'balanced',
+        name: 'Balanced Builder',
+        icon: '⚖️',
+        tagline: 'The sensible middle ground.',
+        description:
+            'A pragmatic blend: the agent can execute scouting tools and read files on its own, but writes and shell commands still ask for confirmation. Verifier runs but does not block.',
+        destiny: 'agentic',
+        capabilities: {
+            profileType: 'agentic',
+            agentMode: true,
+            dynamicMode: true,
+            autoApply: false,
+            autoExecuteScouting: true,
+            autoExecuteCode: false,
+            allowCodeExecution: true,
+            requireExplicitEndTag: false,
+            agentSecurityLevel: 'guarded',
+            agentUnauthorizedAction: 'ask',
+            contextAggression: 'minimal',
+            verifierMode: false,
+            useLibrarian: true,
+            contextGovernorEnabled: true,
+            testMode: false,
+            documentationMode: false,
+        },
+        highlights: [
+            'Auto-scout, ask before write',
+            'Verifier runs, does not block',
+            'Librarian + Governor ON',
+            'Balanced security',
+        ],
+    },
+];
+
+/**
+ * Apply a preset onto a DiscussionCapabilities object in place. Also
+ * forwards the protocol toggles to the discussion manager when needed.
+ */
+export function applyOnboardingPreset(
+    caps: import('../utils').DiscussionCapabilities,
+    preset: OnboardingPreset | string,
+    _services?: any
+): void {
+    const resolved = typeof preset === 'string'
+        ? ONBOARDING_PRESETS.find(p => p.id === preset)
+        : preset;
+    if (resolved && resolved.capabilities) {
+        Object.assign(caps, resolved.capabilities);
+    }
+}
+
 export interface ArchitecturalProfile {
     id: string;
     name: string;
@@ -97,7 +242,16 @@ export class OnboardingPanel {
         this._panel.webview.postMessage({
             command: 'updateInitialData',
             architecturalProfiles,
-            userPrefProfiles
+            userPrefProfiles,
+            presets: ONBOARDING_PRESETS.map(p => ({
+                id: p.id,
+                name: p.name,
+                icon: p.icon,
+                tagline: p.tagline,
+                description: p.description,
+                destiny: p.destiny,
+                highlights: p.highlights,
+            })),
         });
     }
 
@@ -410,9 +564,8 @@ ${archSummary || '(Architecture graph compiled successfully)'}
             vscode.window.showInformationMessage(`✅ Architecture Graph compiled (${nodesCount} nodes, ${edgesCount} relations) and Governor file (.lollms/structure.md) created!`);
         });
     }
-
-    private async handleOnboarding(data: any) {
-        const { destiny, objectives, style, prefProfileId, pathway, doctrine } = data;
+private async handleOnboarding(data: any) {
+        const { destiny, objectives, style, prefProfileId, pathway, doctrine, preset } = data;
         const folder = this.folder;
 
         await this.services.discussionManager.context.workspaceState.update('lollms_workspace_onboarded', true);
@@ -422,7 +575,12 @@ ${archSummary || '(Architecture graph compiled successfully)'}
         caps.agentMode = destiny === 'agentic';
         caps.userPreferences = style;
         caps.userPreferenceProfileId = prefProfileId;
+        // Apply the selected preset: toggles protocols & autonomy in one shot.
+        if (preset && typeof preset === 'object') {
+            applyOnboardingPreset(caps, preset, this.services);
+        }
         await this.services.discussionManager.saveLastCapabilities(caps);
+
 
         const config = vscode.workspace.getConfiguration('lollmsVsCoder');
         if (style) {
@@ -487,50 +645,26 @@ ${rawDoctrine || '- Enforce Clean Code, SOLID principles, and explicit error han
             const km = new KnowledgeManager(this.services.discussionManager.context);
             await km.updateKnowledge('Architecture_Overview', `## Architecture Overview\n\n${archSummary || 'Initial architecture map compiled.'}`, folder);
 
-            // 3. Mapping Synaptic Memory Engrams
+            // 3. Mapping Synaptic Memory Engrams (deterministic — no LLM round-trip,
+            //    so onboarding can never hang on an unreachable/slow model).
             progress.report({ message: "Mapping Synaptic Engrams & Project DNA..." });
-            try {
-                const systemPrompt = `You are the Neural Synaptic Architect for the Lollms Memory Vault.
-Parse raw user text, coding preferences, and project goals, and convert them into structured s:Engram JSON objects.
-Output ONLY valid JSON.`;
-
-                const userPrompt = `### USER RAW INPUTS
-Project Goals: "${rawObjectives}"
-User Preferences & Style: "${rawStyle}"
-
-Generate a list of structured s:Engram JSON objects mapping these traits.`;
-
-                const model = this.services.lollmsAPI.getModelName();
-                const response = await this.services.lollmsAPI.sendChat([
-                    { role: 'system', content: systemPrompt },
-                    { role: 'user', content: userPrompt }
-                ], null, undefined, model);
-
-                const cleanJson = stripThinkingTags(response).trim().replace(/```json|```/g, '').trim();
-                const engrams = JSON.parse(cleanJson);
-
-                if (Array.isArray(engrams)) {
-                    for (const e of engrams) {
-                        if (e.id && e.content) {
-                            await this.services.projectMemoryManager.updateMemory(
-                                'add',
-                                e.id,
-                                e.title || e.id,
-                                e.content,
-                                e.category || 'general',
-                                e.importance || 80,
-                                e.predicates || []
-                            );
-                        }
-                    }
-                }
-            } catch (err: any) {
-                if (this.services.projectMemoryManager) {
-                    await this.services.projectMemoryManager.updateMemory('add', 'project_dna', 'Project DNA & Standards', `## 🧬 PROJECT DNA\n- Objectives: ${rawObjectives}\n- Indentation Standard: 4 spaces\n`, 'standards', 100);
-                    await this.services.projectMemoryManager.updateMemory('add', 'user_dna', 'User Persona & Preferences', `## 👤 USER DNA\n- Preferences: ${rawStyle}\n`, 'user', 95);
-                    if (rawDoctrine) {
-                        await this.services.projectMemoryManager.updateMemory('add', 'project_doctrine', 'Project Doctrine & Constraints', `## 🎯 PROJECT DOCTRINE\n${rawDoctrine}\n`, 'rules', 100, [{ verb: 'has_tag', targetId: 'doctrine' }]);
-                    }
+            if (this.services.projectMemoryManager) {
+                await this.services.projectMemoryManager.updateMemory(
+                    'add', 'project_dna', 'Project DNA & Standards',
+                    `## 🧬 PROJECT DNA\n- Objectives: ${rawObjectives}\n- Indentation Standard: 4 spaces\n`,
+                    'standards', 100
+                );
+                await this.services.projectMemoryManager.updateMemory(
+                    'add', 'user_dna', 'User Persona & Preferences',
+                    `## 👤 USER DNA\n- Preferences: ${rawStyle}\n`,
+                    'user', 95
+                );
+                if (rawDoctrine) {
+                    await this.services.projectMemoryManager.updateMemory(
+                        'add', 'project_doctrine', 'Project Doctrine & Constraints',
+                        `## 🎯 PROJECT DOCTRINE\n${rawDoctrine}\n`,
+                        'rules', 100, [{ verb: 'has_tag', targetId: 'doctrine' }]
+                    );
                 }
             }
         });
@@ -593,7 +727,19 @@ Generate a list of structured s:Engram JSON objects mapping these traits.`;
                 .radio-text { display: flex; flex-direction: column; gap: 4px; }
                 .radio-title { font-weight: bold; font-size: 13px; }
                 .radio-desc { font-size: 11px; opacity: 0.7; }
-                
+
+                /* === Preset picker === */
+                .preset-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 14px; }
+                .preset-card { border: 1px solid var(--border); background: var(--vscode-editor-background); padding: 16px 14px; border-radius: 10px; cursor: pointer; transition: all 0.18s ease; user-select: none; text-align: center; }
+                .preset-card:hover { border-color: var(--vscode-focusBorder); background: var(--vscode-list-hoverBackground); transform: translateY(-2px); }
+                .preset-card.active { border-color: var(--vscode-textLink-foreground); background: var(--vscode-editor-inactiveSelectionBackground); box-shadow: 0 0 0 1px var(--vscode-textLink-foreground) inset; }
+                .preset-card-title { font-weight: bold; font-size: 13px; display: flex; align-items: center; justify-content: center; gap: 6px; margin-bottom: 6px; }
+                .preset-icon { font-size: 18px; }
+                .preset-card-tag { font-size: 11px; opacity: 0.7; line-height: 1.35; }
+                .preset-detail { font-size: 12px; line-height: 1.5; opacity: 0.85; background: var(--vscode-editor-inactiveSelectionBackground); border-radius: 8px; padding: 12px 14px; margin-bottom: 10px; border-left: 3px solid var(--vscode-textLink-foreground); }
+                .preset-highlights { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 20px; }
+                .preset-chip { font-size: 10px; padding: 3px 9px; border-radius: 999px; background: var(--vscode-badge-background); color: var(--vscode-badge-foreground); white-space: nowrap; }
+
                 .pathway-section { display: none; margin-top: 15px; border-left: 3px solid var(--vscode-charts-orange); padding-left: 15px; animation: slideDown 0.25s ease-out; }
                 @keyframes slideDown { from { opacity: 0; transform: translateY(-10px); } to { opacity: 1; transform: translateY(0); } }
 
@@ -654,23 +800,23 @@ Generate a list of structured s:Engram JSON objects mapping these traits.`;
                         <span class="help-text" style="font-size:10px; opacity:0.6; display:block; margin-top:4px;">Populate the forms below using a saved template.</span>
                     </div>
 
-                    <label>1. Define your workspace's destiny</label>
-                    <div class="radio-group">
-                        <div class="radio-option active" id="opt-vibe" onclick="selectDestiny('vibe')">
-                            <input type="radio" name="destiny" value="vibe" checked id="r-vibe" style="display:none">
-                            <div class="radio-text">
-                                <span class="radio-title">🤠 Vibe Coding</span>
-                                <span class="radio-desc">Rapid prototyping, spontaneous ideas, and intuition-led feature development. Best for exploring concepts freely.</span>
-                            </div>
+                    <label>1. Pick a starting preset <span style="font-weight:normal; opacity:0.6; text-transform:none; letter-spacing:normal;">(toggles protocols &amp; autonomy in one click — you can fine-tune everything later)</span></label>
+                    <div class="preset-grid" id="preset-grid">
+                        <div class="preset-card active" data-preset="balanced" onclick="selectPreset('balanced')">
+                            <div class="preset-card-title"><span class="preset-icon">⚖️</span> Balanced Builder</div>
+                            <div class="preset-card-tag">The sensible middle ground.</div>
                         </div>
-                        <div class="radio-option" id="opt-agentic" onclick="selectDestiny('agentic')">
-                            <input type="radio" name="destiny" value="agentic" id="r-agentic" style="display:none">
-                            <div class="radio-text">
-                                <span class="radio-title">🧠 Agentic Engineering</span>
-                                <span class="radio-desc">Rigorous architecture-first design under Software 3.0 principles. Mandatory Test-Driven Development (TDD) and security auditing.</span>
-                            </div>
+                        <div class="preset-card" data-preset="vibe" onclick="selectPreset('vibe')">
+                            <div class="preset-card-title"><span class="preset-icon">🤠</span> Vibe Coding</div>
+                            <div class="preset-card-tag">Move fast, stay loose.</div>
+                        </div>
+                        <div class="preset-card" data-preset="agentic" onclick="selectPreset('agentic')">
+                            <div class="preset-card-title"><span class="preset-icon">🧠</span> Agentic Engineering</div>
+                            <div class="preset-card-tag">Plan first. Ship with rigor.</div>
                         </div>
                     </div>
+                    <div class="preset-detail" id="preset-detail"></div>
+                    <div class="preset-highlights" id="preset-highlights"></div>
 
                     <div class="form-group">
                         <label for="instructions">2. Project Objectives & Core Ideas</label>
@@ -726,17 +872,41 @@ Generate a list of structured s:Engram JSON objects mapping these traits.`;
 
             <script>
                 const vscode = acquireVsCodeApi();
-                let selectedDestiny = 'vibe';
+                let selectedDestiny = 'agentic';
+                let selectedPreset = 'balanced';
                 let selectedPathway = 'prd';
                 let globalProfiles = [];
                 let userPrefProfiles = [];
+                let onboardingPresets = [];
+
+                function renderPresetDetail() {
+                    const p = onboardingPresets.find(x => x.id === selectedPreset);
+                    const detail = document.getElementById('preset-detail');
+                    const chips = document.getElementById('preset-highlights');
+                    if (!p) { if (detail) detail.style.display = 'none'; if (chips) chips.innerHTML = ''; return; }
+                    if (detail) { detail.style.display = 'block'; detail.textContent = p.description; }
+                    if (chips) {
+                        chips.innerHTML = (p.highlights || [])
+                            .map(h => '<span class="preset-chip">' + h.replace(/</g, '&lt;') + '</span>')
+                            .join('');
+                    }
+                }
+
+                function selectPreset(id) {
+                    selectedPreset = id;
+                    document.querySelectorAll('.preset-card').forEach(c => {
+                        c.classList.toggle('active', c.getAttribute('data-preset') === id);
+                    });
+                    const p = onboardingPresets.find(x => x.id === id);
+                    if (p && p.destiny) {
+                        selectedDestiny = p.destiny;
+                    }
+                    renderPresetDetail();
+                }
 
                 function selectDestiny(val) {
                     selectedDestiny = val;
-                    document.getElementById('opt-vibe').classList.toggle('active', val === 'vibe');
-                    document.getElementById('opt-agentic').classList.toggle('active', val === 'agentic');
-                    document.getElementById('r-vibe').checked = val === 'vibe';
-                    document.getElementById('r-agentic').checked = val === 'agentic';
+                    selectPreset(val === 'agentic' ? 'balanced' : 'vibe');
                 }
 
                 function selectPathway(val) {
@@ -858,6 +1028,7 @@ Generate a list of structured s:Engram JSON objects mapping these traits.`;
                         command: 'initGraphAndGovernor',
                         data: {
                             destiny: selectedDestiny,
+                            preset: onboardingPresets.find(x => x.id === selectedPreset),
                             objectives: objectives,
                             style: style,
                             doctrine: doctrine,
@@ -918,11 +1089,15 @@ Generate a list of structured s:Engram JSON objects mapping these traits.`;
                     });
                 }
 
+                // Render the currently selected preset detail on first paint.
+                renderPresetDetail();
+
                 window.addEventListener('message', event => {
                     const message = event.data;
                     if (message.command === 'loadProfileData') {
                         const d = message.data;
-                        if (d.destiny) selectDestiny(d.destiny);
+                        if (d.preset) selectPreset(d.preset);
+                        else if (d.destiny) selectDestiny(d.destiny);
                         document.getElementById('instructions').value = d.instructions || d.objectives || '';
                         document.getElementById('preferences').value = d.preferences || d.style || '';
                         document.getElementById('doctrine').value = d.doctrine || '';
@@ -938,6 +1113,8 @@ Generate a list of structured s:Engram JSON objects mapping these traits.`;
                     } else if (message.command === 'updateInitialData') {
                         globalProfiles = message.architecturalProfiles || [];
                         userPrefProfiles = message.userPrefProfiles || [];
+                        onboardingPresets = message.presets || [];
+                        renderPresetDetail();
 
                         globalSelect.innerHTML = '<option value="">-- Select from Library --</option>';
                         globalProfiles.forEach((p, idx) => {

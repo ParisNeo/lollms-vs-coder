@@ -172,6 +172,7 @@ export async function registerChatCommands(context: vscode.ExtensionContext, ser
         includedFiles?: Array<{ path: string; state?: string; symbols?: string[] }>,
         importedSkills?: string[],
         projectSkills?: string[],
+        protocols?: Record<string, boolean>,
         sendToAi: boolean
     }) => {
         const sourcePanel = ChatPanel.currentPanel && !ChatPanel.currentPanel.isDisposed ? ChatPanel.currentPanel : undefined;
@@ -213,6 +214,14 @@ export async function registerChatCommands(context: vscode.ExtensionContext, ser
             discussion.importedSkills = Array.from(new Set(
                 params.importedSkills.filter((id: string) => id && !id.includes('-lib') && !id.startsWith('zoo-'))
             ));
+        }
+
+        // Apply tool/protocol capability flags chosen in the wizard
+        // (defaulted from the last saved capabilities; only overrides sent).
+        if (params.protocols && typeof params.protocols === 'object' && discussion.capabilities) {
+            Object.entries(params.protocols).forEach(([key, value]) => {
+                (discussion.capabilities as any)[key] = !!value;
+            });
         }
 
         // Sync custom capabilities chosen in the wizard
@@ -682,6 +691,25 @@ ${transcript}`;
             await services.discussionManager.deleteDiscussion(item.discussion.id);
             services.treeProviders.discussion?.refresh();
         }
+    }));
+
+    context.subscriptions.push(vscode.commands.registerCommand('lollms-vs-coder.renameDiscussion', async (item: DiscussionItem) => {
+        if (!item?.discussion) return;
+        const newTitle = await vscode.window.showInputBox({
+            prompt: vscode.l10n.t('prompt.renameDiscussion', 'Enter new discussion name'),
+            value: item.discussion.title
+        });
+        const trimmed = newTitle?.trim();
+        if (!trimmed || trimmed === item.discussion.title) return;
+
+        item.discussion.title = trimmed;
+        await services.discussionManager.saveDiscussion(item.discussion);
+
+        const panel = ChatPanel.panels.get(item.discussion.id);
+        if (panel) {
+            panel._panel.title = item.discussion.title;
+        }
+        services.treeProviders.discussion?.refresh();
     }));
 
     // Handled in discussion tree provider context menu or generic registry

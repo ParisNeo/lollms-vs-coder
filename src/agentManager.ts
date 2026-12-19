@@ -71,6 +71,54 @@ export class AgentManager {
 
     private completedActionsHistory: string[] = [];
 
+    /**
+     * Resolved context-size budget (in tokens) for the active model, updated by
+     * `enforceAgentContextBudget`. Used by the prompt builders to size their
+     * token-based sliding windows consistently. Falls back to a conservative
+     * default before the first budget pass runs.
+     */
+    private contextTokenBudget: number = 8000;
+
+    /**
+     * Set true once estimated loop context first crosses the governor trigger
+     * threshold. While false, prompt builders surface the FULL action history
+     * (very old tool calls included) verbatim — nothing is windowed away until
+     * the threshold is actually reached.
+     */
+    private isContextGovernorTriggered: boolean = false;
+
+    /**
+     * Scouting ledger — a compact, deduplicated, round-persistent record of what
+     * has already been discovered (files read/added to context, and scout-tool
+     * results that the model already saw). It survives ALL compaction (the
+     * recent-window slices, the 150-char action compaction, and history trimming),
+     * so an autonomous loop never re-reads the same file or re-runs the same
+     * search across rounds. Keyed by a stable signature to avoid duplicates.
+     */
+    private scoutingLedger: Map<string, string> = new Map();
+    private static readonly SCOUTING_LEDGER_MAX_ENTRIES = 60;
+
+    /** Record a scouting discovery, deduplicated by key (newer value wins). */
+    private recordScoutingDiscovery(key: string, summary: string): void {
+        if (!key || !summary) return;
+        if (this.scoutingLedger.has(key)) this.scoutingLedger.delete(key);
+        this.scoutingLedger.set(key, summary);
+        while (this.scoutingLedger.size > AgentManager.SCOUTING_LEDGER_MAX_ENTRIES) {
+            const oldest = this.scoutingLedger.keys().next().value;
+            if (oldest === undefined) break;
+            this.scoutingLedger.delete(oldest);
+        }
+    }
+
+    /** Render the scouting ledger as a compact prompt block ("" when empty). */
+    private renderScoutingLedger(): string {
+        if (this.scoutingLedger.size === 0) return "";
+        const lines = Array.from(this.scoutingLedger.values()).join('\n');
+        return `### 🧭 SCOUTING LEDGER (ALREADY DISCOVERED — DO NOT RE-SCOUT)\n` +
+            `These facts are already known from earlier rounds (they survive context compaction). ` +
+            `Reuse them directly; do NOT re-read these files or re-run these searches.\n${lines}\n`;
+    }
+
     public rlmDb?: RLMDatabaseManager;
 
     public sessionState: {
@@ -948,6 +996,7 @@ Please commit or stash your work before starting an iterative debug session to e
                 tasks: [],
                 status: 'active'
             };
+            this.scoutingLedger.clear();
             this.completedActionsHistory.push(`[MISSION START]\n- OBJECTIVE: "${objective}"\n- TIMESTAMP: ${new Date().toISOString()}`);
             await this.displayPlan(this.currentPlan);
         }
@@ -959,8 +1008,17 @@ Please commit or stash your work before starting an iterative debug session to e
         const maxNonToolRetries = 3;
         const loopNudges: ChatMessage[] = [];
         const model = modelOverride || this.currentDiscussion.model;
+        const SCOUT_TOOLS = new Set([
+            'read_file', 'read_files', 'add_files_to_context', 'peek_files', 'show_symbol',
+            'load_structure', 'grep', 'search_files', 'list_files', 'search_codebase',
+            'get_code_structure', 'read_code_graph', 'query_architecture', 'search_web',
+            'search_stackoverflow', 'read_discussion_file'
+        ]);
+        let consecutiveScoutRounds = 0;
+        const SCOUT_HARD_STOP = 8;
 
         while (stepCount < maxSteps) {
+
             if (signal.aborted) break;
             stepCount++;
 
@@ -1020,7 +1078,9 @@ ${envs}
 **PROTOCOL**: When running code for a project, the associated environment is used automatically.
 
 ### 🕒 MISSION TIMELINE (EXECUTED ACTIONS)
-${this.completedActionsHistory.length > 0 ? this.completedActionsHistory.slice(-12).join('\n\n') : "No actions taken yet."}
+${this.completedActionsHistory.length > 0 ? this.getRecentByTokenBudget(this.completedActionsHistory, Math.round(this.contextTokenBudget * 0.30)).join('\n\n') : "No actions taken yet."}
+
+${this.renderScoutingLedger()}
 
 ### 🛑 REFLEXIVE MEMORY (MISTAKES TO AVOID)
 ${this.failureMemory.getMemoryContext()}
@@ -1045,6 +1105,10 @@ ${contextData.selectedFilesContent || "(No files read into context yet)"}
 
             if (remainingSteps <= 3) {
                 budgetBlock += `\n**🚨 CRITICAL WARNING: LOW BUDGET**\nYou are about to run out of turns. Finalize your current edits, verify tests, and call \`submit_response\` with your completed summary before timeout.\n`;
+            }
+
+            if (consecutiveScoutRounds >= 5 && consecutiveScoutRounds < SCOUT_HARD_STOP) {
+                budgetBlock += `\n**⚠️ SCOUT CHECKPOINT (${consecutiveScoutRounds}/${SCOUT_HARD_STOP})**: You have scouted ${consecutiveScoutRounds} rounds in a row without a mutation. Make your FIRST concrete edit NOW; scouting will be hard-blocked at ${SCOUT_HARD_STOP}.\n`;
             }
 
             const recentHistoryLength = this.completedActionsHistory.length;
@@ -1099,13 +1163,13 @@ Do NOT repeat the failing parameters. Analyze the error output above, update you
             });
 
             // In the autonomous ReAct loop, scope conversation history to recent turns to avoid context overflow
-            const recentHistory = this.chatHistory.slice(-4);
+            const recentHistory = this.getRecentMessagesByTokenBudget(this.chatHistory, Math.round(this.contextTokenBudget * 0.15));
 
             const messages: ChatMessage[] = [
                 systemPrompt,
                 ...recentHistory,
                 ...extraHistory,
-                ...loopNudges.slice(-4),
+                ...this.getRecentMessagesByTokenBudget(loopNudges, Math.round(this.contextTokenBudget * 0.05)),
                 { role: 'user', content: visionParts }
             ];
 
@@ -1326,6 +1390,19 @@ Do NOT repeat the failing parameters. Analyze the error output above, update you
                 nonToolRetries = 0;
                 loopNudges.length = 0;
 
+                // RUNTIME SCOUT GATE: enforce the tiered scouting budget in code, not prose.
+                // If the model has chained too many scout-only rounds, reject further scouting
+                // and force a real mutation / execution / submit step.
+                const chosenTool = String(action.tool);
+                const isScoutTool = SCOUT_TOOLS.has(chosenTool);
+                if (isScoutTool && consecutiveScoutRounds >= SCOUT_HARD_STOP) {
+                    const rejectMsg = `🛑 **SCOUT GATE (RUNTIME ENFORCED)**: You have already executed ${consecutiveScoutRounds} consecutive scouting/read rounds. STOP scouting now — you have everything you need. Perform a concrete mutation (\`<file>\` / applyFileContent / replaceCode / execute_command / run_script) OR conclude with \`submit_response\`. Further scout calls (\`${chosenTool}\`) will be rejected.`;
+                    loopNudges.push({ role: 'assistant', content: cleanResponse });
+                    loopNudges.push({ role: 'user', content: rejectMsg });
+                    this.completedActionsHistory.push(`[SCOUT GATE] Blocked scout '${chosenTool}' after ${consecutiveScoutRounds} consecutive rounds; forcing action.`);
+                    continue;
+                }
+
                 const workerScope = action.worker || action.worker_scope || this.inferWorkerScope(action.tool, action.params, action.thought || "");
 
                 task = {
@@ -1347,6 +1424,11 @@ Do NOT repeat the failing parameters. Analyze the error output above, update you
             // Task execution
             const toolPolicies = this.currentDiscussion?.capabilities?.toolPolicies || {};
             const toolDef = this.toolManager.getTool(task.action);
+            if (SCOUT_TOOLS.has(String(task.action))) {
+                consecutiveScoutRounds++;
+            } else {
+                consecutiveScoutRounds = 0;
+            }
 
             const sensitiveGroups = ['shell_execution', 'filesystem_write'];
             const isSensitive = toolDef?.permissionGroup && sensitiveGroups.includes(toolDef.permissionGroup);
@@ -1453,6 +1535,42 @@ Do NOT repeat the failing parameters. Analyze the error output above, update you
             } else if (['replaceCode', 'applyFileContent', 'markdown_coding'].includes(task.action)) {
                 const fp = task.parameters?.file_path || task.parameters?.path;
                 if (typeof fp === 'string' && fp.trim()) justAddedInStep.push(fp.trim());
+            }
+
+            // Persist ALL scouting discoveries in the ledger so they survive the
+            // 12-entry timeline slice and context compaction. Covering every read/scout
+            // tool (not just a hardcoded subset) is what stops the model from losing
+            // track of what it already inspected and re-scouting blind.
+            if (task.action === 'add_files_to_context' && justAddedInStep.length > 0) {
+                justAddedInStep.forEach(p => this.recordScoutingDiscovery(
+                    `file:${p.toLowerCase()}`,
+                    `- 📄 FILE READ: ${p} (already in context; do not re-read)`
+                ));
+            } else if (['read_file', 'read_files'].includes(task.action)) {
+                const rawPaths = task.parameters?.paths ?? task.parameters?.path ?? task.parameters?.file_path;
+                const readPaths = Array.isArray(rawPaths) ? rawPaths : (typeof rawPaths === 'string' ? [rawPaths] : []);
+                readPaths.forEach((p: any) => {
+                    if (typeof p === 'string' && p.trim()) {
+                        this.recordScoutingDiscovery(
+                            `file:${p.toLowerCase()}`,
+                            `- 📄 FILE READ: ${p} (already inspected; do not re-read)`
+                        );
+                    }
+                });
+            } else if (['show_symbol', 'load_structure', 'peek_files', 'smart_scout', 'read_code_graph'].includes(task.action)) {
+                const targetSig = JSON.stringify(task.parameters || {}).substring(0, 140);
+                this.recordScoutingDiscovery(
+                    `inspect:${task.action}:${targetSig}`,
+                    `- 🔎 ${task.action}(${targetSig}) (already inspected; do not repeat)`
+                );
+            } else if (['search_files', 'list_files', 'grep', 'search_codebase', 'search_web', 'search_stackoverflow', 'get_code_structure'].includes(task.action)) {
+                const querySig = JSON.stringify(task.parameters || {}).substring(0, 120);
+                const freshOutput = (result?.output || task.result || '');
+                const outPreview = freshOutput.replace(/\s+/g, ' ').substring(0, 180);
+                this.recordScoutingDiscovery(
+                    `tool:${task.action}:${querySig}`,
+                    `- 🔍 ${task.action}(${querySig}) → ${outPreview || 'done'}`
+                );
             }
 
             await this.enforceAgentContextBudget(justAddedInStep, model || this.lollmsApi.getModelName(), signal);
@@ -3430,7 +3548,7 @@ ${contextData.selectedFilesContent || '(Inspect files from the tree)'}
             try {
                 fixResponse = await this.lollmsApi.sendChat([
                     { role: 'system', content: systemPrompt },
-                    ...this.chatHistory.slice(-2),
+                    ...this.getRecentMessagesByTokenBudget(this.chatHistory, Math.max(2000, Math.round((this.contextTokenBudget || 8000) * 0.10))),
                     { role: 'user', content: tddRepairPrompt }
                 ], (chunk) => {
                     if (this.currentPlan) {
@@ -3507,7 +3625,7 @@ OUTPUT JSON ONLY for tool calls.
 
         const loopHistory: ChatMessage[] = [
             { role: 'system', content: systemPrompt },
-            ...this.chatHistory.slice(-3) 
+            ...this.getRecentMessagesByTokenBudget(this.chatHistory, Math.max(3000, Math.round((this.contextTokenBudget || 8000) * 0.15)))
         ];
 
         let step = 0;
@@ -3567,6 +3685,147 @@ OUTPUT JSON ONLY for tool calls.
         return "Max steps reached";
     }
 
+    /**
+     * Keep the most recent entries whose cumulative char length fits within
+     * `charBudget`, always preserving at least the newest entry.
+     */
+    private getRecentByTokenBudget(entries: string[], tokenBudget: number): string[] {
+        if (!entries || entries.length === 0) return [];
+        // Below the governor trigger: keep EVERY entry, very old ones included.
+        if (!this.isContextGovernorTriggered) return entries.slice();
+        const charBudget = Math.max(0, Math.round(tokenBudget * 3.5));
+        const kept: string[] = [];
+        let used = 0;
+        for (let i = entries.length - 1; i >= 0; i--) {
+            const len = entries[i].length;
+            if (kept.length > 0 && used + len > charBudget) break;
+            kept.unshift(entries[i]);
+            used += len;
+        }
+        return kept;
+    }
+
+    /**
+     * Token-budgeted equivalent of `getRecentByTokenBudget` for chat messages.
+     */
+    private getRecentMessagesByTokenBudget(messages: ChatMessage[], tokenBudget: number): ChatMessage[] {
+        if (!messages || messages.length === 0) return [];
+        // Below the governor trigger: keep ALL messages, no windowing.
+        if (!this.isContextGovernorTriggered) return messages.slice();
+        const charBudget = Math.max(0, Math.round(tokenBudget * 3.5));
+        const kept: ChatMessage[] = [];
+        let used = 0;
+        for (let i = messages.length - 1; i >= 0; i--) {
+            const content = typeof messages[i].content === 'string'
+                ? messages[i].content as string
+                : JSON.stringify(messages[i].content);
+            const len = (content || '').length;
+            if (kept.length > 0 && used + len > charBudget) break;
+            kept.unshift(messages[i]);
+            used += len;
+        }
+        return kept;
+    }
+
+    /**
+     * LLM-driven selective pruning of tool-call results.
+     *
+     * Builds a numbered list of the older timeline entries (everything except the
+     * most recent few, which are always preserved intact) and asks the model to
+     * classify each as:
+     *   - "drop"      → information is obsolete / re-scoutable, remove the entry
+     *   - "reference" → collapse to a short one-line finding reference
+     *   - "keep"      → retain verbatim (important, still needed)
+     *
+     * This lets the model decide what is safe to sacrifice instead of positional
+     * truncation, which caused re-scouting loops because the model lost details.
+     */
+    private async pruneToolCallsSelectively(model: string, signal?: AbortSignal): Promise<void> {
+        const PROTECT_RECENT = 4;
+        const candidateCount = this.completedActionsHistory.length - PROTECT_RECENT;
+        if (candidateCount <= 0) return;
+
+        const candidates = this.completedActionsHistory.slice(0, candidateCount);
+        // Only bother the LLM when there is real bulk to prune.
+        const totalCandidateChars = candidates.reduce((s, e) => s + e.length, 0);
+        if (totalCandidateChars < 2000) return;
+
+        // Tool calls whose verbatim content is needed to build future patches/edits
+        // (e.g. loaded file contents) must never be silently discarded — they are
+        // forced to "keep". This is the safety net so the agent does not prune the
+        // very context it needs to apply a change.
+        const PATCH_CRITICAL_RE = /\b(replaceCode|applyFileContent|markdown_coding|add_files_to_context|read_file|read_files|show_symbol)\b/i;
+        const protectedIdx = new Set<number>();
+        candidates.forEach((entry, idx) => {
+            if (PATCH_CRITICAL_RE.test(entry)) protectedIdx.add(idx);
+        });
+
+        const listing = candidates
+            .map((entry, idx) => {
+                const preview = entry.replace(/\s+/g, ' ').substring(0, 300);
+                const tag = protectedIdx.has(idx) ? ' [PROTECTED — keep verbatim, needed for patching]' : '';
+                return `[${idx}]${tag} ${preview}`;
+            })
+            .join('\n');
+
+        const prompt = [
+            'You are performing context-window pruning for an autonomous coding agent.',
+            'Below is a numbered list of past tool-call results. The newest entries are NOT included (they are always preserved).',
+            '',
+            'For EACH index classify as JSON with one of:',
+            '  "drop"      - the result is obsolete or easily re-obtainable; remove it entirely',
+            '  "reference" - keep only a one-line finding reference (give "ref": concise summary)',
+            '  "keep"      - still important, retain verbatim',
+            '',
+            'IMPORTANT: Entries tagged [PROTECTED] contain file contents needed to build future patches.',
+            'They MUST be classified "keep" — never "drop" or "reference".',
+            '',
+            'Return ONLY a JSON array, e.g.:',
+            '[{"i":0,"act":"drop"},{"i":1,"act":"reference","ref":"file X defines Y"},{"i":2,"act":"keep"}]',
+            '',
+            `LIST:\n${listing}`
+        ].join('\n');
+
+        let decisions: Array<{ i: number; act: string; ref?: string }> = [];
+        try {
+            const resp = await this.lollmsApi.sendChat(
+                [{ role: 'user', content: prompt }],
+                null,
+                signal,
+                model,
+                { temperature: 0.1 }
+            );
+            const raw = typeof resp === 'string'
+                ? resp
+                : (((resp as unknown as { content?: string })?.content) || '');
+            const match = raw.match(/\[[\s\S]*\]/);
+            if (match) {
+                const parsed = JSON.parse(match[0]);
+                if (Array.isArray(parsed)) decisions = parsed;
+            }
+        } catch (e) {
+            // On any failure, fall back silently — the positional compaction below still runs.
+            return;
+        }
+
+        // Apply decisions in reverse so indices stay valid while splicing.
+        const sorted = decisions
+            .filter(d => typeof d?.i === 'number' && d.i >= 0 && d.i < candidateCount)
+            .sort((a, b) => b.i - a.i);
+
+        for (const d of sorted) {
+            // Safety net: patch-critical entries are never sacrificed, regardless
+            // of the LLM's classification.
+            if (protectedIdx.has(d.i)) continue;
+            if (d.act === 'drop') {
+                this.completedActionsHistory.splice(d.i, 1);
+            } else if (d.act === 'reference') {
+                const ref = (d.ref || '').toString().substring(0, 180);
+                this.completedActionsHistory[d.i] = `[pruned → findings] ${ref || 'see scouting ledger'}`;
+            }
+        }
+    }
+
     private async enforceAgentContextBudget(justAddedFiles: string[], model: string, signal: AbortSignal): Promise<void> {
         if (!this.currentDiscussion || this.currentDiscussion.capabilities?.ignoreContextSize === true) {
             return;
@@ -3587,28 +3846,61 @@ OUTPUT JSON ONLY for tool calls.
         const maxTokens = (limitInfo && limitInfo.context_size > 0)
             ? limitInfo.context_size
             : (this.currentDiscussion.lastTokenMetrics?.contextSize || getContextLimitForModel(model) || 128000);
+        this.contextTokenBudget = maxTokens;
 
-        const triggerPct = Math.min(98, this.currentDiscussion.capabilities?.contextGovernorThreshold ?? 95);
-        const targetPct = Math.min(triggerPct, this.currentDiscussion.capabilities?.contextGovernorTargetThreshold ?? 70);
+        const triggerPct = Math.min(98, Math.max(10, this.currentDiscussion.capabilities?.contextGovernorThreshold ?? 50));
+        // Target MUST be below the trigger so compaction actually frees headroom.
+        // A target >= trigger would make pruning a no-op (or regrow context). Clamp to
+        // [10, triggerPct - 5] regardless of what the user configured.
+        const configuredTargetPct = this.currentDiscussion.capabilities?.contextGovernorTargetThreshold ?? 35;
+        const targetPct = Math.min(triggerPct - 5, Math.max(10, configuredTargetPct));
         const triggerBudget = Math.round(maxTokens * (triggerPct / 100));
         const targetBudget = Math.round(maxTokens * (targetPct / 100));
 
-        const getChatHistoryChars = () => this.chatHistory.slice(-4).reduce((sum, m) => {
+        const getChatHistoryChars = () => this.getRecentMessagesByTokenBudget(
+            this.chatHistory,
+            Math.round(maxTokens * 0.15)
+        ).reduce((sum, m) => {
             const txt = typeof m.content === 'string' ? m.content : JSON.stringify(m.content || '');
             return sum + txt.length;
         }, 0);
 
-        const getActionsChars = () => this.completedActionsHistory.slice(-12).join('\n\n').length;
+        // Token-based sliding window: keep the most RECENT tool results that fit
+        // within a token budget, rather than a fixed entry count. A fixed count
+        // (e.g. slice(-12)) drops earlier observations wholesale — the model then
+        // "forgets" what it already scouted and re-scouts in a loop. Bounding by
+        // tokens keeps as much recent context as the budget allows.
+        const CHARS_PER_TOKEN = 3.5;
+        const ACTIONS_TOKEN_BUDGET = Math.round(maxTokens * 0.30);
+        const HISTORY_TOKEN_BUDGET = Math.round(maxTokens * 0.15);
+        const getRecentActions = (): string[] => this.getRecentByTokenBudget(this.completedActionsHistory, ACTIONS_TOKEN_BUDGET);
+        const getRecentHistory = (): ChatMessage[] => this.getRecentMessagesByTokenBudget(this.chatHistory, HISTORY_TOKEN_BUDGET);
+        const getActionsChars = () => getRecentActions().join('\n\n').length;
+        const getLedgerChars = () => this.renderScoutingLedger().length;
+
+        // Before the governor triggers we MUST keep every tool call (even very old
+        // ones) verbatim — the windowing helpers return the full arrays while the
+        // flag is false. So compute the RAW (unwindowed) total first, decide whether
+        // we are over the trigger, and only then enable windowing/pruning.
+        this.isContextGovernorTriggered = false;
+        const rawActionsChars = this.completedActionsHistory.join('\n\n').length;
+        const rawHistoryChars = this.chatHistory.reduce((sum, m) => {
+            const txt = typeof m.content === 'string' ? m.content : JSON.stringify(m.content || '');
+            return sum + txt.length;
+        }, 0);
 
         const contextTokens = Math.ceil((currentData.text || '').length / 3.5);
-        let actionsTokens = Math.ceil(getActionsChars() / 3.5);
-        let historyTokens = Math.ceil(getChatHistoryChars() / 3.5);
+        let actionsTokens = Math.ceil(rawActionsChars / 3.5);
+        let historyTokens = Math.ceil(rawHistoryChars / 3.5);
+        const ledgerTokens = Math.ceil(getLedgerChars() / 3.5);
         const systemOverhead = 3500;
 
-        let totalEstimated = contextTokens + actionsTokens + historyTokens + systemOverhead;
+        let totalEstimated = contextTokens + actionsTokens + historyTokens + ledgerTokens + systemOverhead;
         const initialTotal = totalEstimated;
 
         if (totalEstimated <= triggerBudget) {
+            // Under the threshold: keep ALL tool calls (flag stays false → helpers
+            // return the complete arrays, no selective pruning).
             if (totalEstimated / maxTokens > 0.90) {
                 const pruneWarning = `[SYSTEM WARNING] Context usage is at ${Math.round((totalEstimated / maxTokens) * 100)}%. Prune unnecessary files with 'remove_files_from_context' or finalize your task now.`;
                 this.completedActionsHistory.push(pruneWarning);
@@ -3616,7 +3908,20 @@ OUTPUT JSON ONLY for tool calls.
             return;
         }
 
+        // Over the threshold: enable token-budget windowing so the surfaced context
+        // shrinks, then run selective LLM driving pruning on the sacrificed calls.
+        this.isContextGovernorTriggered = true;
+
         const actionsLog: string[] = [];
+
+        // 0. LLM-DRIVEN SELECTIVE PRUNING (token-threshold triggered)
+        // Instead of blindly compacting by position, ask the model which tool-call
+        // results can be sacrificed outright ("drop") and which should be reduced to a
+        // one-line findings reference ("reference"). This keeps the high-signal results
+        // the model still needs while discarding re-scoutable noise.
+        await this.pruneToolCallsSelectively(model, signal);
+        actionsTokens = Math.ceil(getActionsChars() / 3.5);
+        totalEstimated = Math.ceil((currentData.text || '').length / 3.5) + actionsTokens + historyTokens + ledgerTokens + systemOverhead;
 
         // 1. Compact older completedActionsHistory entries (keep the most recent 4 intact)
         if (this.completedActionsHistory.length > 4 && actionsTokens > 1500) {

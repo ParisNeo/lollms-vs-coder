@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
 import { normalizeAiderContent } from '../utils';
-import { ChatMessage } from '../lollmsAPI';
+import { ChatMessage, lollmsApi } from '../lollmsAPI';
 
 interface HistoryItem {
     id: string;
@@ -35,6 +35,7 @@ export class CompanionPanel {
 
     public agentManager: any;
     public discussionManager: any;
+    public lollmsApi: any;
     public chatHistory: ChatMessage[] = [];
 
     public static createOrShow(extensionUri: vscode.Uri, title: string) {
@@ -185,8 +186,14 @@ export class CompanionPanel {
     private _setWebviewMessageListener(webview: vscode.Webview) {
             webview.onDidReceiveMessage(async (message) => {
                 switch (message.command) {
+                    case 'getModels':
+                        await this.refreshModelsFromApi();
+                        break;
                     case 'webview-ready':
                         this.updateContextInfoFromEditor();
+                        if (this._models.length === 0) {
+                            void this.refreshModelsFromApi();
+                        }
                         this.setContextInfo(this._contextInfo);
                         this._panel.webview.postMessage({ command: 'updateAttachState', isAttached: this._isAttached });
                         this.updateHistoryList();
@@ -198,6 +205,10 @@ export class CompanionPanel {
                         if (this._models.length > 0) {
                             this._panel.webview.postMessage({ command: 'updateModels', models: this._models, selected: this._selectedModel });
                         }
+                        void this.refreshModelsFromApi();
+                        break;
+                    case 'refreshModels':
+                        void this.refreshModelsFromApi();
                         break;
                     case 'focusCode':
                         await this.focusCodeInEditor(message.code);
@@ -1080,6 +1091,28 @@ export class CompanionPanel {
         this._onDidSubmit.fire(payload);
     }
 
+    async refreshModelsFromApi(): Promise<void> {
+        try {
+            const api = this.lollmsApi || this.agentManager?.lollmsApi;
+            if (!api || typeof api.getModels !== 'function') {
+                console.warn('[CompanionPanel] No lollmsApi available to list models.');
+                this.setModels([], this._selectedModel || undefined);
+                return;
+            }
+            const raw: any = await api.getModels();
+            const list: any[] = Array.isArray(raw) ? raw : (Array.isArray(raw?.models) ? raw.models : []);
+            const mapped = list.map((m: any) => ({
+                id: String(m?.id ?? m?.model_name ?? m?.name ?? ''),
+                name: String(m?.name ?? m?.model_name ?? m?.id ?? '')
+            })).filter(m => !!m.id);
+            // Always post a result so the webview leaves the "Loading models…" placeholder.
+            this.setModels(mapped, this._selectedModel || undefined);
+        } catch (err) {
+            console.error('[CompanionPanel] Failed to load models:', err);
+            this.setModels([], '');
+        }
+    }
+
     public setModels(models: { id: string; name: string }[], selectedId?: string) {
         this._models = Array.isArray(models) ? models : [];
         if (selectedId) {
@@ -1088,6 +1121,11 @@ export class CompanionPanel {
             this._selectedModel = this._models[0].id;
         }
         this._panel.webview.postMessage({ command: 'updateModels', models: this._models, selected: this._selectedModel });
+    }
+
+
+    public async notifyModelsChanged(): Promise<void> {
+        await this.refreshModelsFromApi();
     }
 
     public getSelectedModel(): string {

@@ -27,6 +27,7 @@ import {
     stripToolCallWrapperArtifacts
 } from '../../utils';
 import { coerceSpecialTagCall, getActiveSpecialTags, toNativeFunctionSchema } from '../../tools/specialTagManifest';
+import { stripUserReformulation, hasUserReformulation, extractUserReformulation } from '../../utils/userReformulation';
 
 type DiscussionCapabilities = BaseDiscussionCapabilities & {
     folderSettings?: Record<string, { tree?: boolean; content?: boolean }>;
@@ -50,6 +51,7 @@ import { Logger } from '../../logger';
 import { PersonalityManager } from '../../personalityManager';
 import { GitIntegration } from '../../gitIntegration';
 import { applyDiffToString, applySearchReplace, normalizeAiderContent, parseAiderHunks } from '../../utils';
+import { checkBraceDelta, parseCheckSource, safeReadSource, validateScopedBraceEdit } from '../../edit/editValidators';
 import { BigDataProcessor } from '../../bigDataProcessing';
 import { AutomationPanel } from '../../panels/automationPanel';
 import { LocalizationManager } from '../../utils/localizationManager';
@@ -110,6 +112,94 @@ export class ChatPanel {
   private _currentPipelineTaskId?: string;
   private _lastTurnCanAdvancePipeline: boolean = false;
   private _pendingTurnInjections: ChatMessage[] = [];
+
+  /**
+   * Builds a visible "added to current turn" bubble for the agent's round stream,
+   * summarising the files/snippets injected into the turn by tool calls.
+   */
+  private buildTurnInjectionBubble(injections: ChatMessage[]): string {
+    if (!injections || injections.length === 0) return '';
+    const esc = (s: string) => s
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+    const items = injections
+      .map(inj => {
+        const label = inj.role === 'system' ? 'System' : (inj.role || 'Context');
+        const content = (inj.content || '').trim();
+        const preview = content.length > 400 ? content.slice(0, 400) + '…' : content;
+        return `<li><strong>${esc(label)}</strong>: ${esc(preview)}</li>`;
+      })
+      .join('');
+    return `<div class="turn-injection-bubble"><em>Added to current turn (${injections.length}):</em><ul>${items}</ul></div>`;
+  }
+
+  /**
+   * #4 PINNED ACTIVE-FAILURE CARD — tracks the last build/parse/runtime error observed in
+   * the current sparse loop so it survives history compaction and is re-injected into every
+   * observation turn until resolved. Keyed by `file:line`, with an attempt counter.
+   */
+  private _activeFailure: { key: string; file: string; line: string; errorClass: string; snippet: string; firstSeenRound: number; attempts: number } | null = null;
+  private _sparseRoundCounter: number = 0;
+
+  /**
+   * Scans a tool output for a build/parse error signature (esbuild `X [ERROR] ...`,
+   * tsc `file(line,col): error TSxxxx`, or a ReferenceError/TypeError) and records it
+   * into `_activeFailure`. If the SAME file:line is seen again, `attempts` increments
+   * so the caller can detect a repeated failing edit.
+   */
+  private recordActiveFailure(output: string): void {
+      if (!output) return;
+      // esbuild:  X [ERROR] <msg>\n\n    path/file.ts:LINE:COL:
+      // tsc:      path/file.ts(LINE,COL): error TSxxxx: <msg>
+      let file = '', line = '', errorClass = '', snippet = '';
+      const esb = output.match(/X \[ERROR\]\s+([^\n]+)\n[\s\S]{0,40}?([\w./\\-]+\.\w+):(\d+):(\d+)/);
+      const tsc = output.match(/([\w./\\-]+\.\w+)\((\d+),(\d+)\):\s*error\s+(TS\d+):\s*([^\n]+)/);
+      if (tsc) {
+          file = tsc[1]; line = tsc[2]; errorClass = tsc[4]; snippet = tsc[5].slice(0, 120);
+      } else if (esb) {
+          file = esb[2]; line = esb[3]; errorClass = 'ESBUILD'; snippet = esb[1].slice(0, 120);
+      } else {
+          const rt = output.match(/(ReferenceError|TypeError|SyntaxError):\s*([^\n]+)/);
+          if (rt) { errorClass = rt[1]; snippet = rt[2].slice(0, 120); }
+      }
+      if (!errorClass && !file) return; // no recognizable failure signature
+
+      const key = `${file || 'runtime'}:${line || '0'}:${errorClass}`;
+      this._sparseRoundCounter++;
+      if (this._activeFailure && this._activeFailure.key === key) {
+          this._activeFailure.attempts++;
+      } else {
+          this._activeFailure = {
+              key, file, line, errorClass, snippet,
+              firstSeenRound: this._sparseRoundCounter,
+              attempts: 1
+          };
+      }
+  }
+
+  /** Clears the pinned failure card (called on a clean build or mission end). */
+  private clearActiveFailure(): void {
+      this._activeFailure = null;
+  }
+
+  /**
+   * Renders the pinned active-failure card as a prompt block that is appended to the
+   * observation turn. Returns "" when there is no tracked failure. On 2+ attempts of the
+   * SAME error, appends an explicit instruction to switch strategy (echoes the
+   * "measure, never guess across rounds" reflex).
+   */
+  private buildActiveFailureCard(): string {
+      const f = this._activeFailure;
+      if (!f) return '';
+      const repeatWarn = f.attempts >= 2
+          ? `\n⚠️ **This exact error (${f.key}) has now been observed ${f.attempts} times.** Do NOT repeat the same edit. Re-read the file around line ${f.line || '?'}, form a hypothesis, and — if the root cause is not statically provable — add targeted [LOLLMS_DEBUG] logging and ask the user to reproduce.`
+          : '';
+      return `\n\n### 📌 ACTIVE FAILURE (PINNED — survives compaction)\n` +
+          `- **${f.errorClass}**${f.file ? ` @ \`${f.file}${f.line ? ':' + f.line : ''}\`` : ''}\n` +
+          (f.snippet ? `- \`${f.snippet}\`\n` : '') +
+          `- Seen first at loop round #${f.firstSeenRound}\n` + repeatWarn;
+  }
 
   public get isWebviewReady(): boolean { return this._isWebviewReady; }
   public get isDisposed(): boolean { return this._isDisposed; }
@@ -316,9 +406,10 @@ export class ChatPanel {
    *   turn has not been forced into a final no-tools answer).
    */
   private resolveNativeToolCalling(isAutoModeActive: boolean, forceFinalAnswerNoTools: boolean): boolean {
-      const explicit = (this._discussionCapabilities as any).nativeToolCallingExplicit;
+  const explicit = (this._discussionCapabilities as any).nativeToolCallingExplicit;
       if (explicit === false) return false;
       return !!(isAutoModeActive && !forceFinalAnswerNoTools && this.agentManager);
+
   }
 
   private async _updateHtmlForWebview() { this._panel.webview.html = await this._getHtmlForWebview(this._panel.webview); }
@@ -379,8 +470,10 @@ export class ChatPanel {
         let fencedLocalIdx = options?.fencedBlockIndexOffset ?? 0;
 
         // 0. Process Mute, Unmute, and Granular Structure/Definitions Tags (unless already handled by the turn tool loop)
-        const isFastMode = !(this._discussionCapabilities.useLibrarian === true && this._discussionCapabilities.contextGovernorEnabled !== false);
+        const useLibrarian = false; // Librarian removed (superseded by multi-agent mode).
+        const isFastMode = !useLibrarian;
         const isSparseMode = this._discussionCapabilities.sparseMode === true;
+
         const enableAutoFix = options?.autoFix !== undefined ? options.autoFix : (this._discussionCapabilities.autoFix !== false);
         const isSystemId = messageId.startsWith('self_correction') || messageId.startsWith('guardian') || messageId.startsWith('system') || messageId.startsWith('inspection');
 
@@ -1355,6 +1448,12 @@ ${originalFileContent}
         });
     }
 
+    /** Hide the compression HUD once compression has finished (all stages reported). */
+    private hideCompressionProgress() {
+        if (this._isDisposed || !this._panel?.webview) return;
+        this._panel.webview.postMessage({ command: 'compressionProgressDone' });
+    }
+
     public updateGeneratingState() {
         if (this._isDisposed || !this.processManager || !this._panel.webview) return;
 
@@ -1885,6 +1984,24 @@ If you need to modify files, privilege using <unmute_files> to recover full cont
     }
     // Muting project context is discussion-specific to enable concurrent discussions with unique muting patterns
 
+    // SPARSE MODE: automatically mute all project files so the context progress bar
+    // (which counts unmuted file content) is not contaminated by UI-added files.
+    if (partial.sparseMode === true && this._currentDiscussion) {
+        const allFiles: string[] = [];
+        const pushPath = (p: any) => {
+            const s = typeof p === 'string' ? p : (p && typeof p.path === 'string' ? p.path : '');
+            if (s) allFiles.push(s);
+        };
+        const discIncluded = (this._currentDiscussion as any).includedFiles;
+        if (Array.isArray(discIncluded)) discIncluded.forEach(pushPath);
+        const capIncluded = (this._discussionCapabilities as any).includedFiles;
+        if (Array.isArray(capIncluded)) capIncluded.forEach(pushPath);
+        const unique = Array.from(new Set(allFiles.map(f => String(f).replace(/\\/g, '/').trim()).filter(Boolean)));
+        if (unique.length > 0) {
+            await this.muteFiles(unique, { skipTokenUpdate: true });
+        }
+    }
+
     // Persist and Notify
     await this.saveCapabilities();
     const { AGENT_MISSION_PROFILES } = require('../../registries/agentProfiles');
@@ -2272,7 +2389,7 @@ If you need to modify files, privilege using <unmute_files> to recover full cont
                           ...this._discussionCapabilities, 
                           agentMode: false, 
                           preciseTokenization, 
-                          useLibrarian: this._discussionCapabilities.useLibrarian === true,
+                          useLibrarian: false,
                           mutedFiles: [...inheritedMuted],
                           includedFiles: JSON.parse(JSON.stringify(globalIncluded))
                       } as any, 
@@ -3337,7 +3454,7 @@ public async commitDiscussionFilesToGlobal(): Promise<void> {
                     briefingText = self._contextManager.renderBriefing(self._currentDiscussion);
 
                     const govReport = context.governorReport || await self._contextManager.getStructureGuide();
-                    const combinedPersonaPrompt = (self._discussionCapabilities.useLibrarian === true && self._discussionCapabilities.contextGovernorEnabled !== false)
+                    const combinedPersonaPrompt = false
                         ? self.getCurrentPersonaSystemPrompt().trim()
                         : stripLibrarianReferences(self.getCurrentPersonaSystemPrompt().trim());
 
@@ -3961,6 +4078,20 @@ public async commitDiscussionFilesToGlobal(): Promise<void> {
       const disc = this._currentDiscussion;
       let localBriefing = "";
       let globalBriefing = "";
+
+      // SPARSE MODE SAFETY SWEEP: if sparse mode is on, ensure every included
+      // file is muted so the project file list / context progress bar does not
+      // display or count unmuted file content. Guarded to fire-and-forget to
+      // avoid re-entering updateContextAndTokens.
+      if (this._discussionCapabilities.sparseMode === true && disc && Array.isArray(disc.includedFiles) && disc.includedFiles.length > 0) {
+          const alreadyMuted = new Set((disc.mutedFiles || []).map((p: string) => this.normalizePathKey(p)));
+          const pendingMute = disc.includedFiles
+              .map((f: any) => (typeof f === 'string' ? f : (f && typeof f.path === 'string' ? f.path : '')))
+              .filter((p: string) => p && !alreadyMuted.has(this.normalizePathKey(p)));
+          if (pendingMute.length > 0) {
+              this.muteFiles(pendingMute, { skipTokenUpdate: true }).catch(() => {});
+          }
+      }
 
       if (this._contextManager) {
           await this._contextManager.getMissionBriefingManager().loadStore().catch(() => {});
@@ -5192,7 +5323,7 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
 
     const currentP = this.getCurrentPersona();
     const rawPersonaContent = currentP?.systemPrompt || "";
-    const personaContent = (this._discussionCapabilities.useLibrarian === true && this._discussionCapabilities.contextGovernorEnabled !== false)
+    const personaContent = false
         ? rawPersonaContent
         : stripLibrarianReferences(rawPersonaContent);
     const personaName = currentP?.name || "Lollms";
@@ -5243,7 +5374,7 @@ private async _executeSendMessage(message: ChatMessage, autoContext: boolean = f
     (typeof userMessage.content === 'string' 
         ? !userMessage.content.startsWith('FORM_SUBMISSION:') && !userMessage.content.startsWith('STOP_REQUESTED')
         : true);
-if (isNewUserPrompt && !(message as any).isMultiPartContinuation) {
+    if (isNewUserPrompt && !(message as any).isMultiPartContinuation) {
         this._currentPromptAddedFiles.clear();
         this._activeMultiPartPlan = undefined;
     }
@@ -5253,7 +5384,7 @@ if (isNewUserPrompt && !(message as any).isMultiPartContinuation) {
 
     await this.addMessageToDiscussion(userMessage);
 
-    const useLibrarianEarly = this._discussionCapabilities.useLibrarian === true && this._discussionCapabilities.contextGovernorEnabled !== false;
+    const useLibrarianEarly = false; // Librarian removed.
     this.processManager.updateDescription(processId, !useLibrarianEarly ? "Coding..." : "Preparing workspace context...");
     this.updateGeneratingState();
 
@@ -5472,7 +5603,7 @@ if (isNewUserPrompt && !(message as any).isMultiPartContinuation) {
             ? lastAssistantMsg.content 
             : (Array.isArray(lastAssistantMsg?.content) ? lastAssistantMsg.content.map((p: any) => p.text || '').join('\n') : '');
 
-        const useLibrarianPre = this._discussionCapabilities.useLibrarian === true && this._discussionCapabilities.contextGovernorEnabled !== false;
+        const useLibrarianPre = false; // Librarian removed.
 
         const lastAssistantHadPlan = useLibrarianPre && (
             lastAssistantContent.includes('<librarian_off>') ||
@@ -5777,7 +5908,10 @@ if (isNewUserPrompt && !(message as any).isMultiPartContinuation) {
             budgetOptimization.cutFiles.forEach(cf => cutByCompressionFiles.add(cf));
         }
 
-        const isLibrarianInactive = isFastMode || this._discussionCapabilities.contextGovernorEnabled === false;
+        const isLibrarianInactive = true; // Librarian removed.
+        // Declared BEFORE buildLoopMessages so the sparse-mode closure can read the
+        // frozen base without hitting a temporal-dead-zone ReferenceError.
+        let cachedSparseBaseMessages: ChatMessage[] | null = null;
         const buildLoopMessages = (activeContextData: ContextResult, isLeanStage1: boolean = false): ChatMessage[] => {
             if (isSparseMode) {
                 const knowledgeText = isLibrarianInactive ? "" : (activeContextData.governorReport || "");
@@ -5806,8 +5940,14 @@ if (isNewUserPrompt && !(message as any).isMultiPartContinuation) {
                         } catch {}
                     }
                 }
+                // SPARSE KV-CACHE CONTRACT: memories are hydrated ONLY on the first
+                // round and folded into the first user message. Later rounds must stay
+                // byte-identical (append-only) so the KV cache is never invalidated by
+                // re-injected memory text — the model re-reads them from the cached
+                // first message (or calls the memory-hydration tool with a query if it
+                // needs more). Never re-hydrate per round.
                 let sparseMemoriesToHydrate = "";
-                if (projectMemory && projectMemory.trim()) {
+                if (currentTurnIndex === 0 && projectMemory && projectMemory.trim()) {
                     const historyTextBlob = history
                         .map(m => typeof m.content === 'string' ? m.content : (Array.isArray(m.content) ? m.content.map((p: any) => p?.text || '').join('\n') : ''))
                         .join('\n');
@@ -5829,13 +5969,29 @@ if (isNewUserPrompt && !(message as any).isMultiPartContinuation) {
                     combinedSparseText = `${combinedSparseText}\n\n${sparseMemoriesToHydrate}`.trim();
                 }
 
-                let sparsePayload: any = combinedSparseText;
+                // SPARSE APPEND-ONLY CONTRACT: after round 0 the final user message is
+                // frozen (it already embeds the hydrated memory block, mission briefing
+                // and prompt). Rebuilding it each round would drop the memory block and
+                // mutate the prefix -> KV-cache invalidation. Reuse the frozen payload.
+                // The first round (cachedSparseBaseMessages not yet seeded) builds it fresh.
+                const _frozenSparseLast = (isSparseMode && cachedSparseBaseMessages && cachedSparseBaseMessages.length > 0)
+                    ? cachedSparseBaseMessages[cachedSparseBaseMessages.length - 1]
+                    : null;
+                let sparsePayload: any = (_frozenSparseLast && _frozenSparseLast.role === 'user')
+                    ? _frozenSparseLast.content
+                    : combinedSparseText;
                 const attachedPromptImages = promptImages.map((p: any) => ({
                     type: 'image_url',
                     image_url: { url: p.image_url.url }
                 }));
                 if (this._discussionCapabilities.enableImages !== false && attachedPromptImages.length > 0) {
-                    sparsePayload = [{ type: 'text', text: combinedSparseText }, ...attachedPromptImages];
+                    // Preserve the frozen text prefix on later rounds (only append new
+                    // images; never rebuild the text from combinedSparseText) so the
+                    // KV-cache prefix stays byte-identical across rounds.
+                    const frozenText = (_frozenSparseLast && _frozenSparseLast.role === 'user' && typeof _frozenSparseLast.content === 'string')
+                        ? _frozenSparseLast.content
+                        : combinedSparseText;
+                    sparsePayload = [{ type: 'text', text: frozenText }, ...attachedPromptImages];
                 }
                 const cleanHist = history.filter(m => !m.skipInPrompt);
                 return ensureStrictAlternatingRoles([
@@ -6007,7 +6163,7 @@ The user has CONFIRMED and VALIDATED your plan.
         let currentContextPayload = contextData;
         let loopTransientTurns: ChatMessage[] = [];
         let loopMessages: ChatMessage[] = buildLoopMessages(currentContextPayload, false);
-        let cachedSparseBaseMessages: ChatMessage[] | null = isSparseMode ? loopMessages.map(m => ({ ...m })) : null;
+        cachedSparseBaseMessages = isSparseMode ? loopMessages.map(m => ({ ...m })) : null;
         let cachedSparseSystemPrompt: string | null = null;
         if (isSparseMode) {
             if (!this._currentDiscussion.llmHistory) {
@@ -6043,6 +6199,22 @@ The user has CONFIRMED and VALIDATED your plan.
                     suppressLibrarianReport: true
                 } as any
             );
+            // NATIVE TOOL CALLING OVERRIDE: when tools are attached as native function schemas,
+            // the sparse prompt's "emit raw XML tool tags" doctrine is WRONG and misleads the model
+            // into believing it has no tools (it then stalls). Append the authoritative directive.
+            if (this._discussionCapabilities.nativeToolCalling === true && this.agentManager) {
+                const liveNames: string[] = [];
+                try {
+                    for (const t of (this.agentManager as any).getActiveToolNames?.() || []) liveNames.push(t);
+                } catch {}
+                const execList = liveNames.filter(n => n.includes('execute'));
+                cachedSparseSystemPrompt += `\n\n## ⚙️ NATIVE FUNCTION CALLING (ACTIVE — OVERRIDES XML TOOL TAG EXAMPLES)\n`
+                    + `Tools are attached to this request as **native function schemas**. Invoke them through the native function-call mechanism.\n`
+                    + `- Do **NOT** write raw XML tool tags (\`<execute_code>\`, \`<show_file>\`, \`<get_tree>\`, …) as plain text — they will NOT execute.\n`
+                    + (execList.length ? `- To run shell commands or scripts use: ${execList.map(n => '`' + n + '`').join(', ')} — there is **no** \`execute_code\` tool.\n` : '')
+                    + `- You DO have tools. Never claim "no tool surface is exposed in this session" — check the attached function list first.\n`
+                    + `- The task is unfinished until you emit the explicit end tag \`</end>\` (or \`</done>\`).`;
+            }
         }
         let librarianTurnsCount = 0;
         const maxLibrarianTurns = this._discussionCapabilities.librarianDebateTurns ?? 2;
@@ -6156,7 +6328,14 @@ The user has CONFIRMED and VALIDATED your plan.
                     } as any
                 );
 
-            loopMessages[0] = { role: 'system', content: finalBaseInstructions };
+            // --- USER-MESSAGE REFORMULATION ANCHOR (survives all compression) ---
+            // Instruct the model to open its answer with a faithful, concise reformulation of what the
+            // user is asking, wrapped in <user_message_reformulation>…</user_message_reformulation>.
+            // The tag is hidden from the visible chat but is pinned in the compression spine so the
+            // original intent is never lost when older turns are summarized away.
+            const baseInstructionsWithAnchor = finalBaseInstructions + `\n\n### USER MESSAGE REFORMULATION (MANDATORY)\nAt the very start of your FIRST reply to a new user message, restate the user's request in 1-3 crisp sentences that capture their REAL intent, constraints and expected outcome — not a copy, a sharpened reformulation. Wrap it exactly in:\n<user_message_reformulation>\n…your reformulation…\n</user_message_reformulation>\nThis block is hidden from the user and is preserved across every context compression, so it is your memory anchor. Emit it ONCE per user message (do not repeat it on continuation rounds).`;
+
+            loopMessages[0] = { role: 'system', content: baseInstructionsWithAnchor };
 
             if (currentFullResponseBuffer.length > 0 && !currentFullResponseBuffer.endsWith('\n\n')) {
                 const pad = currentFullResponseBuffer.endsWith('\n') ? '\n' : '\n\n';
@@ -6247,6 +6426,11 @@ The user has CONFIRMED and VALIDATED your plan.
                 ...(nativeTools || []),
                 ...specialNativeTools
             ];
+            // Expose the REAL callable native tool names to the auto-mode loop so continuation
+            // prompts reference tools that actually exist (never a hardcoded stale name).
+            (this as any)._activeNativeToolNames = combinedNativeTools
+                .map((t: any) => t?.function?.name)
+                .filter((n: any): n is string => typeof n === 'string' && n.length > 0);
             const turnStreamController = new AbortController();
             const onParentAbort = () => turnStreamController.abort();
             if (controller.signal.aborted) {
@@ -6345,7 +6529,12 @@ The user has CONFIRMED and VALIDATED your plan.
                     });
                 }
                 const finalThinkDurations = this.finalizeThinkTimings(thinkTimings);
-                const cleanFinalText = (textToPersist !== undefined ? textToPersist : stripThinkingTags(currentFullResponseBuffer)).trim();
+                // Keep the raw text (WITH the <user_message_reformulation> anchor) in llmHistory so
+                // every compression pass can recover it, but strip the tag from the VISIBLE message
+                // so the chat renders cleanly.
+                const rawFinalText = (textToPersist !== undefined ? textToPersist : stripThinkingTags(currentFullResponseBuffer)).trim();
+                const cleanVisibleText = stripUserReformulation(rawFinalText).trim();
+                const cleanFinalText = cleanVisibleText || rawFinalText;
                 const finalAssistantMessage: ChatMessage = {
                     id: assistantMessageId,
                     role: 'assistant',
@@ -6363,9 +6552,12 @@ The user has CONFIRMED and VALIDATED your plan.
                 if (this._currentDiscussion!.llmHistory) {
                     const llmIdx = this._currentDiscussion!.llmHistory.findIndex(m => m.id === assistantMessageId);
                     if (llmIdx !== -1) {
+                        // Keep the RAW text (including the <user_message_reformulation> anchor) in
+                        // llmHistory so every compression pass can recover it; only the visible
+                        // message (above) is stripped for display.
                         this._currentDiscussion!.llmHistory[llmIdx] = (isSparseMode && llmContentOverride !== undefined)
                             ? { ...finalAssistantMessage, content: llmContentOverride }
-                            : finalAssistantMessage;
+                            : { ...finalAssistantMessage, content: rawFinalText };
                     }
                 }
                 if (!this._currentDiscussion!.id.startsWith('temp-')) {
@@ -6789,6 +6981,10 @@ The user has CONFIRMED and VALIDATED your plan.
                     }
                 }
 
+                // Tracks actions already seen in THIS batch only — used to block true intra-batch
+                // duplicates (the model emitting the exact same call twice side-by-side) while
+                // still allowing a legitimate re-read of the same tool in a LATER round.
+                const batchSeenActionFingerprints = new Set<string>();
                 for (let aIdx = 0; aIdx < discoveredActions.length; aIdx++) {
                     if (controller?.signal.aborted) break;
                     const action = discoveredActions[aIdx];
@@ -6823,9 +7019,14 @@ The user has CONFIRMED and VALIDATED your plan.
                     } else {
                         actionFingerprint = `${action.tag}:${(action.attrStr || '').trim()}:${(action.params || '').trim()}`;
                     }
-                    const lastExecutedRound = executedActionFingerprints.get(actionFingerprint);
-                    const isDuplicateAction = lastExecutedRound === currentTurnIndex && !isDuplicateRepetition;
-                    if (!isDuplicateAction) executedActionFingerprints.set(actionFingerprint, currentTurnIndex);
+                    // NOTE: Only block a repeat of the SAME action *within the current batch/round*
+                    // (two identical calls emitted side-by-side). A re-read in a LATER round is
+                    // legitimate — the workspace may have changed or the model needs fresh data —
+                    // so we NEVER treat a cross-round repeat as a duplicate here. True consecutive
+                    // identical loops are handled separately by isDuplicateRepetition above.
+                    const isDuplicateAction = batchSeenActionFingerprints.has(actionFingerprint);
+                    batchSeenActionFingerprints.add(actionFingerprint);
+                    executedActionFingerprints.set(actionFingerprint, currentTurnIndex);
 
                     // Inject a live "executing" card with a spinner BEFORE running the tool, then swap it
                     // for the completed (checkmark/cross) card once the tool returns.
@@ -6851,9 +7052,13 @@ The user has CONFIRMED and VALIDATED your plan.
                     try { this._panel?.webview?.postMessage({ command: 'updateMessage', messageId: assistantMessageId, newContent: currentFullResponseBuffer, isFinal: false }); } catch {}
 
                     try {
-                        if (isDuplicateRepetition || isDuplicateAction) {
+                        if (isDuplicateAction || (isDuplicateRepetition && forceStopForRepetition)) {
+                            // Hard-block only real intra-batch duplicates, OR the final stuck-loop
+                            // repeat (after 4 identical rounds). Earlier repeats are executed for
+                            // real and answered by the SHAKE nudge instead of a dead-end error, so
+                            // a legitimate scout re-read is never silently swallowed.
                             isSuccess = false;
-                            toolResult = `Error: REPETITIVE CALL DETECTED. You already executed this exact action (${pendingRawLabel}) with identical parameters. Do NOT repeat it use a different tool, different arguments, or proceed to your final answer.`;
+                            toolResult = `Error: REPETITIVE CALL DETECTED. You already executed this exact action (${pendingRawLabel}) with identical parameters in this batch. Do NOT repeat it — use a different tool, different arguments, or proceed to your final answer.`;
                             completedDynamicActions.push(`Attempted duplicate action ${pendingRawLabel} (BLOCKED).`);
                         } else if (action.tag === 'get_tree') {
                             const attrStr = action.attrStr || '';
@@ -7676,8 +7881,12 @@ The user has CONFIRMED and VALIDATED your plan.
                             const langMatch = attrStr.match(/\blang=["']?([\w\-\+#.]+)["']?/i);
                             // No explicit lang: on Windows default to powershell (bash needs a real
                             // bash shell + POSIX paths, which mangled C:\ paths and failed rc=127).
-                            const defaultLang = process.platform === 'win32' ? 'powershell' : 'bash';
+                            const platformDefault = process.platform === 'win32' ? 'powershell' : 'bash';
+                            const bodyForLang = stripToolCallWrapperArtifacts(action.params).trim();
+                            const detected = langMatch ? null : detectExecuteCodeLang(bodyForLang);
+                            const defaultLang = detected || platformDefault;
                             const rawLang = (langMatch ? langMatch[1] : defaultLang).trim().toLowerCase();
+
                             const langResolution = resolveExecuteCodeLang(rawLang);
                             const lang = langResolution.ok ? langResolution.lang : rawLang;
                             const isBackground = /\bbackground=["']?true["']?/i.test(attrStr);
@@ -8341,16 +8550,30 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
 
                 const assistantTurnMsg: ChatMessage = { role: 'assistant', content: cleanTurnText };
 
+                // Present each tool result as a compact internal observation (no noisy
+                // icon glyphs, no raw "#### Action" markdown headings leaking into the UI).
                 const batchResultsFormatted = executedResults.map((r, i) => {
-                    const icon = r.success ? '?' : '?';
-                    return `#### Action ${i + 1} [${r.tag}: ${r.name}] - ${icon}\n${r.output}`;
-                }).join('\n\n---\n\n');
+                    const status = r.success ? 'OK' : 'FAILED';
+                    // #4 Feed build/parse errors into the pinned active-failure card tracker.
+                    this.recordActiveFailure(r.output);
+                    const header = r.name && r.name !== r.tag ? `${r.tag}:${r.name}` : r.tag;
+                    return `[${i + 1}] ${header} (${status})\n${String(r.output ?? '').trim()}`;
+                }).join('\n\n');
 
                 const batchUserMsg: ChatMessage = { 
                     id: 'sparse_obs_' + Date.now() + '_' + currentTurnIndex,
                     role: 'user', 
                     content: `### BATCH EXECUTION RESULTS (${executedResults.length} actions executed in order)\n\n${batchResultsFormatted}\n\nReview all results above, adjust your reasoning, and proceed with the next logical step of the user request.` 
                 };
+                // #4 PINNED ACTIVE-FAILURE CARD: if a build/parse error was observed earlier in
+                // this loop, keep it pinned to the observation turn so it survives compaction and
+                // the model can never "forget" what it was hunting.
+                if (typeof batchUserMsg.content === 'string') {
+                    const activeFailureCard = this.buildActiveFailureCard();
+                    if (activeFailureCard) {
+                        batchUserMsg.content += activeFailureCard;
+                    }
+                }
                 if (isDuplicateRepetition && typeof batchUserMsg.content === 'string') {
                     const shakeMsgs = [
                         "### SHAKE #1 — Different approach required\nYour last tool call used **identical parameters** with **no state change** in between. Repeating it will fail again. Change the arguments, switch tools, or verify from a new angle.",
@@ -8362,18 +8585,21 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                 }
                 // Drain any context the user queued for the CURRENT turn ("Add to current turn").
                 if (this._pendingTurnInjections.length > 0) {
-                    for (const inj of this._pendingTurnInjections) {
+                    const injections = this._pendingTurnInjections;
+                    for (const inj of injections) {
                         loopTransientTurns.push(inj);
                         if (isSparseMode && this._currentDiscussion?.llmHistory) {
                             this._currentDiscussion.llmHistory.push(inj);
                         }
                     }
                     this._pendingTurnInjections = [];
-                    this._panel?.webview?.postMessage({ command: 'currentTurnInjectionConsumed' });
-                }
-                loopTransientTurns.push(assistantTurnMsg, batchUserMsg);
-                if (isSparseMode && this._currentDiscussion?.llmHistory) {
-                    this._currentDiscussion.llmHistory.push(batchUserMsg);
+                    // Surface a visible bubble in the agent's stream of rounds so the user
+                    // sees their injected text + images actually entered the current turn.
+                    currentFullResponseBuffer += this.buildTurnInjectionBubble(injections);
+                    try {
+                        this._panel?.webview?.postMessage({ command: 'updateMessage', messageId: assistantMessageId, newContent: currentFullResponseBuffer, isStreaming: true });
+                    } catch {}
+                    this._panel?.webview?.postMessage({ command: 'currentTurnInjectionConsumed', count: injections.length });
                 }
 
                 const getTransientChars = (msgs: ChatMessage[]) => msgs.reduce((sum, m) => {
@@ -8386,17 +8612,53 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                 // Compact accumulated in-loop tool-output turns in BOTH normal AND sparse mode.
                 // Sparse mode previously skipped this, so tool outputs piled up unbounded in
                 // _currentDiscussion.llmHistory across rounds and eventually bloated the context.
-                if (loopTransientTurns.length > 2 && getTransientChars(loopTransientTurns.slice(0, -2)) > 6000) {
+                // Only start compacting in-loop rounds when we approach the CRITICAL token
+                // threshold (~70% of the model's context window). Below that, every round's
+                // output is kept 100% intact so the model never loses the preceding round's
+                // result (previously a fixed 6000-char trigger collapsed rounds prematurely,
+                // making consecutive rounds look unrelated and causing repetition loops).
+                const contextWindowForGate = this._currentDiscussion?.lastTokenMetrics?.contextSize
+                    || getContextLimitForModel(targetModel)
+                    || 128000;
+                const historyChars = getTransientChars(this._currentDiscussion?.llmHistory || []);
+                const estimatedOutboundTokens = Math.ceil(
+                    (getTransientChars(loopTransientTurns) + historyChars) / 4
+                );
+                const criticalTokenThreshold = Math.floor(contextWindowForGate * 0.70);
+                // SPARSE MODE = STRICTLY CUMULATIVE (append-only KV cache). We must NEVER
+                // rewrite, truncate, or re-map already-sent rounds in sparse mode — doing so
+                // invalidates the cached prefix and breaks the append-only cache contract.
+                // In sparse mode, memory is hydrated once (round 0) and folded into the first
+                // user message; every round's input/output is then appended verbatim. Only the
+                // CURRENT round's own outbound payload may be trimmed (later, by
+                // enforceContextBudgetProtection). Non-sparse mode keeps the legacy compaction.
+                const transientNeedsCompaction = !isSparseMode
+                    && loopTransientTurns.length > 2
+                    && estimatedOutboundTokens >= criticalTokenThreshold;
+                if (transientNeedsCompaction) {
+                    this.log(`[Auto Mode] Transient compaction engaged: ~${estimatedOutboundTokens} tok >= ${criticalTokenThreshold} tok (70% of ${contextWindowForGate} ctx window).`, 'INFO');
                     const olderTransient = loopTransientTurns.slice(0, -2).map(m => {
-                        const txt = typeof m.content === 'string'
-                            ? m.content
-                            : (Array.isArray(m.content) ? m.content.map((p: any) => p?.type === 'text' ? (p.text || '') : '').join('\n') : '');
+                        if (Array.isArray(m.content)) {
+                            // Multimodal content (e.g. user "Add to current turn" injections carrying
+                            // images): NEVER flatten to text — that silently drops the image parts.
+                            // Compact only the oversized text parts and preserve all non-text parts.
+                            const parts: any[] = (m.content as any[]).map((p: any) =>
+                                (p && p.type === 'text' && typeof p.text === 'string' && p.text.length > 600)
+                                    ? { ...p, text: `${p.text.substring(0, 400)}\n... [Earlier turn tool output compacted to save context tokens]` }
+                                    : p
+                            );
+                            return { ...m, content: parts };
+                        }
+                        const txt = typeof m.content === 'string' ? m.content : '';
                         if (txt.length > 600) {
                             return { ...m, content: `${txt.substring(0, 400)}\n... [Earlier turn tool output compacted to save context tokens]` };
                         }
                         return m;
                     });
                     loopTransientTurns = [...olderTransient, ...loopTransientTurns.slice(-2)];
+                    // Sparse mode keeps the full working window (no compaction) so the
+                    // agent can reference earlier turns within the same auto-mode pass.
+                    const _sparseCompactionSkip = this._discussionCapabilities.sparseMode === true;
                     // Bounded working-memory window: never let the in-loop transient turns grow past
                     // MAX_TRANSIENT_TURNS messages across an entire auto-mode turn. This is the key
                     // cross-turn discussion-bloat guard (applies in normal AND sparse mode), because
@@ -8425,16 +8687,12 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                 const canRequestMoreRoundsNotice = (this._discussionCapabilities as any).allowRequestMoreRounds !== false;
                 if (typeof batchUserMsg.content === 'string') {
                     let roundBudgetNotice = `\n\n?? **Auto-Mode Round Budget**: ${roundsRemaining} of ${maxTurnsLimit} round(s) remaining (next is Round ${currentTurnIndex + 1}/${maxTurnsLimit}).`;
-                    if (!canRequestMoreRoundsNotice) {
-                        if (roundsRemaining <= 1) {
-                            roundBudgetNotice += `\n?? **LAST AUTO-MODE ROUND**: This is your FINAL automatic turn. Wrap up, clean up temporary instrumentation/scratch files, deliver your final report, and end with </end>.`;
+                    if (canRequestMoreRoundsNotice) {
+                        if (roundsRemaining === 1) {
+                            roundBudgetNotice += `\n?? **LAST AUTO-MODE ROUND**: This is your FINAL automatic turn. If work is NOT done, emit \`<request_more_rounds>\` (optionally \`<request_more_rounds=8>\`) in THIS response to extend the budget; do not stop silently. Otherwise wrap up, clean up temporary instrumentation/scratch files, deliver your final report, and end with </end>.`;
                         } else if (roundsRemaining <= 3) {
-                            roundBudgetNotice += `\n?? **APPROACHING ROUND LIMIT**: Prepare to conclude and clean up temporary files. End with </end> when done.`;
+                            roundBudgetNotice += `\n?? **APPROACHING ROUND LIMIT**: Prepare to wrap up and clean up temporary files. If you will NOT finish before the limit, emit \`<request_more_rounds>\` (optionally \`<request_more_rounds=8>\`) in your response to extend the budget BEFORE it runs out — otherwise end with </end>.`;
                         }
-                    } else if (roundsRemaining === 1) {
-                        roundBudgetNotice += `\n?? **LAST AUTO-MODE ROUND**: This is your FINAL automatic turn. If work is NOT done, emit \`<request_more_rounds>\` (optionally \`<request_more_rounds=8>\`) in THIS response to extend the budget; do not stop silently. Otherwise wrap up, clean up temporary instrumentation/scratch files, deliver your final report, and end with </end>.`;
-                                            } else if (roundsRemaining <= 3) {
-                                                roundBudgetNotice += `\n?? **APPROACHING ROUND LIMIT**: Prepare to conclude and clean up temporary files. If you will not finish before the limit, emit \`<request_more_rounds>\` to extend the budget now, otherwise emit your final summary and end with </end>.`;
                     }
                     batchUserMsg.content += roundBudgetNotice;
                 }
@@ -8466,7 +8724,11 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
                 currentContextPayload = turnBudgetOpt.contextData;
                 history = turnBudgetOpt.history;
                 loopTransientTurns = turnBudgetOpt.transientTurns;
-                if (isSparseMode && turnBudgetOpt.historyCompressed) {
+                // SPARSE KV-CACHE CONTRACT: the base (system + first user turn, incl. hydrated
+                // memories) is frozen from round 1. Never rebuild it across rounds — doing so
+                // re-hydrates memories into the prefix and invalidates the KV cache. Only grow
+                // loopTransientTurns (append-only); compress nothing but the current round.
+                if (isSparseMode && !cachedSparseBaseMessages) {
                     cachedSparseBaseMessages = buildLoopMessages(currentContextPayload, false).map(m => ({ ...m }));
                 }
                 if (isSparseMode && this._currentDiscussion?.llmHistory) {
@@ -8516,48 +8778,62 @@ ${this.wrapInSafeCodeFence(codeBody, lang)}
 
                     const requestedTargetsList = Array.from(new Set([...turnJustAddedFiles, ...(turnBudgetOpt.cutFiles || [])]));
                     if (typeof batchUserMsg.content === 'string') {
-                        batchUserMsg.content += `\n\n### CONTEXT SIZE EXCEEDED — SPLIT WORK INTO PHASES (MANDATORY)
-The requested context/tool operations pushed the total context size to ~${turnBudgetOpt.initialTotalTokens.toLocaleString()} tokens (exceeding the safe threshold of ~${turnBudgetOpt.triggerBudget.toLocaleString()} / ${turnBudgetOpt.maxTokens.toLocaleString()} tokens).
-To prevent infinite pruning/unmuting loops, **split your work into sequential phases** using the exact raw <plan> XML format below (never wrap in backticks or fences).
-
-**MANDATORY NEXT RESPONSE FORMAT:**
-Output **ONLY** a raw <plan> block (do NOT emit unmute_files, add_files_to_context, or file tags in this planning response):
-<plan>
-    <findings>
-        Briefly summarize what is known so far and why the work is divided into these phases.
-    </findings>
-    <phase id="1">
-        <instruction>Exact tasks and edits to perform in Phase 1</instruction>
-        <files_list>
-            path/to/phase1_file1.ext
-            path/to/phase1_file2.ext
-        </files_list>
-    </phase>
-    <phase id="2">
-        <instruction>Exact tasks and edits to perform in Phase 2</instruction>
-        <files_list>
-            path/to/phase2_file1.ext
-        </files_list>
-    </phase>
-</plan>
-Keep each phase focused on a small subset (1-3 files${requestedTargetsList.length > 0 ? ` from: ${requestedTargetsList.map(f => `\`${f}\``).join(', ')}` : ''}) so every phase fits comfortably inside the ~${turnBudgetOpt.triggerBudget.toLocaleString()} token budget.`;
+                        const targetsSuffix = requestedTargetsList.length > 0
+                            ? ` Each phase should focus on 1-3 files from: ${requestedTargetsList.join(", ")}.`
+                            : "";
+                        batchUserMsg.content +=
+                            "\n\n### CONTEXT SIZE EXCEEDED — SPLIT WORK INTO PHASES (MANDATORY)\n" +
+                            `The requested context/tool operations pushed the total context size to ~${turnBudgetOpt.initialTotalTokens.toLocaleString()} tokens (exceeding the safe threshold of ~${turnBudgetOpt.triggerBudget} tokens).\n` +
+                            "To prevent infinite pruning/unmuting loops, **split your work into sequential phases** using the exact raw <plan> XML format below (never wrap in backticks or fences).\n\n" +
+                            "**MANDATORY NEXT RESPONSE FORMAT:**\n" +
+                            "Output **ONLY** a raw <plan> block (do NOT emit unmute_files, add_files_to_context, or file tags in this planning response):\n" +
+                            "<plan>\n" +
+                            "    <findings>\n" +
+                            "        Briefly summarize what is known so far and why the work is divided into these phases.\n" +
+                            "    </findings>\n" +
+                            "    <phase id=\"1\">\n" +
+                            "        <instruction>Exact tasks and edits to perform in Phase 1</instruction>\n" +
+                            "        <files_list>\n" +
+                            "            path/to/phase1_file1.ext\n" +
+                            "            path/to/phase1_file2.ext\n" +
+                            "        </files_list>\n" +
+                            "    </phase>\n" +
+                            "    <phase id=\"2\">\n" +
+                            "        <instruction>Exact tasks and edits to perform in Phase 2</instruction>\n" +
+                            "        <files_list>\n" +
+                            "            path/to/phase2_file1.ext\n" +
+                            "        </files_list>\n" +
+                            "    </phase>\n" +
+                            "</plan>\n" +
+                            `Keep each phase focused on a small subset (1-3 files) at a time.${targetsSuffix} ${requestedTargetsList.length} file operation(s) were requested this turn. Start with phase 1, then proceed sequentially.`;
                     }
-                } else {
+                } else if (discoveredActions.length > 0 && isAutoModeActive) {
                     if (turnBudgetOpt.cutFiles && turnBudgetOpt.cutFiles.length > 0) {
                         turnBudgetOpt.cutFiles.forEach(cf => cutByCompressionFiles.add(cf));
                         if (typeof batchUserMsg.content === 'string') {
-                            batchUserMsg.content += `\n\n> ?? **Context Budget Notice**: To fit the model's context window, the Context Manager compacted/muted: ${turnBudgetOpt.cutFiles.map(f => `\`${f}\``).join(', ')}.\n> **Work in Phases**: Do NOT re-request all cut files at once. Complete your edits/analysis on the currently loaded [C] subset first, emit <mute_files> on finished files before loading the next subset, or use <show_symbol> / <peek_files> for targeted lookups.`;
+                            const _cutList = turnBudgetOpt.cutFiles.map(f => "'" + f + "'").join(", ");
+                            batchUserMsg.content += "\n\n> ?? **Context Budget Notice**: To fit the model's context window, the Context Manager compacted/muted: " + _cutList + ".\n> **Work in Phases**: Do NOT re-request all cut files at once. Complete your edits/analysis on the currently loaded [C] subset first, emit <mute_files> on finished files before loading the next subset, or use <show_symbol> / <peek_files> for targeted lookups.";
                         }
                     }
 
                     if (consecutiveCompressionLoopCount >= 2 || (forceStopForRepetition && !anySuccess)) {
                         forceFinalAnswerNoTools = true;
                         if (typeof batchUserMsg.content === 'string') {
-                            batchUserMsg.content += `\n\n### CONTEXT LOOP PROTECTION ENGAGED\nAuto Mode tool execution is paused for your next response to prevent an infinite context-activation loop.\nRespond directly NOW using your currently loaded files: deliver the <file> edits for this phase, summarize what remains for the next phase, or emit a <user_instruction> block telling the user what to run or verify.`;
+                            batchUserMsg.content += `\n\n### CONTEXT LOOP PROTECTION ENGAGED\nAuto Mode tool execution is paused for your next response. Provide your final answer without calling tools.`;
                         }
                     }
                 }
 
+                // CRITICAL: persist THIS round's assistant tool-call turn AND the tool-execution
+                // results (batchUserMsg) into the in-loop transient history so the next round
+                // actually SEES what it just executed. Previously only the end-tag and
+                // fail-feedback paths pushed into loopTransientTurns, so after a tool round the
+                // model got a rebuilt loopMessages with NO trace of its own action or the output
+                // → rounds looked unrelated and the model repeated itself.
+                loopTransientTurns.push(
+                    { role: 'assistant', content: stripThinkingTags(turnResponse).trim() },
+                    batchUserMsg
+                );
                 loopMessages = (isSparseMode && cachedSparseBaseMessages)
                     ? ensureStrictAlternatingRoles([
                         ...cachedSparseBaseMessages,
@@ -8569,6 +8845,8 @@ Keep each phase focused on a small subset (1-3 files${requestedTargetsList.lengt
                     ]);
 
                 await runTurn(isInsideMultiPhaseExecution);
+                return;
+
             } else if (!forceFinalAnswerNoTools && (
                 (requiresEndTagCap && !turnEndTagged) ||
                 // Auto-mode safety net: never silently stop when the model returned an empty turn
@@ -8580,7 +8858,11 @@ Keep each phase focused on a small subset (1-3 files${requestedTargetsList.lengt
                 // Empty-response storm guard: if the model returns nothing (no end tag, no actions, no edits)
                 // we must NOT recurse forever re-sending the request. Stop after 2 consecutive empties.
                 const cleanEmptyCheck = stripThinkingTags(turnResponse).trim();
-                if (cleanEmptyCheck.length === 0 && discoveredActions.length === 0 && !turnHasFileUpdates) {
+                // A genuinely empty turn (no text, no tool calls, no file edits) must be PRUNED
+                // from both the LLM history and the user-visible stream before we re-prompt —
+                // otherwise the model (and the user) would see an empty assistant bubble.
+                const isPrunedEmptyTurn = cleanEmptyCheck.length === 0 && discoveredActions.length === 0 && !turnHasFileUpdates;
+                if (isPrunedEmptyTurn) {
                     consecutiveEmptyTurns++;
                     if (consecutiveEmptyTurns >= 2) {
                         roundEntry.notes.push('Stopped: model produced repeated empty responses (no output)');
@@ -8599,10 +8881,33 @@ Keep each phase focused on a small subset (1-3 files${requestedTargetsList.lengt
                     consecutiveEmptyTurns = 0;
                 }
                 const canAutoExecCode = this._discussionCapabilities.allowCodeExecution === true && this._discussionCapabilities.autoExecuteCode === true;
-                const toolExamples = canAutoExecCode
-                    ? '(<execute_code>, <unmute_files>, <load_structure>, etc.)'
-                    : '(<unmute_files>, <load_structure>, <show_symbol>, etc.)';
-                loopMessages.push({ role: 'assistant', content: stripThinkingTags(turnResponse).trim() });
+                const nativeToolCallingActive = (this._discussionCapabilities.nativeToolCalling === true) && !!this.agentManager;
+                // Derive the REAL callable tool names instead of hardcoding stale ones (e.g. `execute_code`,
+                // which does not exist as a native function — the live names are `execute_command` /
+                // `execute_python_script`). A wrong hint made the model conclude it had no tools at all.
+                const nativeToolNames: string[] = (this as any)._activeNativeToolNames
+                    || (this.agentManager && typeof (this.agentManager as any).getActiveNativeToolNames === 'function'
+                        ? (this.agentManager as any).getActiveNativeToolNames()
+                        : []);
+                const nativeToolHint = (() => {
+                    const names: string[] = Array.from(new Set(nativeToolNames.filter((n: string) => !!n)));
+                    if (names.length === 0) {
+                        return 'call your native tools directly (use the function-calling tools attached to this request). Do NOT write raw XML tool tags like <execute_code> in your text — use the native function-call mechanism.';
+                    }
+                    const preview = names.slice(0, 12).join(', ') + (names.length > 12 ? `, … (+${names.length - 12} more)` : '');
+                    const execHint = names.some(n => n.includes('execute'))
+                        ? ' For running shell/scripts use the execution tool(s) listed above (e.g. execute_command / execute_python_script) — NOT <execute_code>.'
+                        : '';
+                    return `call your native tools directly — available: ${preview}.${execHint} Do NOT write raw XML tool tags like <execute_code> in your text — use the native function-call mechanism.`;
+                })();
+                const toolExamples = nativeToolCallingActive
+                    ? '(use the native function-calling tools provided to you — do NOT write XML tags as plain text)'
+                    : (canAutoExecCode
+                        ? '(&lt;execute_code>, &lt;unmute_files>, &lt;load_structure>, etc.)'
+                        : '(&lt;unmute_files>, &lt;load_structure>, &lt;show_symbol>, etc.)');
+                if (!isPrunedEmptyTurn) {
+                    loopMessages.push({ role: 'assistant', content: stripThinkingTags(turnResponse).trim() });
+                }
                 const roundsRemainingEndTag = Math.max(0, maxTurnsLimit - currentTurnIndex);
                 const canRequestMoreRoundsEndTag = (this._discussionCapabilities as any).allowRequestMoreRounds !== false;
                 const endTagBudgetWarning = !canRequestMoreRoundsEndTag
@@ -8620,13 +8925,18 @@ Keep each phase focused on a small subset (1-3 files${requestedTargetsList.lengt
                     role: 'user',
                     content: `${turnPatchReport ? `${turnPatchReport}\n` : ''}### CONTINUATION REQUIRED — EXPLICIT END TAG MISSING
 "Require Explicit End Tag" is enabled and your response did not contain the completion marker.${endTagBudgetWarning}
-- If work remains, continue IMMEDIATELY: emit raw top-level tool tags ${toolExamples} or <file path="..." action="write|patch|update_symbol"> mutation tags (never wrapped in backticks or code fences).
+- If work remains, continue IMMEDIATELY: ${nativeToolCallingActive ? nativeToolHint : `emit raw top-level tool tags ${toolExamples} or &lt;file path="..." action="write|patch|update_symbol"> mutation tags (never wrapped in backticks or code fences).`}
 - Do NOT wait for the user to say "continue".
 - **NEVER** emit </end> or </done> on intermediate turns (doing so halts the loop immediately). Emit </end> (or </done>) **ONLY** in your final response when the entire task is 100% complete.
 
 Respond immediately.`
                 };
-                loopTransientTurns.push({ role: 'assistant', content: stripThinkingTags(turnResponse).trim() }, endTagContinuationMsg);
+                if (!isPrunedEmptyTurn) {
+                    loopTransientTurns.push({ role: 'assistant', content: stripThinkingTags(turnResponse).trim() }, endTagContinuationMsg);
+                } else {
+                    // Prune the empty assistant turn: send only the re-prompt nudge to the model.
+                    loopTransientTurns.push(endTagContinuationMsg);
+                }
                 const endTagBudgetOpt = await this.enforceContextBudgetProtection(
                     currentContextPayload,
                     rawUserPromptText,
@@ -8642,7 +8952,8 @@ Respond immediately.`
                 currentContextPayload = endTagBudgetOpt.contextData;
                 history = endTagBudgetOpt.history;
                 loopTransientTurns = endTagBudgetOpt.transientTurns;
-                if (isSparseMode && endTagBudgetOpt.historyCompressed) {
+                // SPARSE KV-CACHE CONTRACT: keep the frozen first-round base; never rebuild it.
+                if (isSparseMode && !cachedSparseBaseMessages) {
                     cachedSparseBaseMessages = buildLoopMessages(currentContextPayload, false).map(m => ({ ...m }));
                 }
                 if (endTagBudgetOpt.compressionCollapsible && assistantMessageId) {
@@ -8651,7 +8962,11 @@ Respond immediately.`
                     await this.updateMessageContent(assistantMessageId, currentFullResponseBuffer, true);
                 }
                 const cleanEndTagTurn = stripThinkingTags(turnResponse).trim();
-                await finalizeAndSaveTurn(currentFullResponseBuffer, isSparseMode ? cleanEndTagTurn : undefined);
+                // On a pruned-empty turn do NOT finalize/show an empty assistant bubble: the
+                // placeholder message is left pending and filled by the next real round.
+                if (!isPrunedEmptyTurn || currentFullResponseBuffer.trim().length > 0) {
+                    await finalizeAndSaveTurn(currentFullResponseBuffer, isSparseMode ? cleanEndTagTurn : undefined);
+                }
                 if (isSparseMode && this._currentDiscussion?.llmHistory) {
                     this._currentDiscussion.llmHistory.push({ ...endTagContinuationMsg, id: 'sparse_end_' + Date.now() });
                 }
@@ -8896,8 +9211,9 @@ const contextWindowSize = this._currentDiscussion?.lastTokenMetrics?.contextSize
             await emitHarnessStatsIfNeeded();
         }
 
+
         // -- CONCATENATE ALL STEPS INTO A SINGLE UNIFIED MESSAGE --
-        if (!formDetectedInTurn && !userInteractionDemandedInTurn && !endedByTagInTurn && this._activeMultiPartPlan && Array.isArray(this._activeMultiPartPlan.parts) && !controller?.signal.aborted) {
+        if (!formDetectedInTurn && !userInteractionDemandedInTurn && !endedByTagInTurn && this._activeMultiPartPlan) {
             const totalParts = this._activeMultiPartPlan.totalParts || this._activeMultiPartPlan.parts.length;
             while (this._activeMultiPartPlan.currentPartIndex + 1 < totalParts && !controller?.signal.aborted) {
                 const currentIdx = this._activeMultiPartPlan.currentPartIndex;
@@ -9360,18 +9676,27 @@ ${isConnectionRefused ? `Lollms could not complete the request to \`${(this._lol
    * LLM round of the current turn. Unlike the pipeline, this does not start a
    * new task — it augments the in-flight reasoning loop.
    */
-  private handleAddToCurrentTurn(rawPrompt: string, imageDataUrl?: string): void {
+
+  /**
+   * Queue extra context (a note and/or images) to be injected into the NEXT
+   * LLM round of the current turn. Unlike the pipeline, this does not start a
+   * new task — it augments the in-flight reasoning loop.
+   */
+  private handleAddToCurrentTurn(rawPrompt: string, imageDataUrl?: string, imageDataUrls?: string[]): void {
       const prompt = (rawPrompt || '').trim();
-      const hasImage = typeof imageDataUrl === 'string' && imageDataUrl.startsWith('data:image');
-      if (!prompt && !hasImage) {
+      const rawImages = Array.isArray(imageDataUrls) && imageDataUrls.length > 0
+          ? imageDataUrls
+          : (imageDataUrl ? [imageDataUrl] : []);
+      const images = rawImages.filter(u => typeof u === 'string' && u.startsWith('data:image'));
+      if (!prompt && images.length === 0) {
           vscode.window.showWarningMessage('Add a prompt and/or an image before injecting into the current turn.');
           return;
       }
 
-      const content: any = hasImage
+      const content: any = images.length > 0
           ? [
                 ...(prompt ? [{ type: 'text', text: prompt }] : []),
-                { type: 'image_url', image_url: { url: imageDataUrl } }
+                ...images.map(url => ({ type: 'image_url', image_url: { url } }))
             ]
           : prompt;
 
@@ -9395,6 +9720,7 @@ ${isConnectionRefused ? `Lollms could not complete the request to \`${(this._lol
           willInjectNow: !!isActive
       });
   }
+
 
   private async handleAutomatedSearch(query: string, messageId: string) {
       this.log(`Automated search triggered: ${query}`);
@@ -10889,7 +11215,7 @@ private _setWebviewMessageListener(webview: vscode.Webview) {
                 this.handleAppendToPipeline(message.prompt || '');
                 break;
             case 'addToCurrentTurn':
-                this.handleAddToCurrentTurn(message.prompt || '', message.imageDataUrl || undefined);
+                this.handleAddToCurrentTurn(message.prompt || '', message.imageDataUrl || undefined, message.imageDataUrls || undefined);
                 break;
             case 'sendMessage': {
                 const userMsg = message.message;
@@ -16552,6 +16878,17 @@ ${listing}`;
           }
       };
 
+      // Highest-priority durable section: the LLM's own REFORMULATION of the user's request.
+      // It is emitted in a dedicated <user_message_reformulation> tag and is the single anchor
+      // we guarantee survives every compression path (summary, shrink, hard cap).
+      const ALL_REFORMULATION_TAG = /<user_message_reformulation[^>]*>([\s\S]*?)<\/user_message_reformulation>/i;
+      const reformulationMatches = [...allText.matchAll(new RegExp(ALL_REFORMULATION_TAG.source, 'gi'))];
+      if (reformulationMatches.length > 0) {
+          const latest = reformulationMatches[reformulationMatches.length - 1][1].trim();
+          const clipped = latest.length > 1800 ? latest.slice(0, 1800) + '…' : latest;
+          if (clipped) sections.push(`**User Message Reformulation (PRESERVED)**\n${clipped}`);
+      }
+
       // Objective / task statement (first non-empty user message, trimmed).
       const firstUser = messages.find(m => m.role === 'user' && extractText(m).trim());
       if (firstUser) {
@@ -16580,11 +16917,19 @@ ${listing}`;
 
       if (sections.length === 0) return '';
 
-      // Hard cap the whole spine so it never dominates the summary budget.
+      // Hard cap the whole spine so it never dominates the summary budget, but ALWAYS keep the
+      // user-message reformulation intact (it is the anchor that prevents context loss).
       const MAX_SPINE_CHARS = 6000;
       let spine = sections.join('\n\n');
       if (spine.length > MAX_SPINE_CHARS) {
-          spine = spine.slice(0, MAX_SPINE_CHARS) + '\n…[spine truncated]';
+          const reformSection = sections.find(s => s.startsWith('**User Message Reformulation'));
+          if (reformSection) {
+              const rest = sections.filter(s => s !== reformSection).join('\n\n');
+              const budgetForRest = Math.max(0, MAX_SPINE_CHARS - reformSection.length - 60);
+              spine = (reformSection + '\n\n' + rest.slice(0, budgetForRest)) + '\n…[spine truncated]';
+          } else {
+              spine = spine.slice(0, MAX_SPINE_CHARS) + '\n…[spine truncated]';
+          }
       }
       return spine;
   }
@@ -16938,6 +17283,7 @@ ${listing}`;
 
           // Do not compress while total outbound context is still under the trigger budget
           if (initialTotalTokens <= triggerBudget) {
+              this.hideCompressionProgress();
               return { contextData: currentContext, history: activeHistory, transientTurns: initialTransientTurns, cutFiles: [], shrunkFiles: [], mutedFiles: [], exploded: false, initialTotalTokens, triggerBudget, maxTokens };
           }
 
@@ -17747,6 +18093,7 @@ ${listing}`;
               this.updateContextAndTokens({ isBackgroundSync: false });
           });
 
+          this.hideCompressionProgress();
           return {
               contextData: prunedContext,
               history: activeHistory,
@@ -19076,14 +19423,17 @@ ${langGuidance}
                     // 5. Authoritatively update context and tokens
                     await this.updateContextAndTokens({ isBackgroundSync: false });
 
+                    this.hideCompressionProgress();
                     vscode.window.showInformationMessage(`? Chat history compressed (~${res.liberatedTokens.toLocaleString()} tokens liberated). Files preserved in context.`);
                     return true;
                 } else {
+                    this.hideCompressionProgress();
                     this._panel.webview.postMessage({ command: 'tokenCalculationFinished' });
                     vscode.window.showWarningMessage("Could not compress conversation history.");
                     return false;
                 }
             } catch (err: any) {
+                this.hideCompressionProgress();
                 this._panel.webview.postMessage({ command: 'tokenCalculationFinished' });
                 this.log(`Failed to compress discussion history: ${err.message}`, 'ERROR');
                 vscode.window.showErrorMessage(`Failed to compress history: ${err.message}`);
@@ -19124,8 +19474,22 @@ const SUPPORTED_EXECUTE_CODE_LANGS: readonly string[] = [
  * Validates and normalizes the `<execute_code lang="...">` attribute BEFORE dispatch.
  * Unsupported values are rejected outright — they MUST NOT fall through to a default
  * shell (silent command execution under an unintended interpreter is a security risk).
- */
+ */function detectExecuteCodeLang(body: string): string | null {
+    if (!body) return null;
+    const b = body;
+    // JavaScript / Node unambiguous markers
+    if (/\brequire\s*\(|\bconsole\.log\s*\(|=>\s*\{|\bmodule\.exports\b|\bprocess\.(?:argv|env|cwd|platform)\b|\bJSON\.(?:parse|stringify)\s*\(|\bnew\s+Error\s*\(/.test(b)) {
+        return 'nodejs';
+    }
+    // Python markers
+    if (/^\s*(?:import\s+\w+|from\s+\w+\s+import\s+)/m.test(b) || /^\s*def\s+\w+\s*\(/m.test(b) || /\bif\s+__name__\s*==\s*['"]__main__['"]/.test(b) || /\bprint\s*\(/.test(b)) {
+        return 'python';
+    }
+    return null;
+}
+
 function resolveExecuteCodeLang(rawLang: string): { ok: true; lang: string } | { ok: false; error: string } {
+
     const normalized = (rawLang || '').trim().toLowerCase();
     if (!normalized) {
         return { ok: false, error: `A non-empty lang is required. Supported: ${SUPPORTED_EXECUTE_CODE_LANGS.join(', ')}.` };

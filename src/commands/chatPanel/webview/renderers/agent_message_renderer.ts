@@ -1,6 +1,7 @@
 
 import { vscode, state } from '../dom.js';
 import { renderMessageContent } from '../messageRenderer.js';
+import { renderReformulationCards } from '../plugins/reformulationPlugin.js';
 
 export function renderAgentMessage(messageId: string, rawContent: any, isFinal: boolean) {
     const safeMessageId = String(messageId || '');
@@ -56,7 +57,12 @@ export function renderAgentMessage(messageId: string, rawContent: any, isFinal: 
     }
 
     // --- AGENT-SPECIFIC CONTENT PARSER ---
-    const textContent = typeof rawContent === 'string' ? rawContent : '';
+    // The <user_message_reformulation> block is rendered as a styled card. We extract it
+    // here so the agentic-task branch (which bypasses renderMessageContent) can prepend the
+    // card, while the detection textContent stays clean.
+    const rawString = typeof rawContent === 'string' ? rawContent : '';
+    const { html: reformulationCardHtml, stripped: textContent } =
+        renderReformulationCards(rawString, safeMessageId, isFinal);
 
     // Check if the message content contains structured agentic task tags
     const containsAgentTask = textContent.includes('<agent_task') ||
@@ -106,7 +112,7 @@ export function renderAgentMessage(messageId: string, rawContent: any, isFinal: 
 
         processedHtml = renderAgentRounds(processedHtml);
 
-        layout.innerHTML = (window as any).DOMPurify.sanitize(processedHtml);
+        layout.innerHTML = (window as any).DOMPurify.sanitize(reformulationCardHtml + processedHtml);
     } else {
         // Fallback to standard rich markdown renderer
         renderMessageContent(messageId, rawContent, isFinal);

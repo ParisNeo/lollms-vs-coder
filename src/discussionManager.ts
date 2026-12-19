@@ -75,7 +75,7 @@ export class DiscussionManager {
     private groupsFile!: vscode.Uri;
     private lollmsAPI: LollmsAPI;
     private processManager: ProcessManager;
-    private context: vscode.ExtensionContext;
+    public readonly context: vscode.ExtensionContext;
 
     private _onDidChangeDiscussions = new vscode.EventEmitter<void>();
     public readonly onDidChangeDiscussions = this._onDidChangeDiscussions.event;
@@ -161,7 +161,7 @@ export class DiscussionManager {
             antiPromptInjection: config.get<boolean>('antiPromptInjection') ?? true,
             searchInCacheFirst: config.get<boolean>('searchInCacheFirst') ?? true,
             clipboardInsertRole: config.get<string>('clipboardInsertRole') as 'user' | 'assistant' || 'user',
-            useLibrarian: false,
+            // Librarian removed (superseded by multi-agent mode).
             searchSources: {
                 google: true,
                 arxiv: true,

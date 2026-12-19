@@ -328,7 +328,10 @@ export class SkillsManagerPanel {
                     vscode.commands.executeCommand('lollms-vs-coder.addSkill');
                     break;
                 case 'refresh':
+                    this.manager.invalidateCache();
+                    this.manager.invalidateZooCache();
                     this._update();
+                    vscode.commands.executeCommand('lollms-vs-coder.refreshSkills');
                     break;
                 case 'wipeAllSkills':
                     const confirmWipe = await vscode.window.showWarningMessage(
@@ -408,6 +411,62 @@ export class SkillsManagerPanel {
             Logger.error("Failed to render SkillsManagerPanel HTML", err);
             vscode.window.showErrorMessage(`Skills Manager render error: ${err.message}`);
         }
+    }
+
+    /**
+     * Builds a collapsible category/subcategory tree from skills whose category may be "a/b/c".
+     * Each node carries the number of skills in its whole subtree; leaves and parents are both selectable.
+     */
+    private _renderCategoryTree(skills: Skill[]): string {
+        interface CatNode { name: string; path: string; children: Map<string, CatNode>; count: number; }
+        const roots = new Map<string, CatNode>();
+
+        const ensure = (parent: Map<string, CatNode>, name: string, pathSoFar: string): CatNode => {
+            let node = parent.get(name);
+            if (!node) {
+                node = { name, path: pathSoFar, children: new Map(), count: 0 };
+                parent.set(name, node);
+            }
+            return node;
+        };
+
+        for (const s of skills) {
+            const raw = (s.category || 'Uncategorized').replace(/\\/g, '/');
+            const parts = raw.split('/').map(p => p.trim()).filter(p => p.length > 0);
+            const segs = parts.length ? parts : ['Uncategorized'];
+            let parent = roots;
+            let pathSoFar = '';
+            for (const seg of segs) {
+                pathSoFar = pathSoFar ? `${pathSoFar}/${seg}` : seg;
+                const node = ensure(parent, seg, pathSoFar);
+                node.count++;
+                parent = node.children;
+            }
+        }
+
+        const renderNode = (node: CatNode, depth: number): string => {
+            const hasChildren = node.children.size > 0;
+            const kids = Array.from(node.children.values()).sort((a, b) => a.name.localeCompare(b.name));
+            const indent = 15 + depth * 14;
+            const caret = hasChildren
+                ? `<span class="cat-caret" data-path="${escapeHtml(node.path)}" style="display:inline-block; width:12px; cursor:pointer; user-select:none; opacity:0.7;">▾</span>`
+                : `<span style="display:inline-block; width:12px;"></span>`;
+            const self = `
+                <div class="category-item" data-category="${escapeHtml(node.path)}" style="padding-left:${indent}px;">
+                    ${caret}
+                    <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:160px; flex:1;">${escapeHtml(node.name)}</span>
+                    <span class="cat-count">${node.count}</span>
+                </div>`;
+            const childHtml = hasChildren
+                ? `<div class="cat-children" data-parent="${escapeHtml(node.path)}">${kids.map(k => renderNode(k, depth + 1)).join('')}</div>`
+                : '';
+            return self + childHtml;
+        };
+
+        return Array.from(roots.values())
+            .sort((a, b) => a.name.localeCompare(b.name))
+            .map(n => renderNode(n, 0))
+            .join('');
     }
 
     private _getHtml(skills: Skill[], loadedIds: string[]): string {
@@ -512,13 +571,11 @@ export class SkillsManagerPanel {
                         `).join('')}
 
                         <div style="margin: 10px 15px; height: 1px; background: var(--vscode-panel-border);"></div>
-                        <div style="padding: 4px 15px; font-size: 10px; font-weight: bold; opacity: 0.6;">CATEGORIES</div>
-                        ${categories.map(cat => `
-                            <div class="category-item" data-category="${escapeHtml(cat)}">
-                                <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:180px;">${escapeHtml(cat)}</span>
-                                <span class="cat-count">${skills.filter(s => (s.category || 'Uncategorized') === cat).length}</span>
-                            </div>
-                        `).join('')}
+                        <div style="display:flex; align-items:center; justify-content:space-between; padding: 4px 15px;">
+                            <span style="font-size: 10px; font-weight: bold; opacity: 0.6;">CATEGORIES</span>
+                            <span id="btn-toggle-all-cats" title="Expand / collapse all categories" style="cursor:pointer; font-size:10px; opacity:0.7; user-select:none;">⊟</span>
+                        </div>
+                        ${this._renderCategoryTree(skills)}
                     </div>
                 </div>
 
@@ -642,9 +699,7 @@ export class SkillsManagerPanel {
                     const loadedGrid = document.getElementById('loaded-grid');
                     if (!allArea) return;
 
-                    const categories = new Set();
-                    skillsMap.forEach(s => categories.add(s.category || 'Uncategorized'));
-                    const sortedCategories = Array.from(categories).sort();
+
 
                     let allHtml = '';
                     let loadedCards = '';
@@ -714,7 +769,10 @@ export class SkillsManagerPanel {
                     }
 
                     sections.forEach(section => {
-                        const catMatch = activeCategory === 'all' || section.dataset.category === activeCategory;
+                        const cat = section.dataset.category || '';
+                        const catMatch = activeCategory === 'all'
+                            || cat === activeCategory
+                            || cat.startsWith(activeCategory + '/');
                         if (!catMatch) {
                             section.style.display = 'none';
                             return;
@@ -899,6 +957,30 @@ export class SkillsManagerPanel {
                     const drawerClose = target.closest('#drawer-close-btn');
                     if (drawerClose) {
                         closeDrawer();
+                        return;
+                    }
+
+                    // 13b. Category tree caret (expand / collapse subcategories)
+                    const catCaret = target.closest('.cat-caret');
+                    if (catCaret) {
+                        const path = catCaret.getAttribute('data-path');
+                        const kids = path ? document.querySelector('.cat-children[data-parent="' + CSS.escape(path) + '"]') : null;
+                        if (kids) {
+                            const collapsed = kids.style.display === 'none';
+                            kids.style.display = collapsed ? '' : 'none';
+                            catCaret.textContent = collapsed ? '▾' : '▸';
+                        }
+                        return;
+                    }
+
+                    // 13c. Expand / collapse all category groups
+                    if (target.closest('#btn-toggle-all-cats')) {
+                        const allGroups = Array.from(document.querySelectorAll('.cat-children'));
+                        const anyOpen = allGroups.some(g => g.style.display !== 'none');
+                        allGroups.forEach(g => { g.style.display = anyOpen ? 'none' : ''; });
+                        document.querySelectorAll('.cat-caret').forEach(c => { c.textContent = anyOpen ? '▸' : '▾'; });
+                        const btn = document.getElementById('btn-toggle-all-cats');
+                        if (btn) btn.textContent = anyOpen ? '⊞' : '⊟';
                         return;
                     }
 

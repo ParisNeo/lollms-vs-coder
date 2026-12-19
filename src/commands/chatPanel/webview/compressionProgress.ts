@@ -38,6 +38,8 @@ const STYLE_ID = 'compression-progress-style';
 const order: string[] = [];
 const steps = new Map<string, CompressionStep>();
 let lastPercent: number | null = null;
+let reportedPercent: number | null = null;
+let completedCount = 0;
 
 const ENGINE_META: Record<CompressionEngine, { label: string; color: string; icon: string }> = {
     llm: { label: 'Uses LLM', color: 'var(--vscode-charts-orange, #e08a2e)', icon: '🤖' },
@@ -62,10 +64,8 @@ function ensureStyles(): void {
 @keyframes cph-orbit { to { transform: rotate(360deg); } }
 @keyframes cph-pulse { 0%,100% { transform: scale(.75); opacity: .4; } 50% { transform: scale(1.2); opacity: 1; } }
 @keyframes cph-scan { 0% { transform: translateX(-14px); } 100% { transform: translateX(30px); } }
-@keyframes cph-fade { from { opacitive:0; } }
 @keyframes cph-fade-in { from { opacity: 0; transform: translateY(-2px); } to { opacity: 1; transform: none; } }
 @keyframes cph-shimmer { 0% { background-position: 0% 0; } 100% { background-position: 200% 0; } }
-@keyframes cph-indeterminate { 0%,100% { margin-left: 0%; } 50% { margin-left: 60%; } }
 .cph-card {
     margin-top: 8px; padding: 8px 10px; border-radius: 6px;
     border-left: 3px solid var(--vscode-charts-orange, #e08a2e);
@@ -100,14 +100,26 @@ function ensureStyles(): void {
     padding: 2px 7px; border-radius: 9px; white-space: nowrap;
     border: 1px solid var(--vscode-charts-orange, #e08a2e); color: var(--vscode-charts-orange, #e08a2e);
 }
-.cph-bar { height: 4px; border-radius: 3px; background: rgba(127,127,127,0.22); overflow: hidden; }
+.cph-bar-wrap { display: flex; align-items: center; gap: 8px; }
+.cph-bar {
+    position: relative; flex: 1 1 auto; height: 6px; border-radius: 3px;
+    background: rgba(127,127,127,0.22); overflow: hidden;
+}
 .cph-bar-fill {
     height: 100%; width: 0%; border-radius: 3px; transition: width .3s ease;
-    background: linear-gradient(90deg, var(--vscode-charts-orange, #e08a2e), var(--vscode-charts-blue, #4aa3ff));
+    background: linear-gradient(90deg, var(--vscode-charts-green, #49c05a), var(--vscode-charts-blue, #4aa3ff));
 }
-.cph-bar-fill.is-indeterminate {
-    width: 40% !important;
-    animation: cph-indeterminate 1.6s ease-in-out infinite;
+.cph-bar-fill.is-active {
+    background-image:
+        linear-gradient(90deg, var(--vscode-charts-green, #49c05a), var(--vscode-charts-blue, #4aa3ff)),
+        linear-gradient(90deg, rgba(255,255,255,.35) 0%, rgba(255,255,255,0) 50%, rgba(255,255,255,.35) 100%);
+    background-size: 100% 100%, 200% 100%;
+    background-blend-mode: normal;
+    animation: cph-shimmer 1.4s linear infinite;
+}
+.cph-pct {
+    flex: 0 0 auto; min-width: 34px; text-align: right;
+    font-size: 10px; font-weight: 700; font-variant-numeric: tabular-nums; opacity: .85;
 }
 .cph-steps {
     list-style: none; margin: 0; padding: 0;
@@ -160,6 +172,25 @@ function renderStepsHtml(): string {
     }).join('');
 }
 
+/**
+ * Derives a determinate progress percentage from the observed steps.
+ * Completed stages advance the bar; the currently running stage is credited a
+ * small in-flight fraction so the bar keeps visibly moving between stages.
+ * An explicit percentage from the backend always takes precedence.
+ */
+function computeProgressPercent(): number {
+    const total = order.length;
+    if (total === 0) return 0;
+
+    if (typeof reportedPercent === 'number') {
+        return Math.max(0, Math.min(100, Math.round(reportedPercent)));
+    }
+
+    const base = (completedCount / total) * 100;
+    const activeFraction = completedCount < total ? 0.5 * (100 / total) : 0;
+    return Math.min(100, Math.round(base + activeFraction));
+}
+
 function ensureCard(mount: HTMLElement): HTMLElement {
     let card = document.getElementById(CARD_ID) as HTMLElement | null;
     if (!card) {
@@ -186,6 +217,10 @@ function render(): void {
         ? `${current.title}${current.detail ? ' — ' + current.detail : ''}`
         : 'Preparing…';
 
+    const percent = computeProgressPercent();
+    const isComplete = completedCount >= order.length && order.length > 0;
+    const fillClass = isComplete ? 'cph-bar-fill' : 'cph-bar-fill is-active';
+
     card.className = 'cph-card';
     card.style.borderLeftColor = accent;
     card.innerHTML = `
@@ -197,13 +232,16 @@ function render(): void {
                 <rect class="cph-scan" x="2" y="10" width="6" height="16" rx="3"></rect>
             </svg>
             <div class="cph-titles">
-                <strong class="cph-title">Context compression in progress</strong>
+                <strong class="cph-title">Context compression</strong>
                 <span class="cph-sub">${escapeHtml(subtitle)}</span>
             </div>
-            <span class="cph-counter" style="border-color:${accent}; color:${accent};">${order.length} step${order.length === 1 ? '' : 's'} · ${llmCount} LLM</span>
+            <span class="cph-counter" style="border-color:${accent}; color:${accent};">${completedCount}/${order.length} step${order.length === 1 ? '' : 's'} · ${llmCount} LLM</span>
         </div>
-        <div class="cph-bar">
-            <div class="cph-bar-fill${lastPercent === null ? ' is-indeterminate' : ''}"${lastPercent === null ? '' : ` style="width:${lastPercent}%;"`}></div>
+        <div class="cph-bar-wrap">
+            <div class="cph-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}">
+                <div class="${fillClass}" style="width:${percent}%;"></div>
+            </div>
+            <span class="cph-pct">${percent}%</span>
         </div>
         <ul class="cph-steps">${renderStepsHtml()}</ul>
     `;
@@ -233,9 +271,15 @@ export function handleCompressionProgress(input?: CompressionStepInput): void {
         status: input.status === 'done' ? 'done' : (input.status === 'warn' ? 'warn' : 'running'),
     });
 
+    // Recompute the number of finished stages so the bar reflects real work done.
+    completedCount = order.filter(k => steps.get(k)?.status !== 'running').length;
+
     if (typeof input.percent === 'number' && Number.isFinite(input.percent)) {
-        lastPercent = Math.max(0, Math.min(100, Math.round(input.percent)));
+        reportedPercent = Math.max(0, Math.min(100, input.percent));
+    } else {
+        reportedPercent = null;
     }
+    lastPercent = computeProgressPercent();
 
     render();
 }
@@ -245,4 +289,6 @@ export function clearCompressionProgress(): void {
     order.length = 0;
     steps.clear();
     lastPercent = null;
+    reportedPercent = null;
+    completedCount = 0;
 }

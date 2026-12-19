@@ -13,6 +13,7 @@ cytoscape.use(coseBilkent);
 cytoscape.use(cytoscapeDagre);
 import { renderWorkspaceMatrix, openRawCodeModal, updateProgressBar, setCalculatingTokens } from './ui.js';
 import { applyDiffToString, applySearchReplace, normalizeAiderContent } from './utils.js';
+import { detectDefaultShellLang } from './utils.js';
 import { renderAssistantMessage } from './renderers/assistant_message_renderer.js';
 
 // CodeMirror imports
@@ -48,6 +49,8 @@ import { insightPlugin } from './plugins/insightPlugin.js';
 import { gitDiffPlugin } from './plugins/gitDiffPlugin.js';
 import { userInstructionPlugin } from './plugins/userInstructionPlugin.js';
 import { requestMoreRoundsPlugin } from './plugins/requestMoreRoundsPlugin.js';
+import { findingsPlugin } from './plugins/findingsPlugin.js';
+import { reformulationPlugin } from './plugins/reformulationPlugin.js';
 
 let pluginsInitialized = false;
 
@@ -88,7 +91,9 @@ export function ensurePluginsInitialized() {
         insightPlugin,
         gitDiffPlugin,
         userInstructionPlugin,
-        requestMoreRoundsPlugin
+        requestMoreRoundsPlugin,
+        findingsPlugin,
+        reformulationPlugin
     ];
     allPlugins.forEach(p => {
         if (p) {
@@ -304,7 +309,17 @@ const SANITIZE_CONFIG = {
             'timeline-dot', 'spinner', 'step', 'active', 'success', 'failed', 'git-event',
             'agent-thought-step', 'thought-label', 'collapsible-content',
             'memory-hydration-block',
-            'context-verifier-alert', 'blame-librarian-btn'
+            'context-verifier-alert', 'blame-librarian-btn',
+            'turn-injection-bubble',
+            // Findings card (findingsPlugin)
+            'findings-card', 'findings-details', 'findings-header', 'findings-title-group',
+            'findings-icon', 'findings-kicker', 'findings-badges', 'findings-streaming',
+            'findings-body', 'findings-footer', 'copy-findings-btn',
+            // User message reformulation card (reformulationPlugin)
+            'reformulation-card', 'reformulation-details', 'reformulation-header',
+            'reformulation-title-group', 'reformulation-icon', 'reformulation-kicker',
+            'reformulation-badges', 'reformulation-streaming', 'reformulation-body',
+            'reformulation-footer', 'copy-reformulation-btn'
         ] 
     }
 };
@@ -1333,6 +1348,38 @@ function findProtectedCodeRangesInText(
     return ranges;
 }
 
+/**
+ * Computes the INTERIOR body ranges (between an opening and closing tag, excluding
+ * the opening tag itself) for code/tool payload tags whose contents must be opaque
+ * to other tag plugins — e.g. `<execute_code>...</execute_code>`, `<file ...>...</file>`,
+ * `<lollms_tool>...</lollms_tool>`. Starting the range AFTER the opening tag keeps the
+ * owning plugin's match (which begins at the open tag) valid while blocking any other
+ * plugin that tries to fire inside the payload.
+ */
+function findProtectedTagBodyRanges(text: string, tagNames: string[]): { start: number; end: number }[] {
+    const ranges: { start: number; end: number }[] = [];
+    if (!text || !tagNames || tagNames.length === 0) return ranges;
+    const names = tagNames.join('|');
+    const re = new RegExp(`<(${names})\\b[^>]*>`, 'gi');
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+        const tag = m[1];
+        const bodyStart = m.index + m[0].length;
+        const closeRe = new RegExp(`<\\/${tag}\\s*>`, 'i');
+        const rest = text.slice(bodyStart);
+        const closeMatch = closeRe.exec(rest);
+        const bodyEnd = closeMatch ? bodyStart + closeMatch.index : text.length;
+        if (bodyEnd > bodyStart) {
+            ranges.push({ start: bodyStart, end: bodyEnd });
+        }
+        // Advance past the closing tag if found so nested/adjacent same-tag bodies are handled.
+        if (closeMatch) {
+            re.lastIndex = bodyStart + closeMatch.index + closeMatch[0].length;
+        }
+    }
+    return ranges;
+}
+
 function extractFilePaths(content: string): ({ type: 'file' | 'diff' | 'insert' | 'replace' | 'delete' | 'search_replace' | 'rename' | 'select' | 'file_delete' | null, path: string, stripFirstLine: boolean, isClosed: boolean, start: number, end: number, fenceLength?: number })[] {
     if (content === _lastExtractPathsInput) return _lastExtractPathsOutput;
     const fileBlocks = extractFileBlocks(content);
@@ -1348,7 +1395,7 @@ function extractFilePaths(content: string): ({ type: 'file' | 'diff' | 'insert' 
     const processingBlockRanges = findBalancedProcessingBlockRanges(content, fileRanges);
 
     const execCodeRanges: { start: number, end: number }[] = [];
-    const execRegex = /<(execute_code|lollms_tool)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/gi;
+    const execRegex = /<(execute_code|execute_command|lollms_tool)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/gi;
     let em: RegExpExecArray | null;
     while ((em = execRegex.exec(content)) !== null) {
         execCodeRanges.push({ start: em.index, end: em.index + em[0].length });
@@ -2854,6 +2901,49 @@ interface MessageSegment {
     match?: RegExpExecArray;
 }
 
+/**
+ * Removes harness-only scaffolding from an internal tool-result observation so the
+ * user never sees the batch banner, the injected "user" role word, emoji success
+ * icons, or a duplicated project-tree dump.
+ */
+function sanitizeObservationText(text: string): string {
+    let out = text || '';
+    // Strip the harness batch banner + trailing instruction line.
+    out = out.replace(/^###\s*BATCH EXECUTION RESULTS[^\n]*\n+/i, '');
+    out = out.replace(/\n*Review all results above[\s\S]*$/i, '');
+    // Strip per-action headers while keeping the useful payload.
+    out = out.replace(/[\u2705\u274C\u2714\u2716\uD83D\uDFE2\uD83D\uDD34]\s*/g, '');
+    out = out.replace(/^####\s*Action\s*\d+\s*\[[^\]]*\]\s*-\s*\S*\s*\n+/gim, '');
+    out = out.replace(/^---+\s*$/gm, '');
+    // Strip a leading injected role word ("user") the model echoed back.
+    out = out.replace(/^\s*user\s*\n+/i, '');
+    // Collapse a DUPLICATE project tree dump: if a second "PROJECT TREE" marker
+    // appears, drop everything from that duplicate marker to its end.
+    const treeMarkers = [...out.matchAll(/PROJECT TREE\s*[:-]?/gi)];
+    if (treeMarkers.length > 1) {
+        const dupStart = treeMarkers[1].index ?? -1;
+        if (dupStart > 0) out = out.slice(0, dupStart);
+    }
+    return out.trim();
+}
+
+/** Renders an internal tool-result observation as a compact, collapsed card. */
+function renderInternalObservationCard(text: string): string {
+    const body = text
+        ? sanitizer.sanitize(marked.parse(text) as string, SANITIZE_CONFIG)
+        : '<em style="opacity:0.6;">No output.</em>';
+    return `
+        <details class="internal-observation-card" style="margin:6px 0; border:1px solid var(--vscode-widget-border); border-radius:6px; background:var(--vscode-editor-background);">
+            <summary style="cursor:pointer; padding:6px 10px; font-size:11px; font-style:italic; opacity:0.75; user-select:none;">
+                <i class="codicon codicon-go-to-search"></i> Tool result (internal)
+            </summary>
+            <div class="markdown-body" style="padding:8px 12px; font-size:12px; line-height:1.55; max-height:420px; overflow-y:auto; border-top:1px solid var(--vscode-widget-border);">
+                ${body}
+            </div>
+        </details>
+    `;
+}
+
 export function renderMessageContent(messageId: string, rawContent: any, isFinal: boolean = false) {
     if (isFinal) {
         streamQueues.delete(messageId);
@@ -2867,6 +2957,17 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
     if (!wrapper) return;
     const contentDiv = wrapper.querySelector('.message-content') as HTMLElement;
     if (!contentDiv) return;
+
+    // Internal harness observation turns (in-loop tool results) are NOT user/assistant
+    // conversation. Strip the harness banner, emoji icons and duplicated tree dump, then
+    // render a compact, collapsed "Tool result" card instead of a normal message bubble.
+    if (/^sparse_obs_/.test(messageId)) {
+        const rawText = Array.isArray(rawContent)
+            ? rawContent.filter(p => p.type === 'text').map(p => p.text).join('\n')
+            : (typeof rawContent === 'string' ? rawContent : '');
+        contentDiv.innerHTML = renderInternalObservationCard(sanitizeObservationText(rawText));
+        return;
+    }
 
     let sourceText = "";
     let imagesHtml = "";
@@ -2901,6 +3002,10 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
         sourceText = String(rawContent || "");
     }
 
+    // The <user_message_reformulation> block is extracted and rendered as a styled card by
+    // reformulationPlugin (registered below) — do NOT strip it here.
+    sourceText = sourceText.replace(/^\s+/, '');
+
     // Format human-friendly display for form decision responses
     if (typeof sourceText === 'string' && sourceText.startsWith('FORM_SUBMISSION:')) {
         try {
@@ -2915,9 +3020,24 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
     let mainProcessedContent = normalizePseudoFileBlocks(sourceText)
         .replace(
             /<execute_command\b[^>]*>[\s\r\n]*(?:<command\b[^>]*>([\s\S]*?)<\/command>|([\s\S]*?))[\s\r\n]*<\/execute_command>/gi,
-            (_m, cmd1, cmd2) => `<execute_code lang="bash">\n${(cmd1 ?? cmd2 ?? '').trim()}\n</execute_code>
-
-`
+            (_m, cmd1, cmd2) => {
+                const body = (cmd1 ?? cmd2 ?? '').trim();
+                return `<execute_code lang="${detectDefaultShellLang(body)}">\n${body}\n</execute_code>\n\n`;
+            }
+        )
+        .replace(
+            /<execute_command\b((?:[^>"']|"[^"]*"|'[^']*')*?)\/>/gi,
+            (_m, attrs) => {
+                const raw = attrs || '';
+                // Quote-aware extraction so `>` and escaped `\"` inside the command do not truncate the match.
+                const q = /\bcommand\s*=\s*(?:"((?:\\[\s\S]|[^"\\])*)"|'((?:\\[\s\S]|[^'\\])*)')/i.exec(raw);
+                const cmd = (q ? (q[1] ?? q[2] ?? '') : raw.replace(/^[^=]*=/, '')).replace(/\\"/g, '"').trim();
+                return `<execute_code lang="${detectDefaultShellLang(cmd)}">\n${cmd}\n</execute_code>\n\n`;
+            }
+        )
+        .replace(
+            /<tool_response\b[^>]*>[\s\S]*?<\/tool_response>/gi,
+            (_m) => ''
         )
         .replace(
             /<tool_use_error\b[^>]*>([\s\S]*?)<\/tool_use_error>/gi,
@@ -2972,6 +3092,14 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
         mainProcessedContent,
         [...protectedFileRanges, ...protectedProcessingRanges],
         toolFenceTagRe
+    ).concat(
+        // Interior bodies of code/tool payload tags (e.g. <execute_code>...</execute_code>)
+        // are opaque to ALL other tag plugins regardless of registry order, so a lollms_form
+        // or findings tag written inside a script payload never renders as a widget.
+        findProtectedTagBodyRanges(mainProcessedContent, [
+            'execute_code', 'execute_command', 'lollms_tool',
+            'file', 'update_function', 'manage_symbols'
+        ])
     );
 
     const protectedThinkRanges: { start: number; end: number }[] = [];
@@ -2999,7 +3127,8 @@ export function renderMessageContent(messageId: string, rawContent: any, isFinal
                 const inThink = !isThinkPlugin && protectedThinkRanges.some(r => b.start >= r.start && b.start < r.end);
                 const inProc = !isProcessingPlugin && protectedProcessingRanges.some(r => b.start >= r.start && b.start < r.end);
                 const inFile = plugin.id !== 'file_mutation' && protectedFileRanges.some(r => b.start >= r.start && b.start < r.end);
-                if (inThink || inProc || inFile) return;
+                const inCode = protectedCodeRanges.some(r => b.start >= r.start && b.start < r.end);
+                if (inThink || inProc || inFile || inCode) return;
 
                 // Bidirectional interval overlap check
                 const isOverlapping = segments.some(s => b.start < s.end && b.end > s.start);
@@ -5482,14 +5611,29 @@ function addChatMessage(message: any, isFinal: boolean = true, isTechnical: bool
         else modeClass = "assistant-mode-message";
     }
 
+    // Internal in-loop tool observations are injected as role:'user' turns (id prefix
+    // sparse_obs_/sparse_end_/sparse_fail_). They are harness plumbing, NOT user input:
+    // render them as a compact internal observation card so no "You"/avatar/"user" label leaks.
+    const isInternalObservation = !!(id && /^sparse_(?:obs|end|fail)_/.test(String(id)))
+        || (role === 'user' && typeof rawContent === 'string' && /^### BATCH EXECUTION RESULTS\b/.test(rawContent.trim()));
+
+    // Internal loop-injected tool observation turns ("### BATCH EXECUTION RESULTS ...")
+    // are harness plumbing, NOT user input. Render them as a compact internal
+    // card (no avatar, no "You" label, no user bubble styling).
+    const isToolObservationTurn = typeof id === 'string' && /^sparse_obs_/.test(id);
+
     const messageDiv = document.createElement('div');
-    messageDiv.className = `message ${role}-message ${modeClass} ${isTechnical ? 'technical-event' : ''}`;
+    messageDiv.className = `message ${role}-message ${modeClass} ${isTechnical ? 'technical-event' : ''}${isToolObservationTurn ? ' tool-observation-message' : ''}`;
     messageDiv.dataset.originalContent = JSON.stringify(rawContent);
+    if (isInternalObservation) messageDiv.dataset.internalObservation = 'true';
 
     const avatarDiv = document.createElement('div');
     avatarDiv.className = 'message-avatar';
 
-    if (role === 'user') {
+    if (isInternalObservation) {
+        // No avatar for internal harness observations.
+        avatarDiv.style.display = 'none';
+    } else if (role === 'user') {
         avatarDiv.innerHTML = '<span class="codicon codicon-account"></span>';
     } else if (role === 'system') {
         avatarDiv.innerHTML = '<span class="codicon codicon-warning" style="color:var(--vscode-charts-red)"></span>';
@@ -5510,7 +5654,10 @@ function addChatMessage(message: any, isFinal: boolean = true, isTechnical: bool
         }
     }
 
-    messageDiv.appendChild(avatarDiv);
+    // Observation turns carry no avatar (they are not a participant).
+    if (!isToolObservationTurn) {
+        messageDiv.appendChild(avatarDiv);
+    }
 
     const bodyDiv = document.createElement('div');
     bodyDiv.className = 'message-body';
@@ -5612,6 +5759,9 @@ export class ContextPresenter {
     ): string {
         const registry = (window as any).lazyFilesRegistry;
         const mtimeMap = (state as any).fileMtimeMap || {};
+        // Sparse Mode omits preloaded tree/files (append-only scouting); every loaded
+        // file is treated as muted and file-mutation controls are hidden.
+        const sparseMode = state.capabilities?.sparseMode === true;
 
         const isPathMuted = (p: string) => {
             return mutedFiles.some((m: string) => areFilesMatching(m, p));
@@ -5624,7 +5774,7 @@ export class ContextPresenter {
             if (!rawPath) continue;
             const regItem = registry?.get(rawPath);
             const isUnloaded = typeof item === 'object' && item !== null ? !!item.isUnloaded : false;
-            const isMuted = !isUnloaded && isPathMuted(rawPath);
+            const isMuted = sparseMode ? true : (!isUnloaded && isPathMuted(rawPath));
 
             let bytes = 0;
             let tokens = 0;
@@ -5743,7 +5893,9 @@ export class ContextPresenter {
             const tokenBadge = isUnloaded
                 ? `<span class="file-token-badge weight-muted" style="opacity: 0.7; border-style: dashed;" title="Not loaded in context">[UNLOADED]</span>`
                 : (isMuted
-                ? `<span class="file-token-badge weight-muted clickable-unmute-pill" data-path="${f}" title="Click to unmute and activate full content [C]">${formattedBytes} [MUTED]</span>`
+                ? (sparseMode
+                    ? `<span class="file-token-badge weight-muted" title="Sparse Mode: files stay muted (use get_tree / show_file)">${formattedBytes} [MUTED]</span>`
+                    : `<span class="file-token-badge weight-muted clickable-unmute-pill" data-path="${f}" title="Click to unmute and activate full content [C]">${formattedBytes} [MUTED]</span>`)
                 : (isDefOnly
                     ? `<span class="file-token-badge weight-medium clickable-unmute-pill" data-path="${f}" style="border-color: var(--vscode-charts-blue); color: var(--vscode-charts-blue);" title="Click to upgrade to full code [C]">[STRUCTURE] ${formattedBytes} (~${displayTok} tok)</span>`
                     : `<span class="file-token-badge ${weightClass}" title="Size: ${bytes.toLocaleString()} bytes (~${tokens.toLocaleString()} tokens)">${formattedBytes} (~${displayTok} tok)</span>`));
@@ -5764,12 +5916,12 @@ export class ContextPresenter {
             <li class="context-item ${isMuted ? 'file-muted' : ''} ${isDefOnly ? 'file-def-only' : ''} ${isUnloaded ? 'file-unloaded' : ''}" style="flex-direction: column; align-items: stretch; gap: 4px; ${isUnloaded ? 'opacity: 0.72;' : ''}" data-path="${f}" data-unloaded="${isUnloaded ? 'true' : 'false'}" title="${f}">
                 <div style="display:flex; align-items:center; width:100%; gap: 4px;" title="${f}">
                     ${showCheckbox ? `<input type="checkbox" class="inline-file-check" data-path="${f}" style="margin: 0 4px 0 0; cursor: pointer; flex-shrink: 0;" title="Select ${fileName} for bulk action">` : ''}
-                    <select class="file-state-select" data-path="${f}" title="Change file context state" style="height: 20px; font-size: 10px; padding: 0 4px; background: var(--vscode-dropdown-background); color: ${stateColor}; border: 1px solid var(--vscode-dropdown-border); border-radius: 3px; cursor: pointer; flex-shrink: 0; font-weight: 600;">
-                        <option value="included" ${currentFileState === 'included' ? 'selected' : ''}>👁️ Full [C]</option>
-                        <option value="definitions-only" ${currentFileState === 'definitions-only' ? 'selected' : ''}>🧩 Structure [D]</option>
-                        <option value="muted" ${currentFileState === 'muted' ? 'selected' : ''}>🙈 Muted [M]</option>
-                        <option value="unloaded" ${currentFileState === 'unloaded' ? 'selected' : ''}>⬜ Unloaded</option>
-                    </select>
+                    ${sparseMode ? `<span class="file-token-badge weight-muted" title="Sparse Mode: files cannot be loaded into context" style="border-style: dashed;"><span class="codicon codicon-eye-closed" style="font-size:11px;"></span> Muted [M]</span>` : `<select class="file-state-select" data-path="${f}" title="Change file context state" style="height: 20px; font-size: 10px; padding: 0 4px; background: var(--vscode-dropdown-background); color: ${stateColor}; border: 1px solid var(--vscode-dropdown-border); border-radius: 3px; cursor: pointer; flex-shrink: 0; font-weight: 600;">
+                        <option value="included" ${currentFileState === 'included' ? 'selected' : ''}>Full [C]</option>
+                        <option value="definitions-only" ${currentFileState === 'definitions-only' ? 'selected' : ''}>Structure [D]</option>
+                        <option value="muted" ${currentFileState === 'muted' ? 'selected' : ''}>Muted [M]</option>
+                        <option value="unloaded" ${currentFileState === 'unloaded' ? 'selected' : ''}>Unloaded</option>
+                    </select>`}
                     ${currentFileState === 'definitions-only' ? (() => {
                         const hasActiveSymbols = Array.isArray(item.symbols) && item.symbols.length > 0;
                         const symColor = hasActiveSymbols ? 'var(--vscode-charts-green)' : 'var(--vscode-foreground)';
@@ -5890,13 +6042,13 @@ export class ContextPresenter {
                     <details class="context-tree-folder ${isAllMuted ? 'folder-muted' : (isSomeMuted ? 'folder-partially-muted' : '')}" open style="margin-bottom: 4px; border: 1px solid var(--vscode-widget-border); border-radius: 4px; background: rgba(0,0,0,0.06);" data-folder="${sub.fullPath}">
                         <summary style="padding: 3px 6px; cursor: pointer; font-size: 11px; font-weight: 700; display: flex; align-items: center; gap: 6px; user-select: none; background: var(--vscode-editor-inactiveSelectionBackground); border-radius: 3px;">
                             ${showCheckbox ? `<input type="checkbox" class="inline-folder-check" data-paths="${encodedSubPaths}" style="cursor: pointer; margin: 0 2px 0 0;" title="Select/Deselect all files in ${sub.name}">` : ''}
-                            <select class="folder-state-select" data-folder="${sub.fullPath}" data-paths="${encodedSubPaths}" title="Change context state for all ${allSubFiles.length} file(s) in ${sub.name}" style="height: 20px; font-size: 10px; padding: 0 4px; background: var(--vscode-dropdown-background); color: ${folderStateColor}; border: 1px solid var(--vscode-dropdown-border); border-radius: 3px; cursor: pointer; flex-shrink: 0; font-weight: 600;">
-                                ${folderState === 'mixed' ? `<option value="mixed" selected disabled>🔀 Mixed</option>` : ''}
-                                <option value="included" ${folderState === 'included' ? 'selected' : ''}>👁️ Full [C]</option>
-                                <option value="definitions-only" ${folderState === 'definitions-only' ? 'selected' : ''}>🧩 Structure [D]</option>
-                                <option value="muted" ${folderState === 'muted' ? 'selected' : ''}>🙈 Muted [M]</option>
-                                <option value="unloaded" ${folderState === 'unloaded' ? 'selected' : ''}>⬜ Unloaded</option>
-                            </select>
+                            ${sparseMode ? `<span class="file-token-badge weight-muted" title="Sparse Mode: files stay muted" style="border-style: dashed;"><span class="codicon codicon-eye-closed" style="font-size:11px;"></span> Muted [M]</span>` : `<select class="folder-state-select" data-folder="${sub.fullPath}" data-paths="${encodedSubPaths}" title="Change context state for all ${allSubFiles.length} file(s) in ${sub.name}" style="height: 20px; font-size: 10px; padding: 0 4px; background: var(--vscode-dropdown-background); color: ${folderStateColor}; border: 1px solid var(--vscode-dropdown-border); border-radius: 3px; cursor: pointer; flex-shrink: 0; font-weight: 600;">
+                                ${folderState === 'mixed' ? `<option value="mixed" selected disabled>?? Mixed</option>` : ''}
+                                <option value="included" ${folderState === 'included' ? 'selected' : ''}>??? Full [C]</option>
+                                <option value="definitions-only" ${folderState === 'definitions-only' ? 'selected' : ''}>?? Structure [D]</option>
+                                <option value="muted" ${folderState === 'muted' ? 'selected' : ''}>?? Muted [M]</option>
+                                <option value="unloaded" ${folderState === 'unloaded' ? 'selected' : ''}>? Unloaded</option>
+                            </select>`}
                             ${hasSubfolders ? `
                             <button type="button" class="collapse-folder-children-btn" data-folder="${sub.fullPath}" title="Collapse/Expand child folders in ${sub.name}" style="background: transparent; border: none; color: var(--vscode-icon-foreground); padding: 1px 3px; border-radius: 3px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; opacity: 0.75; flex-shrink: 0;">
                                 <span class="codicon codicon-collapse-all" style="font-size: 12px;"></span>
@@ -6022,6 +6174,7 @@ export class ContextPresenter {
         const bulkRemoveId = isHud ? 'inline-bulk-remove-btn' : 'wizard-inline-bulk-remove-btn';
         const searchInpId = isHud ? 'hud-files-search-input' : 'wizard-files-search-input';
         const searchClearId = isHud ? 'hud-files-search-clear' : 'wizard-files-search-clear';
+        const sparseMode = state.capabilities?.sparseMode === true;
         const toggleUnloadedId = isHud ? 'hud-toggle-unloaded-btn' : 'wizard-toggle-unloaded-btn';
         const listClass = isHud ? 'hud-project-files-list' : 'wizard-project-files-list';
         const sortOrder = opts.sortOrder || 'heavy-to-light';
@@ -6052,11 +6205,11 @@ export class ContextPresenter {
                             <span class="codicon ${sortIconClass}"></span>
                         </button>
                         <button type="button" id="${toggleUnloadedId}" class="section-bulk-btn fp-toggle-unloaded-btn ${opts.showUnloaded ? 'active' : ''}" style="${opts.showUnloaded ? 'background: var(--vscode-button-background); color: var(--vscode-button-foreground); font-weight: bold;' : ''}" title="Show unloaded workspace files (or type in filter to search all workspace files)"><span class="codicon codicon-files"></span> Unloaded${typeof opts.unloadedCount === 'number' ? ` (${opts.unloadedCount})` : ''}</button>
-                        ${opts.filesCount > 0 ? `<button type="button" class="section-bulk-btn fp-mute-all-btn" title="Mute all visible files in this list (0 tokens)"><span class="codicon codicon-eye-closed"></span> Mute All</button><button type="button" class="section-bulk-btn fp-unmute-all-btn" title="Unmute all visible files in this list (Full [C])"><span class="codicon codicon-eye"></span> Unmute All</button>` : ''}
-                        ${(opts.filesCount > 0 || opts.showUnloaded || opts.filterQuery) ? `<button type="button" id="${toggleBulkId}" class="section-bulk-btn fp-toggle-bulk-btn ${opts.isInlineBulkMode ? 'active' : ''}" style="${opts.isInlineBulkMode ? 'background: var(--vscode-button-background); color: var(--vscode-button-foreground); font-weight: bold;' : ''}" title="Toggle bulk selection checkboxes in file list"><span class="codicon codicon-checklist"></span> Select</button>` : ''}
+                        ${(!sparseMode && opts.filesCount > 0) ? `<button type="button" class="section-bulk-btn fp-mute-all-btn" title="Mute all visible files in this list (0 tokens)"><span class="codicon codicon-eye-closed"></span> Mute All</button><button type="button" class="section-bulk-btn fp-unmute-all-btn" title="Unmute all visible files in this list (Full [C])"><span class="codicon codicon-eye"></span> Unmute All</button>` : ''}
+                        ${(!sparseMode && (opts.filesCount > 0 || opts.showUnloaded || opts.filterQuery)) ? `<button type="button" id="${toggleBulkId}" class="section-bulk-btn fp-toggle-bulk-btn ${opts.isInlineBulkMode ? 'active' : ''}" style="${opts.isInlineBulkMode ? 'background: var(--vscode-button-background); color: var(--vscode-button-foreground); font-weight: bold;' : ''}" title="Toggle bulk selection checkboxes in file list"><span class="codicon codicon-checklist"></span> Select</button>` : ''}
                     </div>
                 </div>
-                ${opts.isInlineBulkMode ? `
+                ${(!sparseMode && opts.isInlineBulkMode) ? `
                 <div id="${bulkToolbarId}" class="fp-bulk-toolbar" style="display: flex; align-items: center; justify-content: space-between; padding: 4px 8px; margin-bottom: 6px; background: var(--vscode-editor-inactiveSelectionBackground); border: 1px solid var(--vscode-widget-border); border-radius: 4px; gap: 6px; flex-wrap: wrap;">
                     <div style="display: flex; align-items: center; gap: 6px;">
                         <input type="checkbox" id="${bulkSelectAllId}" class="fp-bulk-select-all" title="Select / Deselect All Files" style="margin: 0; cursor: pointer;">
@@ -6347,8 +6500,8 @@ export class ContextPresenter {
                                 <div style="display: flex; gap: 8px; align-items: center;">
                                     <button id="view-usage-context-btn" class="icon-btn" title="Verify File Sizes / Token Usage"><i class="codicon codicon-dashboard"></i></button>
                                     <div style="width: 1px; height: 12px; background: var(--vscode-widget-border);"></div>
-                                    <button id="add-file-context-btn" class="icon-btn" title="Add Project File"><i class="codicon codicon-add"></i></button>
-                                    <button id="search-add-context-btn" class="icon-btn" title="Power Search"><i class="codicon codicon-search"></i></button>
+                                    ${state.capabilities?.sparseMode === true ? '' : `<button id="add-file-context-btn" class="icon-btn" title="Add Project File"><i class="codicon codicon-add"></i></button>
+                                    <button id="search-add-context-btn" class="icon-btn" title="Power Search"><i class="codicon codicon-search"></i></button>`}
                                 </div>
                             </div>
                         </summary>
@@ -6459,8 +6612,6 @@ export class ContextPresenter {
                             <div style="display: flex; justify-content: space-between; align-items: center; width: calc(100% - 20px);">
                                 <span class="skills-count-label">Active Skills (${finalSkillsCount})</span>
                                 <div style="display: flex; gap: 8px; align-items: center;">
-                                    <button id="add-skill-context-btn" class="icon-btn" title="Import Skill"><i class="codicon codicon-add"></i></button>
-                                    ${finalSkillsCount > 0 ? `<button id="bulk-delete-skills-btn" class="section-bulk-btn delete" style="margin-right: 5px;"><span class="codicon codicon-trash"></span> Bulk Remove</button>` : ''}
                                 </div>
                             </div>
                         </summary>
@@ -8945,7 +9096,7 @@ export function showBulkOperationsModal(files: any[]) {
 
         const fileName = rawPath.split('/').pop() || rawPath;
         const dirName = rawPath.includes('/') ? rawPath.substring(0, rawPath.lastIndexOf('/')) : '';
-        const isMuted = isPathMuted(rawPath);
+        const isMuted = state.capabilities?.sparseMode === true ? true : isPathMuted(rawPath);
 
         return {
             path: rawPath,
@@ -9034,9 +9185,12 @@ export function showBulkOperationsModal(files: any[]) {
             ? `<span style="font-size: 10px; color: var(--vscode-charts-orange); font-weight: bold; margin-right: 6px;"><i class="codicon codicon-eye-closed"></i> Muted</span>`
             : `<span style="font-size: 10px; color: var(--vscode-charts-green); font-weight: bold; margin-right: 6px;"><i class="codicon codicon-eye"></i> Visible</span>`;
 
-        const muteActionBtn = item.isMuted
-            ? `<button class="code-action-btn secondary-btn bulk-item-unmute-btn" data-path="${f}" style="height: 20px; font-size: 9px; padding: 0 6px;" title="Unmute this file"><i class="codicon codicon-eye"></i> Reveal</button>`
-            : `<button class="code-action-btn secondary-btn bulk-item-mute-btn" data-path="${f}" style="height: 20px; font-size: 9px; padding: 0 6px;" title="Mute this file (0 tokens)"><i class="codicon codicon-eye-closed"></i> Mute</button>`;
+        const sparseMode = state.capabilities?.sparseMode === true;
+        const muteActionBtn = sparseMode
+            ? ''
+            : (item.isMuted
+                ? `<button class="code-action-btn secondary-btn bulk-item-unmute-btn" data-path="${f}" style="height: 20px; font-size: 9px; padding: 0 6px;" title="Unmute this file"><i class="codicon codicon-eye"></i> Reveal</button>`
+                : `<button class="code-action-btn secondary-btn bulk-item-mute-btn" data-path="${f}" style="height: 20px; font-size: 9px; padding: 0 6px;" title="Mute this file (0 tokens)"><i class="codicon codicon-eye-closed"></i> Mute</button>`);
 
         return `
         <div class="checkbox-container bulk-delete-item-row ${isChecked ? 'selected' : ''}" style="margin-bottom: 4px; padding: 6px 10px; border-radius: 4px; background: rgba(0,0,0,0.15); display: flex; align-items: center; border: 1px solid var(--vscode-widget-border); transition: background 0.1s;">

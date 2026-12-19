@@ -213,6 +213,9 @@ export async function runCommandInTerminal(
 
         let scriptFileToCleanup: string | null = null;
 
+        /** Collapse a multi-line command into a single readable line for terminal echo. */
+        const toDisplayCommand = (cmd: string): string => cmd.replace(/\r?\n/g, ' ; ').trim();
+
         if (isWin && options?.shell !== 'cmd') {
             // --- PowerShell dialect (default on Windows) ---
             // Run the model's script from a .ps1 FILE invoked via `& <file>`.
@@ -228,23 +231,32 @@ export async function runCommandInTerminal(
             fs.writeFileSync(ps1File, `${psEnvSetters}\n${sanitizedCommand}\n`, 'utf8');
             scriptFileToCleanup = ps1File;
 
-            const innerScript = [
+            // Write the bootstrap to a readable .ps1 file and launch it with -File so the
+            // terminal shows a short, human-readable invocation instead of a base64 blob.
+            // The bootstrap echoes the real command before executing and tees output to file.
+            const bootstrapFile = path.resolve(outputDir, `bootstrap_${executionId}.ps1`);
+            const bootstrapScript = [
                 `[Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8`,
                 `$OutputEncoding = [System.Text.Encoding]::UTF8`,
                 `$global:LASTEXITCODE = 0`,
+                `Write-Host '${escapePowerShellSingleQuoted(toDisplayCommand(sanitizedCommand))}' -ForegroundColor Cyan`,
                 `try {`,
-                `    & { & '${escapePowerShellSingleQuoted(ps1File)}' } *>&1 | Out-File -FilePath '${escapePowerShellSingleQuoted(absOutputFile)}' -Encoding utf8`,
+                `    & '${escapePowerShellSingleQuoted(ps1File)}' *>&1 | Tee-Object -FilePath '${escapePowerShellSingleQuoted(absOutputFile)}' -Encoding utf8 | Out-Host`,
                 `    $ec = if ($null -ne $LASTEXITCODE) { $LASTEXITCODE } else { 0 }`,
                 `} catch {`,
-                `    try { $_ | Out-String | Out-File -FilePath '${escapePowerShellSingleQuoted(absOutputFile)}' -Encoding utf8 } catch {}`,
+                `    try { $_ | Out-String | Tee-Object -FilePath '${escapePowerShellSingleQuoted(absOutputFile)}' -Encoding utf8 | Out-Host } catch {}`,
                 `    $ec = 1`,
                 `}`,
                 `exit $ec`
             ].join('\n');
+            fs.writeFileSync(bootstrapFile, bootstrapScript, 'utf8');
+            scriptFileToCleanup = scriptFileToCleanup
+                ? `${scriptFileToCleanup}\u0000${bootstrapFile}`
+                : bootstrapFile;
 
             execution = new vscode.ShellExecution(
                 "powershell.exe",
-                ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encodeForPowerShell(innerScript)],
+                ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", bootstrapFile],
                 { cwd }
             );
         } else if (isWin) {
@@ -268,23 +280,29 @@ export async function runCommandInTerminal(
             fs.writeFileSync(batFile, batContent);
             scriptFileToCleanup = batFile;
 
-            const innerScript = [
+            const bootstrapFile = path.resolve(outputDir, `bootstrap_${executionId}.ps1`);
+            const bootstrapScript = [
                 `[Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8`,
                 `$OutputEncoding = [System.Text.Encoding]::UTF8`,
                 `$global:LASTEXITCODE = 0`,
+                `Write-Host '${escapePowerShellSingleQuoted(toDisplayCommand(sanitizedCommand))}' -ForegroundColor Cyan`,
                 `try {`,
-                `    & { cmd /c '${escapePowerShellSingleQuoted(batFile)}' } *>&1 | Out-File -FilePath '${escapePowerShellSingleQuoted(absOutputFile)}' -Encoding utf8`,
+                `    & { cmd /c '${escapePowerShellSingleQuoted(batFile)}' } *>&1 | Tee-Object -FilePath '${escapePowerShellSingleQuoted(absOutputFile)}' -Encoding utf8 | Out-Host`,
                 `    $ec = if ($null -ne $LASTEXITCODE) { $LASTEXITCODE } else { 0 }`,
                 `} catch {`,
-                `    try { $_ | Out-String | Out-File -FilePath '${escapePowerShellSingleQuoted(absOutputFile)}' -Encoding utf8 } catch {}`,
+                `    try { $_ | Out-String | Tee-Object -FilePath '${escapePowerShellSingleQuoted(absOutputFile)}' -Encoding utf8 | Out-Host } catch {}`,
                 `    $ec = 1`,
                 `}`,
                 `exit $ec`
             ].join('\n');
+            fs.writeFileSync(bootstrapFile, bootstrapScript, 'utf8');
+            scriptFileToCleanup = scriptFileToCleanup
+                ? `${scriptFileToCleanup}\u0000${bootstrapFile}`
+                : bootstrapFile;
 
             execution = new vscode.ShellExecution(
                 "powershell.exe",
-                ["-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encodeForPowerShell(innerScript)],
+                ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", bootstrapFile],
                 { cwd }
             );
         } else {
@@ -382,7 +400,11 @@ export async function runCommandInTerminal(
                 // Cleanup temp files
                 try {
                     if (fs.existsSync(outputFile)) fs.unlinkSync(outputFile);
-                    if (scriptFileToCleanup && fs.existsSync(scriptFileToCleanup)) fs.unlinkSync(scriptFileToCleanup);
+                    if (scriptFileToCleanup) {
+                        for (const f of scriptFileToCleanup.split(/\u0000/).filter(Boolean)) {
+                            try { if (fs.existsSync(f)) fs.unlinkSync(f); } catch {}
+                        }
+                    }
                 } catch (e: any) {
                     Logger.warn(`Failed to cleanup temp terminal files: ${e.message}`);
                 }

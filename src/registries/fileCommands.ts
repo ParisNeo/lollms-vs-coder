@@ -9,6 +9,7 @@ import { CompanionPanel } from '../commands/companionPanel';
 
 import { FileRepairStudioPanel } from '../panels/fileRepairStudioPanel';
 import { CodeLossReviewPanel } from '../panels/codeLossReviewPanel';
+import { validateProposedEdit, describeValidationFailure } from './editValidator';
 
 export function registerFileCommands(context: vscode.ExtensionContext, services: LollmsServices, getActiveWorkspace: () => vscode.WorkspaceFolder | undefined) {
 
@@ -610,6 +611,20 @@ export function registerFileCommands(context: vscode.ExtensionContext, services:
             // --- SOVEREIGN PROTECTION SHIELD & PLACEHOLDER CHECK ---
             // For targeted symbol replacements, evaluate final merged document size rather than snippet length
             const evaluatedContent = targetMember.length > 0 ? finalWriteContent : content;
+
+            // --- PRE-WRITE EDIT VALIDATION (syntax + delimiter balance) ---
+            // Catch syntax errors and stray/removed braces at edit time instead of
+            // letting a cascading esbuild error surface hundreds of lines away.
+            try {
+                const validation = validateProposedEdit(filePath, originalContent, finalWriteContent);
+                if (!validation.ok && validation.error) {
+                    Logger.warn(`[EDIT VALIDATOR] Rejected write to ${relativePath}: ${describeValidationFailure(validation)}`);
+                    return { success: false, error: validation.error };
+                }
+            } catch (validationErr: any) {
+                // Validation must never block legitimate writes on its own failure.
+                Logger.warn(`[EDIT VALIDATOR] Skipped validation for ${relativePath}: ${validationErr?.message || validationErr}`);
+            }
 
             if (fileExists && !options?.skipCodeLossCheck && options?.autoSave && targetMember.length === 0) {
                 const sizeRatio = evaluatedContent.length / (originalContent.length || 1);

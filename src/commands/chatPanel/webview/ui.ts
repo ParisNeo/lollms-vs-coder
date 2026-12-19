@@ -3698,15 +3698,25 @@ export function filterSkillsTree(
     });
 }
 
+/** Recursively counts selectable skill leaves below a tree node. */
+function countSkillLeaves(node: any): number {
+    if (!node || !node.children) return 0;
+    return node.children.reduce((sum: number, child: any) => {
+        if (child.isSkill) return sum + 1;
+        return sum + countSkillLeaves(child);
+    }, 0);
+}
+
 export function renderSkillsTree(container: HTMLElement, node: any, discussionSkills: string[] = [], projectSkills: string[] = []) {
     if (node.id === 'root') {
-        // Add header for the columns
+        // Sticky column header aligning the CHAT / PROJECT toggle columns
         const header = document.createElement('div');
-        header.style.cssText = "display: flex; justify-content: flex-end; padding: 0 10px 8px 10px; border-bottom: 1px solid var(--vscode-widget-border); margin-bottom: 10px;";
+        header.className = 'skills-column-header';
         header.innerHTML = `
-            <div style="display: flex; gap: 20px;">
-                <span style="font-size: 9px; font-weight: 800; opacity: 0.6;">CHAT</span>
-                <span style="font-size: 9px; font-weight: 800; opacity: 0.6;">PROJECT</span>
+            <span class="skills-column-header-title">Skills Library</span>
+            <div class="skills-column-header-toggles">
+                <span class="skills-col-tag" title="Enable skill in this chat only">CHAT</span>
+                <span class="skills-col-tag" title="Enable skill for the whole project">PROJECT</span>
             </div>
         `;
         container.appendChild(header);
@@ -3716,6 +3726,7 @@ export function renderSkillsTree(container: HTMLElement, node: any, discussionSk
 
     const ul = document.createElement('ul');
     ul.className = 'skills-tree-list';
+
 
     node.children.sort((a: any, b: any) => {
         if (a.isSkill === b.isSkill) return a.label.localeCompare(b.label);
@@ -3729,25 +3740,25 @@ export function renderSkillsTree(container: HTMLElement, node: any, discussionSk
         const isProjectActive = child.isSkill && projectSkills.some(id => String(id).toLowerCase() === String(child.id).toLowerCase());
 
         const controlsHtml = child.isSkill ? `
-            <div class="skill-controls" style="display: flex; gap: 20px; flex-shrink: 0;">
-                <label class="switch" style="width: 24px; height: 14px;" title="Active in this Chat">
+            <div class="skill-controls">
+                <label class="switch skill-switch" title="Active in this Chat">
                     <input type="checkbox" value="${child.id}" class="skill-discussion-checkbox" ${isDiscussionActive ? 'checked' : ''}>
-                    <span class="slider" style="border-radius: 14px;"></span>
+                    <span class="slider"></span>
                 </label>
-                <label class="switch" style="width: 24px; height: 14px;" title="Active for the whole Project">
+                <label class="switch skill-switch" title="Active for the whole Project">
                     <input type="checkbox" value="${child.id}" class="skill-project-checkbox" ${isProjectActive ? 'checked' : ''}>
-                    <span class="slider" style="border-radius: 14px;"></span>
+                    <span class="slider"></span>
                 </label>
             </div>
         ` : `
-            <div class="skill-controls" style="display: flex; gap: 20px; flex-shrink: 0;">
-                <label class="switch" style="width: 24px; height: 14px;" title="Select/Deselect All in Folder (Chat)">
+            <div class="skill-controls">
+                <label class="switch skill-switch" title="Select/Deselect All in Folder (Chat)">
                     <input type="checkbox" class="bundle-discussion-checkbox">
-                    <span class="slider" style="border-radius: 14px;"></span>
+                    <span class="slider"></span>
                 </label>
-                <label class="switch" style="width: 24px; height: 14px;" title="Select/Deselect All in Folder (Project)">
+                <label class="switch skill-switch" title="Select/Deselect All in Folder (Project)">
                     <input type="checkbox" class="bundle-project-checkbox">
-                    <span class="slider" style="border-radius: 14px;"></span>
+                    <span class="slider"></span>
                 </label>
             </div>
         `;
@@ -3756,10 +3767,11 @@ export function renderSkillsTree(container: HTMLElement, node: any, discussionSk
             const displayLabel = child.label.replace(/SOURCE OF TRUTH:\s*/gi, '').trim();
             const div = document.createElement('div');
             div.className = 'skill-node';
-            div.style.cssText = "display: flex; justify-content: space-between; align-items: center; width: 100%; padding: 4px 6px; border-radius: 4px;";
             div.innerHTML = `
-                <label title="${child.description || ''}" style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer;">
-                    <span class="codicon codicon-bookmark" style="color:var(--vscode-charts-blue)"></span> 💎 ${displayLabel}
+                <label class="skill-leaf-label" title="${child.description || displayLabel}">
+                    <span class="skill-leaf-icon codicon codicon-bookmark"></span>
+                    <span class="skill-leaf-name">${displayLabel}</span>
+                    ${child.description ? `<span class="skill-leaf-desc">${child.description}</span>` : ''}
                 </label>
                 ${controlsHtml}
             `;
@@ -3770,17 +3782,18 @@ export function renderSkillsTree(container: HTMLElement, node: any, discussionSk
             details.open = node.id === 'root' || child.id === 'global-lib' || child.id === 'project-lib';
             const summary = document.createElement('summary');
             summary.className = 'skill-summary';
-            summary.style.cssText = "display: flex; justify-content: space-between; align-items: center; width: 100%; cursor: pointer; padding: 4px 2px;";
+            const leafCount = countSkillLeaves(child);
 
             summary.innerHTML = `
-                <div style="display: flex; align-items: center; flex: 1; min-width: 0; gap: 4px;">
+                <div class="skill-folder-head">
                     <span class="folder-handle codicon"></span>
-                    <span class="skill-folder-label" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600;">
-                        <span class="codicon codicon-folder"></span> ${child.label}
-                    </span>
+                    <span class="skill-folder-icon codicon codicon-folder"></span>
+                    <span class="skill-folder-label">${child.label}</span>
+                    <span class="skill-folder-count">${leafCount}</span>
                 </div>
                 ${controlsHtml}
             `;
+
 
             // Robust folder cascade logic
             summary.querySelectorAll('input').forEach(input => {
@@ -6710,6 +6723,140 @@ export function populateWizardPersonalitySelect() {
 }
 (window as any).populateWizardPersonalitySelect = populateWizardPersonalitySelect;
 
+// Mirrors the HUD options hub (bindOptionsHubMenu) so the wizard shows the exact
+// rich Tools & Protocols list. Defaults come from the last saved capabilities.
+export const WIZARD_HUB_TOOLS: Array<{ label: string; key: string }> = [
+    { label: 'Auto Mode', key: 'autoExecuteTools' },
+    { label: 'Sparse Mode (KV Cache)', key: 'sparseMode' },
+    { label: 'SPARQL Engine', key: 'sparqlEnabled' },
+    { label: 'GREP Indexer', key: 'grepEnabled' },
+    { label: 'Peek Files', key: 'peekEnabled' },
+    { label: 'Web Research', key: 'webSearch' },
+    { label: 'Memory Tiers', key: 'projectMemoryEnabled' },
+    { label: 'Skills Library', key: 'autoSkillMode' }
+];
+
+export const WIZARD_HUB_PROTOCOLS: Array<{ label: string; key: string }> = [
+    { label: 'Debug Protocol', key: 'debugMode' },
+    { label: 'Verifier Protocol', key: 'verifierMode' },
+    { label: 'Test Protocol', key: 'testMode' },
+    { label: 'Docs Protocol', key: 'documentationMode' },
+    { label: 'Git Integration', key: 'gitAutoWorkflow' },
+    { label: 'Native Tool Calling', key: 'nativeToolCallingExplicit' },
+    { label: 'Multi-Agent (Herd)', key: 'herdMode' }
+];
+
+// Computes the effective checked state for an HUD option key (mirrors the tri-state logic
+// in bindOptionsHubMenu), defaulting undefined values to sensible effective defaults.
+function resolveHubOptionChecked(caps: any, key: string): boolean {
+    if (!caps) return false;
+    switch (key) {
+        case 'autoExecuteTools': return caps.autoExecuteTools === true;
+        case 'sparseMode': return caps.sparseMode === true;
+        case 'sparqlEnabled': return caps.sparqlEnabled !== false;
+        case 'grepEnabled': return caps.grepEnabled !== false;
+        case 'peekEnabled': return caps.peekEnabled === true;
+        case 'projectMemoryEnabled': return caps.projectMemoryEnabled !== false;
+        case 'nativeToolCallingExplicit':
+            return caps.nativeToolCallingExplicit === undefined
+                ? caps.nativeToolCalling === true
+                : caps.nativeToolCallingExplicit === true;
+        default: return !!(caps as any)[key];
+    }
+}
+
+// Draft of wizard-edited hub options; submit reads this and sends as capability overrides.
+export const wizardHubDraft: Record<string, boolean> = {};
+
+export function populateWizardHubOptions() {
+    const container = document.getElementById('wizard-hub-options') as HTMLDivElement | null;
+    if (!container) return;
+
+    const caps: any = state.capabilities || {};
+    // Reset draft to the last-saved effective values.
+    Object.keys(wizardHubDraft).forEach(k => delete wizardHubDraft[k]);
+    [...WIZARD_HUB_TOOLS, ...WIZARD_HUB_PROTOCOLS].forEach(o => {
+        wizardHubDraft[o.key] = resolveHubOptionChecked(caps, o.key);
+    });
+
+    const renderRow = (opt: { label: string; key: string }) => {
+        const checked = wizardHubDraft[opt.key];
+        return `
+        <div class="hud-opt-row wizard-hub-row" data-key="${opt.key}" style="display: flex; align-items: center; justify-content: space-between; gap: 15px; padding: 4px 6px; border-radius: 4px; font-size: 12px; cursor: pointer;">
+            <div style="display: flex; align-items: center; gap: 8px; opacity: 0.9; user-select: none;">
+                <span class="hud-opt-icon" style="display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;flex-shrink:0;opacity:0.9;">${renderHudOptIcon(opt.key)}</span>
+                <span>${opt.label}</span>
+            </div>
+            <label class="switch" style="width: 28px; height: 16px; margin: 0; flex-shrink: 0; cursor: pointer;">
+                <input type="checkbox" data-key="${opt.key}" ${checked ? 'checked' : ''} style="margin: 0; cursor: pointer;">
+                <span class="slider" style="border-radius: 16px;"></span>
+            </label>
+        </div>`;
+    };
+
+    const sectionHeader = (text: string) => `<div style="font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.5px; opacity: 0.6; padding: 2px 6px;">${text}</div>`;
+
+    container.innerHTML = `
+        ${sectionHeader('Tools')}
+        ${WIZARD_HUB_TOOLS.map(renderRow).join('')}
+        <div style="height: 1px; background: var(--vscode-menu-separatorBackground); margin: 4px 0;"></div>
+        ${sectionHeader('Protocols')}
+        ${WIZARD_HUB_PROTOCOLS.map(renderRow).join('')}
+    `;
+
+    // Whole-row click toggles the checkbox (same UX as the HUD hub).
+    container.querySelectorAll('.wizard-hub-row').forEach((row: any) => {
+        row.onclick = (e: MouseEvent) => {
+            const target = e.target as HTMLElement;
+            if (target.tagName === 'INPUT') return;
+            e.preventDefault();
+            e.stopPropagation();
+            const cb = row.querySelector('input[type="checkbox"]') as HTMLInputElement;
+            if (cb) {
+                cb.checked = !cb.checked;
+                cb.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+        };
+    });
+
+    container.querySelectorAll('input[type="checkbox"]').forEach((cb: any) => {
+        cb.onchange = (e: Event) => {
+            e.stopPropagation();
+            const key = cb.dataset.key;
+            wizardHubDraft[key] = cb.checked;
+            // Switching Sparse Mode in the wizard immediately reflects files-UI visibility.
+            if (key === 'sparseMode') {
+                if (state.capabilities) (state.capabilities as any).sparseMode = cb.checked;
+                applyWizardSparseModeVisibility();
+            }
+        };
+    });
+}
+(window as any).populateWizardHubOptions = populateWizardHubOptions;
+(window as any).wizardHubDraft = wizardHubDraft;
+
+// Sparse Mode omits preloaded tree/files, so file-selection UI is hidden in the wizard.
+export function applyWizardSparseModeVisibility() {
+    const sparse = state.capabilities?.sparseMode === true;
+    const filesTabBtn = document.getElementById('wizard-tab-files-btn');
+    const filesTabContent = document.getElementById('tab-wizard-files');
+    const contextBar = document.getElementById('wizard-context-bar-container');
+    if (filesTabBtn) filesTabBtn.style.display = sparse ? 'none' : '';
+    if (filesTabContent) filesTabContent.style.display = sparse ? 'none' : '';
+    if (contextBar) contextBar.style.display = sparse ? 'none' : '';
+    // If the currently-active tab was Files, fall back to Prompt.
+    if (sparse) {
+        const activeTab = document.querySelector('.wizard-tab-btn.active') as HTMLElement | null;
+        if (activeTab && activeTab.dataset.tab === 'tab-wizard-files') {
+            document.querySelectorAll('.wizard-tab-btn').forEach(b => b.classList.remove('active'));
+            document.querySelectorAll('.wizard-tab-content').forEach(c => c.classList.remove('active'));
+            document.querySelector('.wizard-tab-btn[data-tab="tab-wizard-prompt"]')?.classList.add('active');
+            document.getElementById('tab-wizard-prompt')?.classList.add('active');
+        }
+    }
+}
+(window as any).applyWizardSparseModeVisibility = applyWizardSparseModeVisibility;
+
 export function openNewDiscussionWizard(
     selections: (string | { name: string; fileName: string; fileCount?: number })[] = [],
     initialFiles?: any[],
@@ -6915,6 +7062,12 @@ export function openNewDiscussionWizard(
     if (wizardEffortSelect) {
         wizardEffortSelect.value = state.capabilities?.reasoningEffort || 'low';
     }
+
+    // 5.6 Populate Tools & Protocols tab (mirrors HUD options hub; defaults from last saved params)
+    populateWizardHubOptions();
+
+    // 5.7 In Sparse Mode, file/tree preloading is irrelevant — hide file selection UI
+    applyWizardSparseModeVisibility();
 
 
 

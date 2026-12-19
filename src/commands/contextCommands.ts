@@ -323,10 +323,9 @@ export function registerContextCommands(context: vscode.ExtensionContext, servic
         if (!discussion.capabilities) {
             discussion.capabilities = services.discussionManager.getLastCapabilities();
         }
-
-        // Apply muting
-        discussion.capabilities.useLibrarian = false;
+// Apply muting
         discussion.capabilities.mutedFiles = filesToMute;
+
 
         await services.discussionManager.saveDiscussion(discussion);
 

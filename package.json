@@ -2,7 +2,7 @@
   "name": "lollms-vs-coder",
   "displayName": "%displayName%",
   "description": "%description%",
-  "version": "1.1.51",
+  "version": "1.1.57",
   "publisher": "parisneo",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -1624,13 +1624,13 @@
         },
         "lollmsVsCoder.contextGovernorThreshold": {
           "type": "number",
-          "default": 95,
+          "default": 50,
           "description": "Default context filling percentage (10-99%) that triggers automatic context compaction."
         },
         "lollmsVsCoder.contextGovernorTargetThreshold": {
           "type": "number",
-          "default": 70,
-          "description": "Target context percentage (10-90%) to reduce down to once compaction is triggered."
+          "default": 35,
+          "description": "Target context percentage (10-90%, must be below the trigger) to reduce down to once compaction is triggered. Defaults to 35%."
         },
         "lollmsVsCoder.doctrineScoutingRounds": {
           "type": "number",

@@ -5,6 +5,9 @@ export function renderDynamicMessage(messageId: string, rawContent: any, isFinal
     const safeMessageId = String(messageId || '');
     if (!safeMessageId) return;
 
+    // The <user_message_reformulation> block is rendered as a styled card by reformulationPlugin
+    // inside renderMessageContent; do NOT strip it here.
+
     const wrapper = document.querySelector(`.message-wrapper[data-message-id='${safeMessageId}']`) as HTMLElement;
     if (!wrapper) return;
 

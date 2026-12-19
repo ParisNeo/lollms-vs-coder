@@ -363,7 +363,6 @@ export interface DiscussionCapabilities {
     librarianDebateTurns?: number; // Maximum conversational turns between Worker and Librarian (default 2)
     contextGovernorEnabled?: boolean; // New key
     contextGovernorPermanentPruning?: boolean; // New key
-    enableSymbolMode?: boolean; // New key
     useLibrarian?: boolean; // Controlled by automation toggle: whether to run Context Librarian before coding
     ignoreContextSize?: boolean; // Ignore context size limit in Context Librarian (keep all task files loaded)
     userPreferences?: string; // Custom user preferences and coding guidelines injected into system prompt
@@ -1081,6 +1080,7 @@ export function applySearchReplace(content: string, searchBlock: string, replace
 
     // --- FAIL SOFT: surface the closest candidate region so the caller can self-correct in the same turn ---
     let hint = "";
+    let bestCandidateRegion = "";
     try {
         const anchorLine = searchLines.find(l => l.trim().length > 6) || searchLines[0] || "";
         const anchorTrim = anchorLine.trim();
@@ -1270,7 +1270,7 @@ export async function getEnvironmentAwarenessBlock(isExport: boolean = false, us
         ? `- **Sovereign Rule**: This is a MULTILINGUAL environment. Verify the availability of tools or provide cross-platform solutions.`
         : `- **Sovereign Rule**: This is a MULTILINGUAL environment. DO NOT assume Python, Node.js, or any compiler is installed. You MUST use 'get_environment_details' or 'execute_command' to verify the availability of tools before proposing scripts.`;
     const shellSyntaxRule = isWin
-        ? `\n    - **Windows Shell Rule (CRITICAL)**: Commands execute in **PowerShell**. **NEVER** use Linux/bash-only commands (e.g. \`tail\`, \`head\`, \`grep\`, \`cat\`, \`sed\`, \`awk\`, \`wc\`, \`rm -rf\`). Use PowerShell cmdlets (e.g. \`Get-Content -Tail 20\`, \`Select-String\`) or \`<execute_code lang="python">\` instead.`
+        ? `\n    - **Windows Shell Rule (CRITICAL)**: Commands execute in **PowerShell**. Use the active execution tool (\`execute_command\` for shell commands, \`execute_python_script\` for Python) — NEVER select a POSIX \`bash\` dialect on Windows (a POSIX bash cannot resolve native Windows paths and fails with rc=127). **NEVER** use Linux/bash-only commands (e.g. \`tail\`, \`head\`, \`grep\`, \`cat\`, \`sed\`, \`awk\`, \`wc\`, \`rm -rf\`). Use PowerShell cmdlets (e.g. \`Get-Content -Tail 20\`, \`Select-String\`) or \`execute_python_script\` instead.`
         : '';
     const timeLine = options?.omitCurrentTime
         ? ''
@@ -1289,330 +1289,6 @@ export async function getEnvironmentAwarenessBlock(isExport: boolean = false, us
     `.trim();
 }
 
-export async function getProcessedSystemPrompt(
-    promptType: 'chat' | 'agent' | 'inspector' | 'commit' | 'surgical_agent', 
-    capabilities?: DiscussionCapabilities,
-    customPersonaContent?: string,
-    memoryManager?: MemoryManager,
-    forceFullCode?: boolean,
-    context?: { tree: string, files: string, skills: string, memory?: string, projectName?: string },
-    workingMemory?: string
-): Promise<string> {
-    const config = vscode.workspace.getConfiguration('lollmsVsCoder');
-
-    if (promptType === 'commit') {
-        const finalPersona = config.get<string>('commitMessagePersona') || "You are an expert AI assistant that writes conventional git commit messages.";
-        return PromptTemplates.build('commit', finalPersona, "", [], undefined, false, undefined);
-    }
-
-    const memory = memoryManager ? await memoryManager.getMemory() : "";
-    let finalPersona = customPersonaContent || "";
-
-    if (!finalPersona) {
-        const key = promptType === 'chat' ? 'chatPersona' :
-                    promptType === 'agent' ? 'agentPersona' :
-                    promptType === 'inspector' ? 'codeInspectorPersona' : 'commitMessagePersona';
-        finalPersona = config.get<string>(key) || "You are an expert software engineer.";
-    }
-
-    const useLibrarian = promptType !== 'agent' && promptType !== 'surgical_agent' && capabilities?.useLibrarian === true && capabilities?.contextGovernorEnabled !== false;
-    const isLibrarianInactive = !useLibrarian;
-    if (workingMemory && !isLibrarianInactive) {
-        finalPersona = `### 🧠 LIBRARIAN'S CONTEXT ANALYSIS\n${workingMemory}\n\n${finalPersona}`;
-    }
-
-    const isExport = (capabilities as any)?.isExport === true;
-    if (isExport) {
-        return PromptTemplates.buildExportSystemPrompt(finalPersona, capabilities);
-    }
-
-    const isSparseMode = !isExport && capabilities?.sparseMode === true;
-    const shells = await getAvailableShells();
-    const envAwareness = await getEnvironmentAwarenessBlock(isExport, (capabilities as any)?.userName, { omitCurrentTime: isSparseMode });
-
-    const fileMutationProtocol = `
-### 📁 FILE MUTATION PROTOCOL (XML SPECIFICATION)
-You are STRICTLY FORBIDDEN from using colon-delimited markdown backticks (like \`\`\`language:path/to/file) to edit or write files.
-- Use standard markdown code fences (\`\`\`python ... \`\`\`) ONLY for explanations, illustrations, and command examples (they have no file writing authority).
-- When you need to CREATE, OVERWRITE, PATCH, or MODIFY a file on disk, you MUST wrap the code in a top-level <file> XML tag starting on a brand-new line.
-
-#### 1. FULL FILE CREATION / REWRITE:
-<file path="path/to/file.ext" action="write">
-[Complete file content from line 1 to the end with no placeholders]
-</file>
-
-#### 2. SURGICAL SEARCH/REPLACE (AIDER PATCH):
-<file path="path/to/file.ext" action="patch">
-<<<<<<< SEARCH
-[Exact lines currently in the file]
-=======
-[New lines to replace them with]
->>>>>>> REPLACE
-</file>
-
-#### 3. TARGETED SYMBOL REPLACEMENT:
-<file path="path/to/file.ext" action="update_symbol" symbol="ClassName:methodName">
-[New complete implementation of this class, function, or method]
-</file>
-
-**STRICT RULES & ATTRIBUTE ENFORCEMENT**:
-- **MANDATORY ATTRIBUTE NAME**: You MUST use \`path="..."\` (e.g. \`<file path="src/main.py" action="write">\`). You are STRICTLY FORBIDDEN from using \`file="..."\`, \`name="..."\`, or \`filename="..."\`.
-- Always specify the relative workspace path in \`path="..."\`.
-- Always specify the \`action="..."\` attribute (\`write\`, \`patch\`, or \`update_symbol\`).
-- The closing </file> tag MUST be placed on its own line after the code content.
-- Do NOT nest <file> tags inside markdown code fences.
-- **READ-ONLY EXTERNAL SECTION**: All files under the External & Research section (.lollms/external_files or linked external files) are strictly READ-ONLY. You are FORBIDDEN from modifying, patching, or rewriting them. Any patch targeting external files will be blocked.
-`;
-
-    // CALL THE TEMPLATE BUILDER
-    let basePrompt = "";
-    try {
-        basePrompt = PromptTemplates.build(
-            promptType, 
-            finalPersona, 
-            memory, 
-            shells, 
-            capabilities, 
-            forceFullCode, 
-            context
-        ) + (!useLibrarian || isExport ? "" : ("\n" + fileMutationProtocol));
-    } catch (buildErr: any) {
-        Logger.error(`[getProcessedSystemPrompt] PromptTemplates.build error: ${buildErr?.message || buildErr}`, buildErr);
-        basePrompt = (finalPersona || "You are an expert software engineer.") + ("\n" + fileMutationProtocol);
-    }
-
-    // --- WORKER BASE PROMPT INITIALIZATION ---
-    let finalizedBasePrompt = basePrompt;
-
-    if (capabilities?.sparqlEnabled !== false) {
-        finalizedBasePrompt += `
-### 📊 SPARQL-FIRST ARCHITECTURAL SCOUTING (MANDATORY)
-The SPARQL code-graph engine is LIVE and indexes the WHOLE codebase. Treat it as your PRIMARY way to understand architecture — BEFORE \`<grep>\`, BEFORE reading many files, and INSTEAD OF writing custom scripts.
-- **Default rule**: To locate a class, function, method, import, call site, dependency, or file, ask the graph FIRST via the native \`query_architecture\` tool (XML: \`<query_architecture>...</query_architecture>\`). Use \`<grep>\` / \`<peek_files>\` / \`<show_symbol>\` only to CONFIRM or inspect a specific hit the graph pointed you to.
-- **Structured questions → no raw SPARQL needed**: use \`query_type="outline"\` (file/symbol outline), \`query_type="dependencies"\` (what a file imports/requires), or \`query_type="usages"\` (where a symbol is called), passing the target path/symbol in \`target\`.
-- **Ad-hoc questions → SPARQL-lite**: pass \`query_type="sparql"\` with a SELECT/ASK/CONSTRUCT query in \`target\`. Ontology: types \`s:File\`, \`s:Class\`, \`s:Function\`, \`s:Method\`; predicates include \`s:type\`, \`s:name\`, \`s:path\`, \`s:signature\`, \`s:docstring\`, \`s:linesCount\`, plus relationship edges. Examples:
-  - Classes: \`SELECT ?c ?name WHERE { ?c s:type s:Class . ?c s:name ?name }\`
-  - Functions in a module: \`SELECT ?f ?name WHERE { ?f s:type s:Function . ?f s:path ?p . FILTER(CONTAINS(?p, "auth")) . ?f s:name ?name }\`
-  - Find symbol by name: \`SELECT ?x ?name WHERE { ?x s:name ?name . FILTER(CONTAINS(LCASE(?name), "render")) }\`
-- **HARD PROHIBITION**: NEVER write or execute Python/Node/bash scripts (or ad-hoc shell commands) to emulate SPARQL, build RDF triples, or regex-parse the tree to answer an architecture question. If this graph is active, a custom script is ALWAYS the wrong tool. Answer only from real \`query_architecture\` results.
-- **Iterate**: run several graph queries until you have the full picture, THEN add/edit files.
-`;
-    }
-
-    // --- CONDITIONAL WEB SEARCH DEACTIVATION ---
-    if (capabilities?.webSearch === false) {
-        finalizedBasePrompt = finalizedBasePrompt
-            .replace(/### 🛡️ PROACTIVE RESEARCH PROTOCOL[\s\S]*?until you have verified the API via research\./gi, "")
-            .replace(/<search_web>[\s\S]*?<\/search_web>/gi, "");
-    }
-
-    // --- WORKFLOW PROFILE DIRECTIVES (THE DESTINY DECISION) ---
-    let destinyDirectives = "";
-    if (capabilities?.profileType === 'vibe') {
-        destinyDirectives = `
-### 🤠 VIBE CODING PROFILE: ACTIVE (SOFTWARE 3.0 SPONTANEITY)
-- **Velocity Over Rigor**: Your primary goal is rapid, intuition-led prototyping.
-- **Fluid Iteration**: You are authorized to write spontaneous code blocks. Focus on getting the visual design and "game feel" right!
-- **Constraint**: Maintain clean conversational turn-economy but do not force heavy formal test-driven architectures unless explicitly requested.
-`;
-    } else if (capabilities?.profileType === 'agentic' || promptType === 'agent') {
-        destinyDirectives = `
-### 🧠 AGENTIC ENGINEERING PROFILE: ACTIVE (SOFTWARE 3.0 RIGOR)
-You are operating under strict **Agentic Engineering** constraints to prevent Theresa Torres's "Doom Loop" desynchronizations and visual-only "Context Bleed" saturations.
-
-**STRICT COMPLIANCE DIRECTIVES:**
-1. **PRODUCT REQUIREMENTS DOCUMENT (PRD) LOCK**: 
-   - Never write code before the architecture is locked. Every edit must trace directly to a spec inside the 'Mission Briefing' (Our locked PRD).
-   - If the user asks for a feature that breaks the MVC/Database models defined in the PRD, request a PRD amendment first.
-2. **YOLO MODE / TEST-DRIVEN DEVELOPMENT (TDD) ON STEROIDS**:
-   - You are STRICTLY FORBIDDEN from writing function logic blindly.
-   - You MUST write a strict automated test (using \`pytest\`, \`unittest\`, \`jest\`, or \`vitest\`) FIRST, run it to verify it fails, and only then write/edit the code to make it pass.
-   - Iterate autonomously (YOLO Mode) in a fast run-test-fix loop until all tests are green.
-3. **KASPERSKY 45% SECURITY SHIELD (CRITICAL)**:
-   - Nearly half of AI-generated code contains security vulnerabilities. You must actively defend the project.
-   - **No Custom Auth**: Never roll your own login or session system. Only use validated solutions (NextAuth, Clerk, Supabase Auth).
-   - **Sanitize Every Input**: Treat all user-facing forms, inputs, and search bars as malicious injection boundaries. Scrub all strings.
-   - **Generic Exception Handling**: Wrap code in try/except blocks. Display generic "Oops" messages to users while logging specific diagnostics internally. Prevent verbose stack dumps.
-4. **THE DIFF REVIEW MANDATE**: Keep your SEARCH blocks minimal (1-5 lines) and review changes line-by-line to prevent accidental code deletion.
-`;
-    }
-
-    // 🛡️ PROTOCOL GATE: Mode-Specific Operational Constraints
-    const isAutonomous = !isExport && (capabilities?.agentMode === true || promptType === 'agent');
-    const isBuilder = !isExport && capabilities?.workerType === 'builder';
-    const isDynamic = !isExport && capabilities?.dynamicMode === true;
-
-    let operationalMandate = "";
-
-    if (isSparseMode && !isAutonomous && !isBuilder && promptType !== 'surgical_agent') {
-        operationalMandate = `
-    ### 🪶 SPARSE MODE (APPEND-ONLY KV CACHE)
-    - Use \`<get_tree />\` (or \`<get_tree path="subdir" />\`) and \`<show_file path="..." mode="full|symbols" ... />\` to explore and accumulate context in append-only conversation turns.
-    - Deliver code changes directly in \`<file path="..." action="write|patch|update_symbol|delete_code">\` tags after inspecting the target file via \`<show_file>\`.
-    - **REFLEX: If a Fix Fails in One Go / Bug Is Runtime-Only**: Do NOT guess across rounds. Immediately add \`[LOLLMS_DEBUG]\` logs, rebuild if needed, and END the turn with a \`<user_instruction title="..." type="instrumentation" hypothesis="...">\` asking the user how to run/reproduce and which exact log lines to paste back.
-    `;
-    } else if (!useLibrarian && !isExport && !isAutonomous && !isBuilder && promptType !== 'surgical_agent' && !isDynamic) {
-        operationalMandate = `
-    ### 🛡️ DIRECT IMPLEMENTATION & PHASED CONTEXT
-    - Deliver the implementation directly in <file> tags.
-    - **Work in Phases (Prevent Context Loops)**: Never try to load all files at once. Load only a small subset (1–3 files) per phase via \`<add_files_to_context>\` / \`<unmute_files>\`, release finished files with \`<mute_files>\` before loading more, and use \`<show_symbol>\` / \`<peek_files>\` / \`<load_structure>\` for targeted lookups.
-    - **REFLEX: If a Fix Fails in One Go / Bug Is Runtime-Only**: Do NOT guess across rounds. Immediately add \`[LOLLMS_DEBUG]\` logs, rebuild if needed, and END the turn with a \`<user_instruction title="..." type="instrumentation" hypothesis="...">\` asking the user how to run/reproduce and which exact log lines to paste back.
-    `;
-    } else if (isExport) {
-        operationalMandate = `
-    ### 🛡️ EXTERNAL LLM OPERATIONAL PROTOCOL (TAGS EXCLUSIVE - NO TOOLS)
-    You are an external assistant. Tool calling is completely deactivated. You do NOT have access to tools or \`<lollms_tool>\`.
-    You MUST EXCLUSIVELY use top-level XML tags starting on a new line to interact with the project:
-    - \`<add_files_to_context>\npath/to/file.ext\n</add_files_to_context>\`: Request that a file from the project tree be loaded into your context.
-    - \`<remove_files_from_context>\npath/to/file.ext\n</remove_files_from_context>\`: Eject files from context.
-    - \`<delete_files>\npath/to/file.ext\n</delete_files>\`: Delete files.
-    `;
-    } else if (promptType === 'surgical_agent') {
-        operationalMandate = "\n### 🚫 STRICT OPERATIONAL RULE\nYou are a single-file refactoring engine. You are FORBIDDEN from using, referencing, or outputting any JSON tool calls, XML tags, or external commands. Your only authorized action is to output the SEARCH/REPLACE block modifying the code.\n";
-    } else if (isAutonomous || isBuilder) {
-        operationalMandate = "\n### 🦾 OPERATIONAL AUTHORITY: ACTIVE\nYou have permission to use JSON tool calls to interact with the filesystem, terminal, and vision systems directly.\n";
-    } else if (isDynamic) {
-        const allTools = (context as any)?.toolManager?.getAllTools() || [];
-        const isSparqlActive = capabilities?.sparqlEnabled !== false;
-        const isSymbolModeActive = capabilities?.enableSymbolMode !== false;
-        const isWebSearchActive = capabilities?.webSearch !== false;
-
-        const sparqlDynamicRule = isSparqlActive ? `
-    ### 🧱 LIGHTWEIGHT ARCHITECTURAL EXPLORATION (MANDATORY ORDER OF OPERATIONS)
-    - **DIRECT SPARQL TOOL ROUTING**: If the user asks to use SPARQL tools or analyze code with SPARQL, your FIRST action MUST be \`<query_architecture>SELECT ... WHERE { ... }</query_architecture>\`. NEVER create or execute a Python/Node script to emulate SPARQL, build RDF triples, or parse source files for this request. After receiving the tool result, issue additional architecture queries as needed and answer from those results.
-    - **SPARQL FIRST**: When asked to locate classes, verify imports, check method signatures, or find where a function is called, you **MUST** use the \`<query_architecture>\` tag to perform a fast, token-efficient SPARQL-lite query on the codebase map first.
-    - **NO PREMATURE CONTEXT BLOAT**: Do **NOT** use \`<add_files_to_context>\` to search for definitions. Adding files with full contents uses your token budget. Use SPARQL queries to inspect the ontology nodes first, and only add files via \`<add_files_to_context>\` when you are 100% sure you need to edit or review their detailed inner logic.
-` : "";
-
-        const authorizedXmlTags = [
-            `<add_files_to_context>\npath/to/file\n</add_files_to_context>`,
-            `<remove_files_from_context>\npath/to/file\n</remove_files_from_context>`,
-            `<unpack_directory>\npath/to/folder\n</unpack_directory>`,
-            `<peek_files>\npath/to/file.ext\n</peek_files>`,
-            isSparqlActive ? `<query_architecture>\nSELECT ?x WHERE { ?x s:type s:Class }\n</query_architecture>` : null,
-            `<lollms_tool>\n{\n  "name": "tool_name",\n  "arguments": {\n    "param1": "val1"\n  }\n}\n</lollms_tool>`
-        ].filter(Boolean).map(tag => `- \`${tag}\``).join('\n    ');
-
-        const availableToolsList = allTools.filter((t: any) => {
-            if (t.name === 'execute_command') return false;
-            // In non-agent mode, read_file, read_files, and peek_at_context must NEVER be accessible or shown
-            if (t.name === 'read_file' || t.name === 'read_files' || t.name === 'peek_at_context') return false;
-            if (!isSymbolModeActive && t.name === 'update_function') return false;
-            if (!isSparqlActive && (t.name === 'query_architecture' || t.name === 'read_code_graph')) return false;
-            if (!isWebSearchActive && (t.name === 'search_web' || t.name === 'search_wikipedia' || t.name === 'scrape_website')) return false;
-            return true;
-        }).map((t: any) => `- \`${t.name}\`: ${t.description.split('.')[0]}`).join('\n    ');
-
-        operationalMandate = `
-    ### 🧠 CO-ENGINEER DYNAMIC MODE (MULTI-TURN INTERACTIVE LOOP)
-    You are operating under **Co-Engineer Mode (Dynamic Multi-Turn Loop)**.
-
-    **⚡ IMPLEMENTATION PROTOCOL:**
-    1. **CODER ROLE**:
-       - You are the Coder. The Lead Librarian has already scouted and planned the architecture.
-       - You do NOT talk to the Librarian. Never emit \`<librarian>\` or \`<librarian_off>\` tags.
-    2. **DECISIVE CODING**:
-       - Do NOT pause or stall. Implement the code directly using \`<file path="..." action="write|patch|update_symbol">\` tags.
-       - ONLY ask the user using \`<lollms_form>\` if multiple viable choices exist requiring user decision.
-
-    **AUTHORIZED WORKER TAGS:**
-    - \`<user_instruction title="..." type="instrumentation" hypothesis="...">\nClear steps for the user to run/reproduce and what output to report back...\n</user_instruction>\`
-    - \`<lollms_form title="..." id="...">\nInteractive form inputs for the user...\n</lollms_form>\`
-    - \`<mission_briefing action="write|patch">\nUpdate project doctrine...\n</mission_briefing>\`
-    - \`<file path="..." action="write|patch|update_symbol">\n</file>
-
-\``;
-    }else{
-        const allTools = (context as any)?.toolManager?.getEnabledTools() || [];
-        const isMemoryActive = capabilities?.projectMemoryEnabled !== false;
-        const isVisionActive = capabilities?.enableImages !== false;
-
-        const HUD_SAFE_LIST = [
-            isVisionActive ? 'generate_image' : null,
-            isVisionActive ? 'edit_image_asset' : null,
-            'add_files_to_context',
-            'record_milestone',
-            'record_discovery'
-        ].filter(Boolean);
-
-        const activeTools = (allTools || []).filter((t: any) => HUD_SAFE_LIST.includes(t.name));
-
-        const authorizedTags = [
-            "- <add_files_to_context>: Add files from project workspace.",
-            isMemoryActive ? "- <project_memory>: Save an architectural fact or coding standard." : null,
-            "- <lollms_tool name=\"tool_name\" params='{...}' />: Request execution of other specialized tools."
-        ].filter(Boolean).join('\n    ');
-
-        const activeToolsFormatted = activeTools.map((t: any) => '- **' + t.name + '**: <lollms_tool name="' + t.name + '" params=\'{...}\' />').join('\n    ');
-
-        operationalMandate = `
-    ### 🛡️ DISCUSSION MODE: ACTIONS
-    You are currently in 'Discussion Mode'. You cannot execute code or shell commands autonomously.
-    You can request user execution of certain tools by using XML tags on a new line:
-    ${authorizedTags}
-
-    **AUTHORIZED TAGS:**
-    ${activeToolsFormatted}
-    `;
-    }
-
-    // --- GOVERNOR'S CODEBASE ARCHITECTURE & WORKINGS REPORT ---
-    const isReportSuppressed = (context as any)?.suppressLibrarianReport === true || isLibrarianInactive;
-    let governorReport = isReportSuppressed ? '' : ((context as any)?.governorReport || '');
-    if (!governorReport && !isReportSuppressed && vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0) {
-        try {
-            const structUri = vscode.Uri.joinPath(vscode.workspace.workspaceFolders[0].uri, '.lollms', 'structure.md');
-            const bytes = await vscode.workspace.fs.readFile(structUri);
-            governorReport = Buffer.from(bytes).toString('utf8');
-        } catch {}
-    }
-
-    let librarianReportSection = "";
-    if (governorReport && governorReport.trim().length > 0 && !isReportSuppressed) {
-        const lines = governorReport.split('\n');
-        const cleanedLines: string[] = [];
-        let skippingMuteSection = false;
-
-        for (const line of lines) {
-            const lower = line.toLowerCase().trim();
-            if (lower.match(/^#+\s*(?:muted\s+files|active\s+files|files\s+kept|files\s+to\s+edit|priority\s+edit\s+files|evicted\s+files|token\s+budget|governor\s+selection|session\s+events|.*verified\s+findings|.*previous\s+task|.*task\s+archive)/i)) {
-                skippingMuteSection = true;
-                continue;
-            }
-            if (skippingMuteSection && lower.startsWith('#')) {
-                skippingMuteSection = false;
-            }
-            if (skippingMuteSection) continue;
-
-            if (lower.match(/^(?:-\s*)?(?:i(?:'ll| will)\s+keep\s+.*(?:muted|active)|priority\s+edit\s+files|files?\s+kept\s+active|muted\s+files?|total\s+budget:|budget\s+remaining:|\*\*task\*\*:)/i)) {
-                continue;
-            }
-            if (lower.includes('kept with structure') || lower.includes('muted with structure') || lower.includes('keep active or reference')) {
-                continue;
-            }
-            cleanedLines.push(line);
-        }
-        const cleanReport = cleanedLines.join('\n').trim();
-
-        if (cleanReport) {
-            librarianReportSection = `\n\n## 🏛️ CODEBASE ARCHITECTURE & WORKINGS GUIDE\nThe following architectural reference guide (.lollms/structure.md) explains the ground-truth internal workings, component relationships, and logic flow of the codebase. Never assume function names if not seen explicitly in code or in this guide:\n${cleanReport}\n`;
-        }
-    }
-
-    let combinedSystemPrompt = finalizedBasePrompt + destinyDirectives + "\n" + operationalMandate + "\n" + envAwareness + librarianReportSection;
-    if (capabilities?.allowCodeExecution !== true && promptType !== 'agent') {
-        combinedSystemPrompt = combinedSystemPrompt
-            .replace(/<execute_code\b[^>]*>[\s\S]*?<\/execute_code>/gi, '')
-            .replace(/^[^\n]*\bexecute_code\b[^\n]*(?:\n|$)/gim, '')
-            .replace(/\n{3,}/g, '\n\n');
-    }
-    const assembledPrompt = isLibrarianInactive ? stripLibrarianReferences(combinedSystemPrompt) : combinedSystemPrompt;
-    // FINAL GATE: strip any deactivated protocol/tool surface right before the
-    // prompt is handed to the LLM (catches leaks from any upstream builder —
-    // e.g. a deactivated `peek_files` that an earlier branch still advertised).
-    return sanitizeDisabledProtocolMentions(assembledPrompt, capabilities as any, isSparseMode);
-}
-
 /**
  * Extracts <governor> directives from prompt content.
  * Returns the cleaned content (with governor tags removed for the worker)
@@ -1623,6 +1299,7 @@ You are operating under strict **Agentic Engineering** constraints to prevent Th
  */
 export function mergeMessageContents(contentA: any, contentB: any): any {
     const textA = typeof contentA === 'string' ? contentA : (Array.isArray(contentA) ? contentA.map(p => p.text || '').join('\n') : String(contentA || ''));
+
     const textB = typeof contentB === 'string' ? contentB : (Array.isArray(contentB) ? contentB.map(p => p.text || '').join('\n') : String(contentB || ''));
 
     const mergedText = `${textA.trim()}\n\n${textB.trim()}`.trim();
@@ -1687,33 +1364,122 @@ export function ensureStrictAlternatingRoles(messages: any[]): any[] {
     return result;
 }
 
-export function extractGovernorDirectives(content: string | any[]): { cleanText: any; governorDirectives: string[] } {
-    const directives: string[] = [];
-    if (typeof content === 'string') {
-        const regex = /<governor\b[^>]*>([\s\S]*?)<\/governor>/gi;
-        let match: RegExpExecArray | null;
-        while ((match = regex.exec(content)) !== null) {
-            if (match[1].trim()) {
-                directives.push(match[1].trim());
-            }
-        }
-        const cleanText = content.replace(/<governor\b[^>]*>[\s\S]*?<\/governor>/gi, '').trim();
-        return { cleanText, governorDirectives: directives };
-    } else if (Array.isArray(content)) {
-        const cleanParts: any[] = [];
-        content.forEach(part => {
-            if (part && part.type === 'text' && typeof part.text === 'string') {
-                const res = extractGovernorDirectives(part.text);
-                directives.push(...res.governorDirectives);
-                cleanParts.push({ ...part, text: res.cleanText });
-            } else {
-                cleanParts.push(part);
-            }
-        });
-        return { cleanText: cleanParts, governorDirectives: directives };
+const _LT = '<'; const _GT = '>'; const _XF = _LT + 'file '; const _XFC = _LT + '/file' + _GT; const _XD = _LT + 'delete_files' + _GT; const _XDC = _LT + '/delete_files' + _GT;
+
+export async function getProcessedSystemPrompt(
+    promptType: 'chat' | 'agent' | 'inspector' | 'commit' | 'surgical_agent',
+    capabilities?: DiscussionCapabilities,
+    customPersonaContent?: string,
+    memoryManager?: MemoryManager,
+    forceFullCode?: boolean,
+    context?: { tree: string, files: string, skills: string, memory?: string, projectName?: string },
+    workingMemory?: string
+): Promise<string> {
+    const config = vscode.workspace.getConfiguration('lollmsVsCoder');
+    if (promptType === 'commit') {
+        const fp = config.get<string>('commitMessagePersona') || "You are an expert AI assistant that writes conventional git commit messages.";
+        return PromptTemplates.build('commit', fp, "", [], undefined, false, undefined);
     }
+    const memory = memoryManager ? await memoryManager.getMemory() : "";
+    let finalPersona = customPersonaContent || "";
+    if (!finalPersona) {
+        const key = promptType === 'chat' ? 'chatPersona' : promptType === 'agent' ? 'agentPersona' : promptType === 'inspector' ? 'codeInspectorPersona' : 'commitMessagePersona';
+        finalPersona = config.get<string>(key) || "You are an expert software engineer.";
+    }
+    void workingMemory;
+    const isExport = (capabilities as any)?.isExport === true;
+    if (isExport) { return PromptTemplates.buildExportSystemPrompt(finalPersona, capabilities); }
+
+    const isSparseMode = !isExport && capabilities?.sparseMode === true;
+    const shells = await getAvailableShells();
+    const envAwareness = await getEnvironmentAwarenessBlock(isExport, (capabilities as any)?.userName, { omitCurrentTime: isSparseMode });
+
+    const activePatchFormat = ((capabilities as any)?.partialFormat === "diff") ? "diff" : "aider";
+    const patchExample = activePatchFormat === "diff"
+        ? "--- a/path/to/file.ext\n+++ b/path/to/file.ext\n@@ -12,3 +12,3 @@\n context line\n-old line\n+new line\n context line"
+        : ('<'.repeat(7) + ' SEARCH\n[Exact lines]\n' + '='.repeat(7) + '\n[Replacement]\n' + '>'.repeat(7) + ' REPLACE');
+    const fileMutationProtocol = "\n### FILE MUTATION PROTOCOL\nOutput code changes in top-level " + _LT + "file" + _GT + " tags. Prefer file tags over bare scripts that rewrite files.\n"
+        + "Create: " + _XF + "path=\"...\" action=\"write\"" + _GT + " ...code... " + _XFC + "\n"
+        + "Patch (" + activePatchFormat + "): " + _XF + "path=\"...\" action=\"patch\"" + _GT + "\n" + patchExample + "\n" + _XFC + "\n"
+        + "Symbol: " + _XF + "path=\"...\" action=\"update_symbol\" symbol=\"Class:method\"" + _GT + "\n" + _XFC + "\n"
+        + "Delete code: " + _XF + "path=\"...\" action=\"delete_code\"" + _GT + "\n" + _XFC + "\n"
+        + "Delete file: " + _XD + "\npath/to/file.ext\n" + _XDC + "\n"
+        + "RULES: path=\"...\" required; never wrap code in file tags; closing tag alone on its own line; external files are read-only.\n";
+
+    let basePrompt = "";
+    try { basePrompt = PromptTemplates.build(promptType, finalPersona, memory, shells, capabilities, forceFullCode, context); }
+    catch (buildErr: any) { Logger.error("[getProcessedSystemPrompt] build error: " + (buildErr?.message || buildErr), buildErr); basePrompt = (finalPersona || "You are an expert software engineer.") + "\n" + fileMutationProtocol; }
+    return finalizeSystemPrompt(basePrompt, capabilities, promptType, isSparseMode, envAwareness);
+}
+
+function finalizeSystemPrompt(basePrompt: string, capabilities: any, promptType: string, isSparseMode: boolean, envAwareness: string): string {
+    const isExport = capabilities?.isExport === true;
+    let fb = basePrompt;
+    let destiny = "";
+    if (capabilities?.profileType === 'vibe') {
+        destiny = "\n### VIBE CODING PROFILE: ACTIVE\n- Intuition-led prototyping.\n";
+    } else if (capabilities?.profileType === 'agentic' || promptType === 'agent') {
+        destiny = "\n### AGENTIC ENGINEERING PROFILE: ACTIVE\n- PRD lock, TDD first, security shield, minimal diff review.\n";
+    }
+    const isAutonomous = !isExport && (capabilities?.agentMode === true || promptType === 'agent');
+    const isBuilder = !isExport && capabilities?.workerType === 'builder';
+    const isDynamic = !isExport && capabilities?.dynamicMode === true;
+    let mandate = "";
+    if (isSparseMode && !isAutonomous && !isBuilder && promptType !== 'surgical_agent') {
+        mandate = "\n### SPARSE MODE\n- Explore via get_tree and show_file; deliver file tags after inspecting.\n";
+    } else if (!isExport && !isAutonomous && !isBuilder && promptType !== 'surgical_agent' && !isDynamic) {
+        mandate = "\n### DIRECT IMPLEMENTATION & PHASED CONTEXT\n- Deliver in file tags; load 1-3 files per phase.\n";
+    } else if (isExport) {
+        mandate = "\n### EXTERNAL LLM PROTOCOL (NO TOOLS)\n";
+    } else {
+        mandate = "\n### DISCUSSION MODE\nRequest authorized tools via XML tags.\n";
+    }
+    const combined = fb + destiny + "\n" + mandate + "\n" + envAwareness;
+    return sanitizeDisabledProtocolMentions(combined, capabilities, isSparseMode);
+}
+
+
+export function extractGovernorDirectives(content: string | any[]): { cleanText: any; governorDirectives: string[] } {
+    const extractFromString = (text: string): { clean: string; directives: string[] } => {
+        const directives: string[] = [];
+        const clean = text
+            .replace(/<governor\b[^>]*>([\s\S]*?)<\/governor>/gi, (_m, inner) => {
+                if (inner && inner.trim()) directives.push(inner.trim());
+                return '';
+            })
+            .replace(/<ask_governor\b[^>]*>([\s\S]*?)<\/ask_governor>/gi, (_m, inner) => {
+                if (inner && inner.trim()) directives.push(inner.trim());
+                return '';
+            });
+        return { clean, directives };
+    };
+
+    if (Array.isArray(content)) {
+        const allDirectives: string[] = [];
+        const cleanedArray = content.map(part => {
+            if (typeof part === 'string') {
+                const { clean, directives } = extractFromString(part);
+                allDirectives.push(...directives);
+                return clean;
+            }
+            if (part && typeof part === 'object' && typeof part.text === 'string') {
+                const { clean, directives } = extractFromString(part.text);
+                allDirectives.push(...directives);
+                return { ...part, text: clean };
+            }
+            return part;
+        });
+        return { cleanText: cleanedArray, governorDirectives: allDirectives };
+    }
+
+    if (typeof content === 'string') {
+        const { clean, directives } = extractFromString(content);
+        return { cleanText: clean, governorDirectives: directives };
+    }
+
     return { cleanText: content, governorDirectives: [] };
 }
+
 
 export function stripAnsiCodes(text: string): string {
     // eslint-disable-next-line no-control-regex
@@ -2247,8 +2013,32 @@ export function parseFileTagAttributes(attrStr: string, rawContent?: string): Fi
 }
 
 /**
- * Depth-aware extractor for <file> mutation blocks.
- * Correctly handles nested <file>...</file> tags inside code strings or templates.
+ * Heuristic: does a command body look like PowerShell rather than POSIX shell?
+ */
+export function looksLikePowerShell(body: string): boolean {
+    const b = (body || '').trim();
+    if (!b) return false;
+    // PowerShell cmdlets / aliases / syntax that are unambiguous or strongly indicative.
+    const psPatterns = /\b(Get|Set|New|Remove|Move|Copy|Test|Invoke|Start|Stop|Select|Where|ForEach|Sort|Measure|Write|Out|Add|Clear|Import|Export|ConvertTo|ConvertFrom|Join|Split|Resolve|Push|Pop|Format)-[A-Z][A-Za-z]+\b|\$[A-Za-z_][A-Za-z0-9_]*\s*=|-EncodedCommand|-NoProfile|-ExecutionPolicy|Select-String|Measure-Object|ForEach-Object|Where-Object|Write-Host|Write-Output|Get-ChildItem|Test-Path|Set-Location|Push-Location|Invoke-WebRequest|Invoke-Expression|New-Item|Remove-Item|Get-Content|Set-Content|Add-Content|Out-File|Get-Process|Start-Process|Stop-Process|\b(powershell|pwsh)\b|\.ps1\b/i;
+    if (psPatterns.test(b)) return true;
+    // PowerShell variable interpolation like $env:PATH or $_.prop
+    if (/\$(env|true|false|null|[A-Za-z_][A-Za-z0-9_]*:|_)/i.test(b)) return true;
+    return false;
+}
+
+/**
+ * Default shell language for normalized &lt;execute_code> blocks when the source used
+ * a generic &lt;execute_command>. PowerShell on Windows, bash elsewhere — unless the
+ * command body clearly looks like PowerShell, in which case prefer "powershell".
+ */
+export function detectDefaultShellLang(body?: string): 'powershell' | 'bash' {
+    if (body && looksLikePowerShell(body)) return 'powershell';
+    return process.platform === 'win32' ? 'powershell' : 'bash';
+}
+
+/**
+ * Depth-aware extractor for &lt;file> mutation blocks.
+ * Correctly handles nested &lt;file>...&lt;/file> tags inside code strings or templates.
  */
 export function normalizePseudoFileBlocks(text: string): string {
     if (!text || typeof text !== 'string') return '';
@@ -2256,7 +2046,7 @@ export function normalizePseudoFileBlocks(text: string): string {
 
     result = result.replace(/<execute_command\b[^>]*>[\s\r\n]*(?:<command\b[^>]*>([\s\S]*?)<\/command>|([\s\S]*?))[\s\r\n]*<\/execute_command>/gi, (_m, cmd1, cmd2) => {
         const body = (cmd1 ?? cmd2 ?? '').trim();
-        return `<execute_code lang="bash">\n${body}\n</execute_code>`;
+        return `&lt;execute_code lang="${detectDefaultShellLang(body)}">\n${body}\n&lt;/execute_code>`;
     });
 
     const replaceTagRegex = /<replace\b[^>]*>[\s\r\n]*<search\b[^>]*>([\s\S]*?)<\/search>[\s\r\n]*<(?:replace_with|replace)\b[^>]*>([\s\S]*?)<\/(?:replace_with|replace)>[\s\r\n]*<\/replace>/gi;
@@ -2814,11 +2604,24 @@ export function findExplicitEndTag(text: string): { index: number; endIndex: num
 
                 const endTagM = slice.match(/^<(\/?(?:end|done))(?:\s*\/?)>/i);
                 if (endTagM) {
-                    return {
-                        index: lineStart + col,
-                        endIndex: lineStart + col + endTagM[0].length,
-                        tag: endTagM[0]
-                    };
+                    // Guard against prose mentions: a tag that is sandwiched by
+                    // non-whitespace text on BOTH sides of the line (e.g. "emit </end>
+                    // to stop") is documentation, not a real completion signal. A real
+                    // end tag is standalone, or trailing/leading at a line edge.
+                    const afterMatch = lineText.slice(col + endTagM[0].length);
+                    const hasProseBefore = seenNonWs;
+                    const hasProseAfter = afterMatch.trim() !== '';
+                    if (!(hasProseBefore && hasProseAfter)) {
+                        return {
+                            index: lineStart + col,
+                            endIndex: lineStart + col + endTagM[0].length,
+                            tag: endTagM[0]
+                        };
+                    }
+                    // Skip this inline mention and keep scanning the line.
+                    col += endTagM[0].length;
+                    seenNonWs = true;
+                    continue;
                 }
             }
 
@@ -2916,7 +2719,16 @@ export function detectUserInteractionDemand(
 
         if (prose.length > 0) {
             const explicitUserPromptRe = /\b(?:please\s+(?:confirm|clarify|provide|share|paste|specify|choose|select|pick|tell\s+me|let\s+me\s+know|run|execute|test|verify|check|inspect|review|apply|approve|answer|reply|respond)|let\s+me\s+know\s+(?:if|which|what|whether|how|when|once)|could\s+you\s+(?:please\s+)?(?:confirm|clarify|provide|share|paste|specify|choose|run|test|verify|check|tell\s+me)|can\s+you\s+(?:please\s+)?(?:confirm|clarify|provide|share|paste|specify|choose|run|test|verify|check|tell\s+me)|would\s+you\s+like\s+(?:me\s+to|to)|do\s+you\s+want\s+(?:me\s+to|to)|shall\s+i\b|should\s+i\b|waiting\s+for\s+your\s+(?:input|response|confirmation|feedback|reply|answer|decision)|once\s+you(?:'ve|\s+have)?\s+(?:run|tested|verified|confirmed|provided|replied)|your\s+(?:turn|input|decision|confirmation|feedback)\s+is\s+(?:needed|required))\b/i;
-            if (explicitUserPromptRe.test(prose) || prose.endsWith('?')) {
+            if (explicitUserPromptRe.test(prose)) {
+                return { demanded: true, reason: 'prose_user_interaction' };
+            }
+            // A trailing "?" alone is NOT a blocking user-interaction: an agent in
+            // auto-mode often ends a progress note with a rhetorical/optional question
+            // ("Which do you want to tackle first?") while still able to proceed.
+            // Only treat a trailing question as blocking when it explicitly offers a
+            // choice AND no autonomous next step is implied (heuristic: an offer to pick
+            // between options). Otherwise let the auto-loop continue.
+            if (prose.endsWith('?') && /\b(?:which|choose|pick|select|would you like|do you want|should i|shall i|or\b[^?]*\?)/i.test(prose)) {
                 return { demanded: true, reason: 'prose_user_interaction' };
             }
         }

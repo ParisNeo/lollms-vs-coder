@@ -2,6 +2,8 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import * as os from 'os';
 import { Logger } from './logger';
+import { normalizeMemoryCategory, getMemoryCategory } from './utils/memoryCategories';
+import { TfIdfIndex, extractHashtags } from './utils/tfidf';
 
 export function isValidSemanticTag(tag: string): boolean {
     const clean = tag.replace('#', '').trim().toLowerCase();
@@ -402,8 +404,15 @@ export class ProjectMemoryManager {
     ) {
         await this.getMemories();
 
+        // --- CATEGORY TAXONOMY (canonical slug + category-driven default importance) ---
+        category = normalizeMemoryCategory(category);
+        if (category !== 'findings' && /^finding_/i.test(id)) category = 'findings';
+        if (category !== 'standards' && /_rules$|_protocol$|_std$/i.test(id)) category = 'standards';
+        const categoryDef = getMemoryCategory(category);
+        const categoryDefaultImportance = categoryDef ? categoryDef.defaultImportance : 50;
+
         // Normalize importance values
-        let finalImportance = importance !== undefined ? importance : 90;
+        let finalImportance = importance !== undefined ? importance : categoryDefaultImportance;
         if (finalImportance <= 5.0 && finalImportance > 0) {
             finalImportance = finalImportance * 20; 
         }
